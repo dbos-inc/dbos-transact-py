@@ -1073,6 +1073,7 @@ class SystemDatabase(ABC):
         # Coalesced NOTIFY payloads keyed by channel, flushed off the write path by run_notifier (Postgres + L/N only).
         self._pending_notifications: Dict[str, Set[str]] = {}
         self._notifier_lock = threading.Lock()
+        self._notifier_condition = threading.Condition(self._notifier_lock)
 
         self._listener_thread_lock = threading.Lock()
         self._listener_running = False

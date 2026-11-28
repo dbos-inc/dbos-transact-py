@@ -9,6 +9,8 @@ import sqlalchemy as sa
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import IntegrityError
 
+import dbos._sys_db_postgres as sys_db_postgres_module
+
 # Public API
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 from dbos._client import DBOSClient
@@ -28,10 +30,40 @@ from dbos._sys_db import _dbos_streams_channel
 from dbos._sys_db_postgres import PostgresSystemDatabase
 from tests.conftest import (
     reexecute_workflow_by_id,
-    retry_until_success,
     set_workflow_status,
     wait_for_client_listener,
 )
+
+
+def _stop_running_notifier(dbos: DBOS, sys_db: PostgresSystemDatabase) -> None:
+    notifier_threads = [
+        thread
+        for thread in dbos._background_threads
+        if thread.name.endswith("(run_notifier)")
+    ]
+    listener_threads = [
+        thread
+        for thread in dbos._background_threads
+        if thread.name.endswith("(run_notification_listener)")
+    ]
+    assert len(notifier_threads) == 1
+    assert len(listener_threads) == 1
+    sys_db._run_background_processes = False
+    sys_db._cleanup_connections()
+    for thread in notifier_threads + listener_threads:
+        thread.join(timeout=2)
+        assert (
+            not thread.is_alive()
+        ), f"DBOS background thread {thread.name} did not stop"
+    sys_db._run_background_processes = True
+
+
+def _start_notifier(dbos: DBOS, sys_db: PostgresSystemDatabase) -> threading.Thread:
+    sys_db._run_background_processes = True
+    notifier_thread = threading.Thread(target=sys_db.run_notifier, daemon=True)
+    notifier_thread.start()
+    dbos._background_threads.append(notifier_thread)
+    return notifier_thread
 
 
 def test_basic_stream_write_read(dbos: DBOS) -> None:
@@ -711,6 +743,289 @@ async def test_stream_low_latency_delivery_async(
     ), f"polling DBOS delivery latency {max_latency:.3f}s too high"
 
 
+def test_stream_notifier_waits_for_work(
+    dbos: DBOS,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The notifier stays idle without flushing, then promptly pushes signaled work."""
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    flushes: list[None] = []
+    real_flush = sys_db._flush_notifications
+    condition = sys_db._notifier_condition
+    real_wait = condition.wait
+    idle_waits = 0
+    second_idle_wait_started = threading.Event()
+
+    def observe_idle_wait(timeout: float | None = None) -> bool:
+        nonlocal idle_waits
+        idle_waits += 1
+        if idle_waits == 2:
+            second_idle_wait_started.set()
+        return real_wait(timeout)
+
+    def count_flushes() -> None:
+        flushes.append(None)
+        real_flush()
+
+    monkeypatch.setattr(condition, "wait", observe_idle_wait)
+    monkeypatch.setattr(sys_db, "_flush_notifications", count_flushes)
+    time.sleep(0.15)  # spans several baseline 10ms flush cycles
+    assert not flushes, f"notifier flushed {len(flushes)} times while idle"
+    assert second_idle_wait_started.wait(
+        timeout=2
+    ), "notifier did not resume its idle wait after the 1-second check"
+    assert not flushes, f"notifier flushed {len(flushes)} times after its idle wait"
+
+    good_wf = str(uuid.uuid4())
+    good_key = "prompt_signal"
+    event, payload_key = sys_db.register_stream_listener(good_wf, good_key)
+    try:
+        started = time.monotonic()
+        sys_db._signal_notification(_dbos_streams_channel, f"{good_wf}::{good_key}")
+        assert event.wait(
+            timeout=0.5
+        ), "notifier did not promptly push newly signaled work"
+        assert time.monotonic() - started < 0.5
+    finally:
+        sys_db.unregister_stream_listener(payload_key, event)
+
+
+def test_stream_notifier_coalesces_until_its_fixed_deadline(
+    dbos: DBOS,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signals received during coalescing share the first payload's deadline."""
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    _stop_running_notifier(dbos, sys_db)
+    sys_db._notification_coalesce_sec = 0.5
+
+    condition = sys_db._notifier_condition
+    real_wait = condition.wait
+    coalescing_wait_started = threading.Event()
+    notification_started = threading.Event()
+    notification_calls: list[dict[str, Any]] = []
+    first_payload = f"{uuid.uuid4()}::first"
+    second_payload = f"{uuid.uuid4()}::second"
+    requested_waits: list[float] = []
+
+    class ControlledTime:
+        now = 0.0
+
+        @classmethod
+        def monotonic(cls) -> float:
+            return cls.now
+
+        @classmethod
+        def advance(cls, seconds: float) -> None:
+            cls.now += seconds
+
+    def observe_coalescing_wait(timeout: float | None = None) -> bool:
+        if notification_started.is_set():
+            return real_wait(timeout)
+        assert timeout is not None
+        requested_waits.append(timeout)
+        coalescing_wait_started.set()
+        notified = real_wait(timeout)
+        if not notified:
+            ControlledTime.advance(timeout)
+        return notified
+
+    def record_notification(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        if "pg_notify" in statement:
+            notification_calls.append(parameters)
+            assert ControlledTime.monotonic() == pytest.approx(0.5)
+            notification_started.set()
+
+    monkeypatch.setattr(condition, "wait", observe_coalescing_wait)
+    monkeypatch.setattr(sys_db_postgres_module, "time", ControlledTime)
+    sa_event.listen(sys_db.engine, "before_cursor_execute", record_notification)
+    sys_db._signal_notification(_dbos_streams_channel, first_payload)
+    notifier_thread = _start_notifier(dbos, sys_db)
+    try:
+        assert coalescing_wait_started.wait(
+            timeout=1
+        ), "notifier skipped its coalescing wait"
+        # Wait until Condition.wait has released the lock, so this payload and
+        # explicit wake arrive part-way through the original coalescing window.
+        with condition:
+            pass
+        assert requested_waits == [pytest.approx(0.5)]
+        ControlledTime.advance(0.2)
+        sys_db._signal_notification(_dbos_streams_channel, second_payload)
+        with condition:
+            condition.notify_all()
+        assert notification_started.wait(
+            timeout=1
+        ), "coalesced batch was not flushed at its original deadline"
+        assert requested_waits == [pytest.approx(0.5), pytest.approx(0.3)]
+        assert len(notification_calls) == 1
+        assert set(notification_calls[0]["payloads"]) == {first_payload, second_payload}
+    finally:
+        sys_db._run_background_processes = False
+        with condition:
+            condition.notify_all()
+        notifier_thread.join(timeout=2)
+        sa_event.remove(sys_db.engine, "before_cursor_execute", record_notification)
+
+
+def test_stream_notifier_keeps_work_signaled_before_wait_and_during_send(
+    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None
+) -> None:
+    """A pre-wait signal and a signal after the batch swap both get pushed."""
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    _stop_running_notifier(dbos, sys_db)
+    sys_db._notification_coalesce_sec = 0.01
+
+    before_wf = str(uuid.uuid4())
+    during_wf = str(uuid.uuid4())
+    notification_started = threading.Event()
+    second_notification_started = threading.Event()
+    release_notification = threading.Event()
+    notification_calls: list[dict[str, Any]] = []
+
+    def pause_first_notify(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        if "pg_notify" in statement:
+            notification_calls.append(parameters)
+            if not notification_started.is_set():
+                notification_started.set()
+                release_notification.wait(timeout=5)
+            else:
+                second_notification_started.set()
+
+    sa_event.listen(sys_db.engine, "before_cursor_execute", pause_first_notify)
+    try:
+        sys_db._signal_notification(_dbos_streams_channel, f"{before_wf}::before")
+        notifier_thread = _start_notifier(dbos, sys_db)
+        assert notification_started.wait(timeout=2), "pre-wait payload was not flushed"
+
+        # The first payload has been detached and the database send is paused.
+        sys_db._signal_notification(_dbos_streams_channel, f"{during_wf}::during")
+        release_notification.set()
+
+        assert second_notification_started.wait(
+            timeout=2
+        ), "post-detach payload was lost"
+        assert notifier_thread.is_alive(), "notifier exited after sending a batch"
+        assert [call["payloads"] for call in notification_calls] == [
+            [f"{before_wf}::before"],
+            [f"{during_wf}::during"],
+        ]
+    finally:
+        release_notification.set()
+        sa_event.remove(sys_db.engine, "before_cursor_execute", pause_first_notify)
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["idle", "pending"])
+def test_stream_notifier_shutdown_checks_ignore_long_coalesce_interval(
+    dbos: DBOS,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+    monkeypatch: pytest.MonkeyPatch,
+    pending: bool,
+) -> None:
+    """The PostgreSQL stop hook wakes idle and pending notifier waits."""
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    _stop_running_notifier(dbos, sys_db)
+    sys_db._notification_coalesce_sec = 30.0
+
+    sleep_started = threading.Event()
+    wait_started = threading.Event()
+    release_sleep = threading.Event()
+    requested_waits: list[float] = []
+    real_monotonic = time.monotonic
+    real_flush = sys_db._flush_notifications
+    flushed_batches: list[dict[str, set[str]]] = []
+    condition = getattr(sys_db, "_notifier_condition", None)
+
+    def controlled_sleep(seconds: float) -> None:
+        requested_waits.append(seconds)
+        sleep_started.set()
+        release_sleep.wait(timeout=seconds)
+
+    class ControlledTime:
+        monotonic = staticmethod(real_monotonic)
+        sleep = staticmethod(controlled_sleep)
+
+    def record_flush() -> None:
+        with sys_db._notifier_lock:
+            batch = {
+                channel: set(payloads)
+                for channel, payloads in sys_db._pending_notifications.items()
+                if payloads
+            }
+        if batch:
+            flushed_batches.append(batch)
+        real_flush()
+
+    if isinstance(condition, threading.Condition):
+        real_wait = condition.wait
+
+        def observe_wait(timeout: float | None = None) -> bool:
+            if timeout is not None:
+                requested_waits.append(timeout)
+            wait_started.set()
+            return real_wait(10)
+
+        monkeypatch.setattr(condition, "wait", observe_wait)
+
+    monkeypatch.setattr(sys_db_postgres_module, "time", ControlledTime)
+    monkeypatch.setattr(sys_db, "_flush_notifications", record_flush)
+    sys_db._run_background_processes = True
+    payload = f"{uuid.uuid4()}::shutdown"
+    if pending:
+        sys_db._signal_notification(_dbos_streams_channel, payload)
+
+    notifier_thread = threading.Thread(target=sys_db.run_notifier, daemon=True)
+    notifier_thread.start()
+    dbos._background_threads.append(notifier_thread)
+    try:
+        assert wait_started.wait(timeout=1) or sleep_started.wait(
+            timeout=1
+        ), "notifier did not enter its wait"
+        if isinstance(condition, threading.Condition):
+            # Acquiring this lock proves the notifier released it inside wait().
+            with condition:
+                pass
+        real_monotonic_start = real_monotonic()
+        sys_db._run_background_processes = False
+        release_sleep.set()
+        sys_db._cleanup_connections()
+        notifier_thread.join(timeout=0.5)
+        assert not notifier_thread.is_alive(), "notifier exceeded shutdown wait bound"
+        assert real_monotonic() - real_monotonic_start < 0.5
+        assert all(seconds <= 1 for seconds in requested_waits), requested_waits
+        if pending:
+            assert flushed_batches == [{_dbos_streams_channel: {payload}}]
+        else:
+            assert not flushed_batches
+    finally:
+        release_sleep.set()
+        sys_db._run_background_processes = False
+        if isinstance(condition, threading.Condition):
+            with condition:
+                condition.notify_all()
+        sys_db._cleanup_connections()
+        notifier_thread.join(timeout=2)
+
+
 def test_stream_notifier_delivers_without_trigger(
     dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None
 ) -> None:
@@ -845,37 +1160,49 @@ def test_stream_notifier_survives_flush_error(
     sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
     real_flush = sys_db._flush_notifications
     state = {"raised": False}
+    failed_once = threading.Event()
+    sleep_started = threading.Event()
+    release_sleep = threading.Event()
+    requested_sleeps: list[float] = []
+    real_monotonic = time.monotonic
+
+    def controlled_sleep(seconds: float) -> None:
+        requested_sleeps.append(seconds)
+        sleep_started.set()
+        release_sleep.wait(timeout=5)
+
+    class ControlledTime:
+        monotonic = staticmethod(real_monotonic)
+        sleep = staticmethod(controlled_sleep)
+
+    monkeypatch.setattr(sys_db_postgres_module, "time", ControlledTime)
 
     def flaky_flush() -> None:
-        # Raise once (even on an empty batch) to simulate an unexpected error; then behave normally.
+        # Raise before the first swap so the signaled work remains buffered.
         if not state["raised"]:
             state["raised"] = True
+            failed_once.set()
             raise RuntimeError("simulated flush failure")
         real_flush()
 
     monkeypatch.setattr(sys_db, "_flush_notifications", flaky_flush)
-
-    # Wait until the running notifier thread has hit the injected failure.
-    def failure_injected() -> bool:
-        assert state["raised"], "notifier has not called flush yet"
-        return True
-
-    retry_until_success(failure_injected)
-
-    # The thread must have survived it and still deliver a subsequently signaled stream.
     good_wf = str(uuid.uuid4())
     good_key = "post_error"
     event, payload_key = sys_db.register_stream_listener(good_wf, good_key)
     try:
         event.clear()
-        with sys_db._notifier_lock:
-            sys_db._pending_notifications.setdefault(_dbos_streams_channel, set()).add(
-                f"{good_wf}::{good_key}"
-            )
+        sys_db._signal_notification(_dbos_streams_channel, f"{good_wf}::{good_key}")
+        assert failed_once.wait(timeout=5), "notifier did not hit the injected failure"
+        assert sleep_started.wait(
+            timeout=1
+        ), "notifier did not back off after the flush error"
+        assert requested_sleeps == [1]
+        release_sleep.set()
         assert event.wait(
             timeout=10
-        ), "notifier did not resume delivering after a flush error"
+        ), "notifier did not retry signaled work after a flush error"
     finally:
+        release_sleep.set()
         sys_db.unregister_stream_listener(payload_key, event)
 
 

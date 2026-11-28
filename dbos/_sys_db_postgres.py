@@ -181,6 +181,9 @@ class PostgresSystemDatabase(SystemDatabase):
 
     def _cleanup_connections(self) -> None:
         """Clean up PostgreSQL-specific connections."""
+        if not self._run_background_processes:
+            with self._notifier_condition:
+                self._notifier_condition.notify_all()
         with self._listener_thread_lock:
             if self.notification_conn and self.notification_conn.dbapi_connection:
                 self.notification_conn.dbapi_connection.close()
@@ -510,17 +513,40 @@ class PostgresSystemDatabase(SystemDatabase):
         """Accumulate a coalesced wakeup on `channel` for `payload`; run_notifier pushes it off the write path (no-op without L/N)."""
         if not self.use_listen_notify:
             return
-        with self._notifier_lock:
+        with self._notifier_condition:
+            was_empty = not any(self._pending_notifications.values())
             self._pending_notifications.setdefault(channel, set()).add(payload)
+            if was_empty:
+                self._notifier_condition.notify()
+
+    def _wait_for_notification_batch(self) -> bool:
+        """Wait for pending work and its fixed coalescing deadline, or stop."""
+        with self._notifier_condition:
+            if not self._run_background_processes:
+                return False
+            if not any(self._pending_notifications.values()):
+                self._notifier_condition.wait(timeout=1.0)
+            if not self._run_background_processes or not any(
+                self._pending_notifications.values()
+            ):
+                return False
+
+            deadline = time.monotonic() + self._notification_coalesce_sec
+            while self._run_background_processes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return True
+                self._notifier_condition.wait(timeout=min(remaining, 1.0))
+            return False
 
     def run_notifier(self) -> None:
-        """Periodically flush coalesced notifications across all channels, keeping the async-notify queue lock (which serializes notifying commits) off the write path."""
+        """Flush coalesced notifications after work arrives, keeping the async-notify queue lock off the write path."""
         if not self.use_listen_notify:
             return
         while self._run_background_processes:
             try:
-                time.sleep(self._notification_coalesce_sec)
-                self._flush_notifications()
+                if self._wait_for_notification_batch():
+                    self._flush_notifications()
             except Exception as e:
                 # Last resort: a failing flush logs and drops its batch internally, so this catches only unexpected errors, which must not kill the sole push path.
                 if self._run_background_processes:
