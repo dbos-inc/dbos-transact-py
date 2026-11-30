@@ -6639,16 +6639,17 @@ class SystemDatabase(ABC):
             dbos_logger.error(f"Error connecting to the DBOS system database: {e}")
             raise
 
-    def _stream_insert_stmt(
+    def _build_stream_insert_stmt(
         self,
-        workflow_uuid: str,
-        function_id: int,
-        key: str,
-        serialized_value: Optional[str],
-        serialization: Optional[str],
+        workflow_uuid: sa.ColumnElement[str],
+        function_id: sa.ColumnElement[int],
+        key: sa.ColumnElement[str],
+        serialized_value: sa.ColumnElement[Optional[str]],
+        serialization: sa.ColumnElement[Optional[str]],
+        workflow_predicates: Sequence[sa.ColumnElement[bool]],
+        key_columns: Sequence[Tuple[str, Any]] = (),
     ) -> sa.Insert:
         """Build an atomic INSERT...SELECT that computes the next stream offset."""
-        key_columns = self._wf_columns(workflow_uuid)
         return sa.insert(self.tables.streams).from_select(
             [
                 *[name for name, _ in key_columns],
@@ -6661,16 +6662,16 @@ class SystemDatabase(ABC):
             ],
             sa.select(
                 *[expr for _, expr in key_columns],
-                sa.literal(workflow_uuid).label("workflow_uuid"),
-                sa.literal(function_id).label("function_id"),
-                sa.literal(key).label("key"),
-                sa.literal(serialized_value).label("value"),
-                sa.literal(serialization).label("serialization"),
+                workflow_uuid.label("workflow_uuid"),
+                function_id.label("function_id"),
+                key.label("key"),
+                serialized_value.label("value"),
+                serialization.label("serialization"),
                 (
                     sa.func.coalesce(
                         sa.select(sa.func.max(self.tables.streams.c.offset))
                         .where(
-                            *self._wf(self.tables.streams, workflow_uuid),
+                            *workflow_predicates,
                             self.tables.streams.c.key == key,
                         )
                         .correlate(None)
@@ -6681,6 +6682,51 @@ class SystemDatabase(ABC):
                 ).label("offset"),
             ),
         )
+
+    @functools.cached_property
+    def _stream_insert_template(self) -> sa.Insert:
+        streams = self.tables.streams
+        workflow_uuid = sa.bindparam(
+            "stream_workflow_uuid", type_=streams.c.workflow_uuid.type
+        )
+        return self._build_stream_insert_stmt(
+            workflow_uuid,
+            sa.bindparam("stream_function_id", type_=streams.c.function_id.type),
+            sa.bindparam("stream_key", type_=streams.c.key.type),
+            sa.bindparam("stream_value", type_=streams.c.value.type),
+            sa.bindparam("stream_serialization", type_=streams.c.serialization.type),
+            self._wf(streams, workflow_uuid),
+        )
+
+    def _stream_insert_stmt(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        key: str,
+        serialized_value: Optional[str],
+        serialization: Optional[str],
+    ) -> Tuple[sa.Insert, Dict[str, Any]]:
+        if self.tables is not SystemSchema:
+            # Alternate schemas can derive extra columns and predicates from the workflow.
+            stmt = self._build_stream_insert_stmt(
+                sa.literal(workflow_uuid),
+                sa.literal(function_id),
+                sa.literal(key),
+                sa.literal(serialized_value),
+                sa.literal(serialization),
+                self._wf(self.tables.streams, workflow_uuid),
+                self._wf_columns(workflow_uuid),
+            )
+            return stmt, {}
+
+        self._reject_shard_key(workflow_uuid, None)
+        return self._stream_insert_template, {
+            "stream_workflow_uuid": workflow_uuid,
+            "stream_function_id": function_id,
+            "stream_key": key,
+            "stream_value": serialized_value,
+            "stream_serialization": serialization,
+        }
 
     @db_retry()
     def write_stream_from_step(
@@ -6702,7 +6748,7 @@ class SystemDatabase(ABC):
             self.serializer,
         )
 
-        stmt = self._stream_insert_stmt(
+        stmt, params = self._stream_insert_stmt(
             workflow_uuid, function_id, key, serialized_value, serialization
         )
         owner_xid = current_owner_xid(workflow_uuid)
@@ -6710,7 +6756,7 @@ class SystemDatabase(ABC):
         while True:
             try:
                 with self.engine.begin() as c:
-                    c.execute(stmt)
+                    c.execute(stmt, params)
                     # After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
                     if owner_xid is not None:
                         self._check_owner_txn(c, workflow_uuid, owner_xid)
@@ -6749,7 +6795,7 @@ class SystemDatabase(ABC):
         )
 
         start_time = int(time.time() * 1000)
-        stmt = self._stream_insert_stmt(
+        stmt, params = self._stream_insert_stmt(
             workflow_uuid,
             function_id,
             key,
@@ -6770,7 +6816,7 @@ class SystemDatabase(ABC):
                     return
 
                 try:
-                    c.execute(stmt)
+                    c.execute(stmt, params)
                 except sa.exc.IntegrityError as e:
                     # Only an offset conflict is worth retrying; see write_stream_from_step.
                     if not self._is_unique_constraint_violation(e):

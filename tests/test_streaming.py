@@ -65,6 +65,44 @@ def test_basic_stream_write_read(dbos: DBOS) -> None:
     assert read_values == test_values
 
 
+def test_stream_insert_reuses_statement(dbos: DBOS, skip_with_sharding: None) -> None:
+    engine = dbos._sys_db.engine
+    streams = dbos._sys_db.tables.streams
+    inserts: list[sa.Insert] = []
+
+    def capture_insert(
+        conn: Any, statement: Any, multiparams: Any, params: Any, options: Any
+    ) -> None:
+        if isinstance(statement, sa.Insert) and statement.table is streams:
+            inserts.append(statement)
+
+    @DBOS.step()
+    def write_from_step(key: str, value: str) -> None:
+        DBOS.write_stream(key, value)
+
+    @DBOS.workflow()
+    def writer(label: str) -> None:
+        DBOS.write_stream("first", label)
+        write_from_step("other'key", label + " step")
+        DBOS.write_stream("first", None)
+        DBOS.close_stream("first")
+        DBOS.close_stream("other'key")
+
+    sa_event.listen(engine, "before_execute", capture_insert)
+    try:
+        for label in ("one", "two"):
+            workflow_id = str(uuid.uuid4())
+            with SetWorkflowID(workflow_id):
+                writer(label)
+            assert list(DBOS.read_stream(workflow_id, "first")) == [label, None]
+            assert list(DBOS.read_stream(workflow_id, "other'key")) == [label + " step"]
+    finally:
+        sa_event.remove(engine, "before_execute", capture_insert)
+
+    assert len(inserts) == 10
+    assert all(statement is inserts[0] for statement in inserts)
+
+
 def test_stream_read_offset(dbos: DBOS) -> None:
     """Test reading a stream starting from a non-zero offset."""
     stream_key = "offset_stream"
@@ -1761,9 +1799,11 @@ def _insert_stream_value_without_notifying(
     serialized, serialization = serialize_value(
         value, WorkflowSerializationFormat.DEFAULT, sys_db.serializer
     )
-    stmt = sys_db._stream_insert_stmt(workflow_id, 0, key, serialized, serialization)
+    stmt, params = sys_db._stream_insert_stmt(
+        workflow_id, 0, key, serialized, serialization
+    )
     with sys_db.engine.begin() as c:
-        c.execute(stmt)
+        c.execute(stmt, params)
 
 
 def test_read_stream_timeout(dbos: DBOS, client: DBOSClient) -> None:
