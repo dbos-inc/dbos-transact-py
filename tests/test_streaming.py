@@ -1383,6 +1383,7 @@ def test_stream_write_inserts_before_taking_owner_lock(
     ws = SystemSchema.workflow_status
     with engine.connect() as holder:
         txn = holder.begin()
+        holder_pid = holder.execute(sa.text("SELECT pg_backend_pid()")).scalar()
         holder.execute(
             sa.select(ws.c.owner_xid)
             .where(ws.c.workflow_uuid == wfid)
@@ -1391,9 +1392,14 @@ def test_stream_write_inserts_before_taking_owner_lock(
         release.set()
 
         def writer_waits() -> None:
+            # Blocked by the holder specifically: tests running alongside wait on locks too.
             with engine.connect() as c:
                 waiting = c.execute(
-                    sa.text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                    sa.text(
+                        "SELECT count(*) FROM pg_stat_activity"
+                        " WHERE CAST(:holder AS int) = ANY(pg_blocking_pids(pid))"
+                    ),
+                    {"holder": holder_pid},
                 ).scalar()
             assert waiting
 

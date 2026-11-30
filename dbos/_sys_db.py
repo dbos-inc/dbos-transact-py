@@ -6925,10 +6925,11 @@ class SystemDatabase(ABC):
                 # Only an offset conflict resolves on retry; anything else would spin forever.
                 if not self._is_unique_constraint_violation(e):
                     raise
-                # The violation means the rival writer committed, so an immediate retry sees its offset.
+                # The rival writer committed, so a retry sees its offset; a short random wait keeps losers from colliding again.
                 dbos_logger.debug(
                     f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
                 )
+                time.sleep(random.uniform(0, 0.005))
                 continue
 
     @db_retry()
@@ -6953,7 +6954,11 @@ class SystemDatabase(ABC):
 
         start_time = int(time.time() * 1000)
         owner_xid = current_owner_xid(workflow_uuid)
+        conflicted = False
         while True:
+            if conflicted:
+                # Waits here, once the conflicting transaction has rolled back; see write_stream_from_step.
+                time.sleep(random.uniform(0, 0.005))
             with self.engine.begin() as c:
 
                 recorded_output = self._check_operation_execution_txn(
@@ -6994,6 +6999,7 @@ class SystemDatabase(ABC):
                     dbos_logger.debug(
                         f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
                     )
+                    conflicted = True
                     continue
             self._signal_notification(_dbos_streams_channel, f"{workflow_uuid}::{key}")
             return
