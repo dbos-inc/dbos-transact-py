@@ -2317,6 +2317,21 @@ def test_ds_run_migrations_false_rejects_unmigrated_sqlite(tmp_path: Any) -> Non
     engine.dispose()
 
 
+def test_ds_create_after_destroy(
+    config: DBOSConfig, tmp_path: Any, cleanup_test_databases: None
+) -> None:
+    """A destroy that keeps the registry leaves no launched DBOS to refuse a new datasource."""
+    DBOS.destroy(destroy_registry=True)
+    DBOS(config=config)
+    DBOS.launch()
+    DBOS.destroy()
+    try:
+        ds = SQLAlchemyDatasource.create(f"sqlite:///{tmp_path}/after_destroy.sqlite")
+        ds.engine.dispose()
+    finally:
+        DBOS.destroy(destroy_registry=True)
+
+
 def test_ds_static_migrate_sqlite(tmp_path: Any) -> None:
     url = f"sqlite:///{tmp_path}/helper.sqlite"
     SQLAlchemyDatasource.migrate(url)
