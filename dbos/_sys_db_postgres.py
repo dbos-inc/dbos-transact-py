@@ -181,9 +181,6 @@ class PostgresSystemDatabase(SystemDatabase):
 
     def _cleanup_connections(self) -> None:
         """Clean up PostgreSQL-specific connections."""
-        if not self._run_background_processes:
-            with self._notifier_condition:
-                self._notifier_condition.notify_all()
         with self._listener_thread_lock:
             if self.notification_conn and self.notification_conn.dbapi_connection:
                 self.notification_conn.dbapi_connection.close()
