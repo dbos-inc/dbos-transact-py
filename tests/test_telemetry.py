@@ -634,7 +634,9 @@ async def test_propagate_otel_context_queued_async_workflow_joins_caller_trace(
 
 
 def test_propagate_otel_context_survives_recovery(
-    config: DBOSConfig, setup_in_memory_otlp_collector: TestOtelType
+    config: DBOSConfig,
+    setup_in_memory_otlp_collector: TestOtelType,
+    cleanup_test_databases: None,
 ) -> None:
     """A recovered workflow re-executes in a context with no ambient trace, so it must
     rebuild its parent from the carrier persisted with the workflow."""
