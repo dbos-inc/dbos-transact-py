@@ -1074,6 +1074,7 @@ class SystemDatabase(ABC):
         # Coalesced NOTIFY payloads keyed by channel, flushed off the write path by run_notifier (Postgres + L/N only).
         self._pending_notifications: Dict[str, Set[str]] = {}
         self._notifier_lock = threading.Lock()
+        self._notifier_condition = threading.Condition(self._notifier_lock)
 
         self._listener_thread_lock = threading.Lock()
         self._listener_running = False
@@ -1147,10 +1148,16 @@ class SystemDatabase(ABC):
             f"System database schema version {current_version} satisfies the required version {latest_version}"
         )
 
+    def stop_background_processes(self) -> None:
+        """Tell background threads to exit, waking the notifier and closing the listener connection so neither waits out its timeout."""
+        self._run_background_processes = False
+        with self._notifier_condition:
+            self._notifier_condition.notify_all()
+        self._cleanup_connections()
+
     # Destroy the pool when finished
     def destroy(self) -> None:
-        self._run_background_processes = False
-        self._cleanup_connections()
+        self.stop_background_processes()
         if self.created_engine:
             # Set before dispose, so a connection checked in during it is closed rather than left in the old pool.
             self._destroyed = True
