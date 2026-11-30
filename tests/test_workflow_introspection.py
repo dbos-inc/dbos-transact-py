@@ -1706,6 +1706,35 @@ def test_step_conflict_over_child_workflow_row(dbos: DBOS) -> None:
             result, completed_at_epoch_ms=int(time.time() * 1000) + 3_600_000
         )
 
+    # A stream write recorded at the same step detects the conflict too, and keeps no value.
+    token = str(uuid.uuid4())
+    ws, streams = SystemSchema.workflow_status, SystemSchema.streams
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(ws)
+            .where(ws.c.workflow_uuid == workflow_id)
+            .values(status="PENDING", owner_xid=token)
+        )
+    with pytest.raises(DBOSStepNondeterminismError):
+        with dbos._sys_db.engine.begin() as c:
+            dbos._sys_db._write_stream_value_txn(
+                c,
+                workflow_id,
+                10,
+                "key",
+                "value",
+                None,
+                token,
+                step={**result, "function_name": "DBOS.writeStream", "output": None},
+            )
+    with dbos._sys_db.engine.begin() as c:
+        streamed = c.execute(
+            sa.select(sa.func.count())
+            .select_from(streams)
+            .where(streams.c.workflow_uuid == workflow_id)
+        ).scalar()
+    assert streamed == 0
+
 
 def test_step_conflict_over_row_without_completion(
     dbos: DBOS, skip_with_sharding: None

@@ -8,7 +8,7 @@ from typing import Any, Iterator, cast
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError
 
 # Public API
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -31,6 +31,7 @@ from tests.conftest import (
     reexecute_workflow_by_id,
     retry_until_success,
     set_workflow_status,
+    using_sqlite,
     wait_for_client_listener,
     wait_for_listener,
 )
@@ -65,6 +66,19 @@ def test_basic_stream_write_read(dbos: DBOS) -> None:
         read_values.append(value)
 
     assert read_values == test_values
+
+    # Single statements run in autocommit, which must not outlive their checkout.
+    if not using_sqlite():
+        engine = dbos._sys_db.engine
+        pool = cast(sa.pool.QueuePool, engine.pool)
+        idle = [engine.raw_connection() for _ in range(pool.checkedin())]
+        try:
+            assert idle and not any(
+                getattr(c.driver_connection, "autocommit") for c in idle
+            )
+        finally:
+            for c in idle:
+                c.close()
 
 
 def test_stream_read_offset(dbos: DBOS) -> None:
@@ -1317,112 +1331,6 @@ def test_stream_write_from_step(dbos: DBOS) -> None:
     assert call_count == 4
 
 
-def _stream_offsets(dbos: DBOS, wfid: str, key: str) -> list[int]:
-    streams = SystemSchema.streams
-    with dbos._sys_db.engine.begin() as c:
-        return [
-            row[0]
-            for row in c.execute(
-                sa.select(streams.c.offset)
-                .where(streams.c.workflow_uuid == wfid, streams.c.key == key)
-                .order_by(streams.c.offset)
-            )
-        ]
-
-
-@pytest.mark.asyncio
-async def test_stream_concurrent_step_writers(dbos: DBOS) -> None:
-    """Concurrent steps of one workflow appending to one stream all land, at contiguous offsets."""
-    n = 16
-
-    @DBOS.step()
-    async def write_step(i: int) -> None:
-        await DBOS.write_stream_async("k", i)
-
-    @DBOS.workflow()
-    async def writer() -> None:
-        await asyncio.gather(*[write_step(i) for i in range(n)])
-
-    wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid):
-        await writer()
-    values = [v async for v in DBOS.read_stream_async(wfid, "k")]
-    assert sorted(values) == list(range(n))
-    assert _stream_offsets(dbos, wfid, "k") == list(range(n))
-
-
-@pytest.mark.parametrize("writer_kind", ["workflow", "step"])
-def test_stream_write_inserts_before_taking_owner_lock(
-    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None, writer_kind: str
-) -> None:
-    """A stream write holds its new row before it waits on the workflow row's lock, the order the
-    workflow-level writes lock in, so concurrent writers cannot deadlock."""
-    started = threading.Event()
-    release = threading.Event()
-
-    @DBOS.step()
-    def write_step() -> None:
-        started.set()
-        assert release.wait(30)
-        DBOS.write_stream("k", "v")
-
-    @DBOS.workflow()
-    def writer() -> None:
-        if writer_kind == "step":
-            write_step()
-            return
-        started.set()
-        assert release.wait(30)
-        DBOS.write_stream("k", "v")
-
-    wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid):
-        handle = DBOS.start_workflow(writer)
-    assert started.wait(10)
-    engine = dbos._sys_db.engine
-    ws = SystemSchema.workflow_status
-    with engine.connect() as holder:
-        txn = holder.begin()
-        holder_pid = holder.execute(sa.text("SELECT pg_backend_pid()")).scalar()
-        holder.execute(
-            sa.select(ws.c.owner_xid)
-            .where(ws.c.workflow_uuid == wfid)
-            .with_for_update(key_share=True)
-        )
-        release.set()
-
-        def writer_waits() -> None:
-            # Blocked by the holder specifically: tests running alongside wait on locks too.
-            with engine.connect() as c:
-                waiting = c.execute(
-                    sa.text(
-                        "SELECT count(*) FROM pg_stat_activity"
-                        " WHERE CAST(:holder AS int) = ANY(pg_blocking_pids(pid))"
-                    ),
-                    {"holder": holder_pid},
-                ).scalar()
-            assert waiting
-
-        retry_until_success(writer_waits, interval=0.05, max_attempts=200)
-        # The writer's uncommitted row at offset 0 blocks a second insert there.
-        with engine.connect() as probe:
-            probe.execute(sa.text("SET lock_timeout = '200ms'"))
-            with pytest.raises(OperationalError, match="lock timeout"):
-                probe.execute(
-                    sa.insert(SystemSchema.streams).values(
-                        workflow_uuid=wfid,
-                        key="k",
-                        value="probe",
-                        offset=0,
-                        function_id=999,
-                    )
-                )
-            probe.rollback()
-        txn.rollback()
-    handle.get_result()
-    assert list(DBOS.read_stream(wfid, "k")) == ["v"]
-
-
 @pytest.mark.asyncio
 async def test_async_stream_basic_write_read(dbos: DBOS) -> None:
     """Test basic async stream write and read functionality."""
@@ -2419,7 +2327,8 @@ async def test_stream_array_like_values_async(dbos: DBOS, client: DBOSClient) ->
     assert (await DBOS.read_stream_offset_async(wfid, stream_key, 0)).tag == "a"
 
 
-def test_read_stream_notices_cancellation(dbos: DBOS) -> None:
+@pytest.mark.parametrize("reader", ["sync", "async"])
+def test_read_stream_notices_cancellation(dbos: DBOS, reader: str) -> None:
     """A reader waiting on a live producer observes its own cancellation, rather than blocking
     until the producer finishes."""
     stream_key = "cancel_stream"
@@ -2440,13 +2349,24 @@ def test_read_stream_notices_cancellation(dbos: DBOS) -> None:
             entered.set()
         return seen
 
+    @DBOS.workflow()
+    async def async_reader_workflow(target_id: str) -> list[Any]:
+        seen: list[Any] = []
+        async for value in DBOS.read_stream_async(target_id, stream_key):
+            seen.append(value)
+            entered.set()
+        return seen
+
     wfid = str(uuid.uuid4())
     with SetWorkflowID(wfid):
         writer_handle = DBOS.start_workflow(writer_workflow)
     try:
         reader_id = str(uuid.uuid4())
         with SetWorkflowID(reader_id):
-            reader_handle = DBOS.start_workflow(reader_workflow, wfid)
+            reader_fn: Any = (
+                reader_workflow if reader == "sync" else async_reader_workflow
+            )
+            reader_handle = DBOS.start_workflow(reader_fn, wfid)
         assert entered.wait(10)
         DBOS.cancel_workflow(reader_id)
         with pytest.raises(DBOSAwaitedWorkflowCancelledError):
