@@ -588,6 +588,50 @@ def test_stale_step_writes_are_refused(dbos: DBOS, write: str) -> None:
         handle.get_result()
 
 
+@pytest.mark.parametrize("write", ["write_stream", "close_stream"])
+def test_stale_workflow_stream_writes_are_refused(dbos: DBOS, write: str) -> None:
+    """A workflow that lost ownership cannot write or close a stream, and records no step for it."""
+    release = threading.Event()
+    started = threading.Event()
+
+    @DBOS.workflow()
+    def writing_workflow() -> str:
+        started.set()
+        assert release.wait(30)
+        if write == "write_stream":
+            DBOS.write_stream("key", "stale")
+        else:
+            DBOS.close_stream("key")
+        return "done"
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        handle = DBOS.start_workflow(writing_workflow)
+    try:
+        assert started.wait(10)
+        _steal_ownership(dbos, wfid)
+        release.set()
+
+        def parked() -> None:
+            assert wfid not in dbos._active_workflows_set.activeList()
+
+        retry_until_success(parked, interval=0.1, max_attempts=100)
+        with dbos._sys_db.engine.begin() as c:
+            streamed = c.execute(
+                sa.select(sa.func.count())
+                .select_from(SystemSchema.streams)
+                .where(SystemSchema.streams.c.workflow_uuid == wfid)
+            ).scalar()
+        assert streamed == 0
+        assert _step_names(wfid) == []
+    finally:
+        release.set()
+        # Nobody else will write an outcome: cancel so the parked execution returns.
+        DBOS.cancel_workflow(wfid)
+    with pytest.raises(DBOSAwaitedWorkflowCancelledError):
+        handle.get_result()
+
+
 def test_stale_parent_cannot_start_an_inline_child(dbos: DBOS) -> None:
     """A parent that lost ownership cannot insert or run a directly invoked child."""
     release = threading.Event()

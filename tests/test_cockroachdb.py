@@ -36,6 +36,16 @@ def test_cockroachdb() -> None:
         message: str = DBOS.recv()
         return message
 
+    @DBOS.step()
+    def stream_step() -> None:
+        DBOS.write_stream("stream", "from_step")
+
+    @DBOS.workflow()
+    def stream_workflow() -> None:
+        DBOS.write_stream("stream", "from_workflow")
+        stream_step()
+        DBOS.close_stream("stream")
+
     try:
         engine = create_engine(test_url)
         config: DBOSConfig = {
@@ -51,6 +61,12 @@ def test_cockroachdb() -> None:
         assert DBOS.get_event(handle.workflow_id, key) == value
         DBOS.send(handle.workflow_id, value)
         assert handle.get_result() == value
+        stream_handle = DBOS.start_workflow(stream_workflow)
+        stream_handle.get_result()
+        assert list(DBOS.read_stream(stream_handle.workflow_id, "stream")) == [
+            "from_workflow",
+            "from_step",
+        ]
     finally:
         DBOS.destroy(destroy_registry=True)
 

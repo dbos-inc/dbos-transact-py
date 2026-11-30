@@ -3890,47 +3890,46 @@ class SystemDatabase(ABC):
         if owner_xid is not None:
             self._check_owner_txn(conn, result["workflow_uuid"], owner_xid)
 
+        values: Dict[str, Any] = {
+            **self._wf_values(result["workflow_uuid"]),
+            "workflow_uuid": result["workflow_uuid"],
+            "function_id": result["function_id"],
+            "function_name": result["function_name"],
+            "started_at_epoch_ms": result["started_at_epoch_ms"],
+            "completed_at_epoch_ms": completed_at_epoch_ms,
+            "output": output,
+            "error": error,
+            "child_workflow_id": result["child_workflow_id"],
+            **(
+                child_values
+                if child_values is not None
+                else self._child_values(result["child_workflow_id"])
+            ),
+            "serialization": result["serialization"],
+            # Mirrors the parent: only the running application records its steps.
+            "application_name": self.app_name,
+        }
+
+        def build() -> Any:
+            oo = self.tables.operation_outputs
+            return (
+                self.dialect.insert(oo)
+                # Explicit rather than the column default, so every engine
+                # stamps a step the same way.
+                .values(retention_timestamp=self._now_ms_sql())
+                .on_conflict_do_update(
+                    index_elements=self._key_conflict("workflow_uuid", "function_id"),
+                    set_={"completed_at_epoch_ms": oo.c.completed_at_epoch_ms},
+                )
+                .returning(oo.c.completed_at_epoch_ms)
+            )
+
         # Record the outcome. A row already there with another completion time is this
         # execution's own doing (a retry carries the same time), so it is nondeterminism, not a duplicate.
         try:
-            stmt = (
-                self.dialect.insert(self.tables.operation_outputs)
-                .values(
-                    **self._wf_values(result["workflow_uuid"]),
-                    workflow_uuid=result["workflow_uuid"],
-                    function_id=result["function_id"],
-                    function_name=result["function_name"],
-                    started_at_epoch_ms=result["started_at_epoch_ms"],
-                    completed_at_epoch_ms=completed_at_epoch_ms,
-                    output=output,
-                    error=error,
-                    child_workflow_id=result["child_workflow_id"],
-                    **(
-                        child_values
-                        if child_values is not None
-                        else self._child_values(result["child_workflow_id"])
-                    ),
-                    serialization=result["serialization"],
-                    # Mirrors the parent: only the running application records its steps.
-                    application_name=self.app_name,
-                    # Explicit rather than the column default, so every engine
-                    # stamps a step the same way.
-                    retention_timestamp=self._now_ms_sql(),
-                )
-                .on_conflict_do_update(
-                    index_elements=self._key_conflict(
-                        "workflow_uuid",
-                        "function_id",
-                    ),
-                    set_={
-                        "completed_at_epoch_ms": self.tables.operation_outputs.c.completed_at_epoch_ms,
-                    },
-                )
-                .returning(self.tables.operation_outputs.c.completed_at_epoch_ms)
-            )
-
-            res = conn.execute(stmt)
-            rows = res.fetchall()
+            rows = self._execute_prepared(
+                conn, "record_operation_result", values, build
+            ).fetchall()
             if len(rows) > 0:
                 existing_completed_at = rows[0][0]
                 if (
@@ -4147,14 +4146,29 @@ class SystemDatabase(ABC):
         # Execute both queries
         workflow_status_rows = conn.execute(workflow_status_sql).all()
         operation_output_rows = conn.execute(operation_output_sql).all()
+        return self._recorded_result(
+            workflow_id,
+            function_id,
+            function_name,
+            workflow_status_rows[0][0] if workflow_status_rows else None,
+            operation_output_rows[0] if operation_output_rows else None,
+        )
 
+    def _recorded_result(
+        self,
+        workflow_id: str,
+        function_id: int,
+        function_name: str,
+        workflow_status: Optional[str],
+        recorded: Optional[Sequence[Any]],
+    ) -> Optional[RecordedResult]:
+        """Judge a step's workflow status and recorded row (output, error, function_name,
+        child_workflow_id, serialization[, child_shard_key]); None if the step is not recorded.
+        """
         # Check if the workflow exists
         assert (
-            len(workflow_status_rows) > 0
+            workflow_status is not None
         ), f"Error: Workflow {workflow_id} does not exist"
-
-        # Get workflow status
-        workflow_status = workflow_status_rows[0][0]
 
         # If the workflow is cancelled, raise the exception
         if workflow_status == WorkflowStatusString.CANCELLED.value:
@@ -4163,35 +4177,24 @@ class SystemDatabase(ABC):
             )
 
         # If there are no operation outputs, return None
-        if not operation_output_rows:
+        if recorded is None:
             return None
 
-        # Extract operation output data
-        output, error, recorded_function_name, child_workflow_id, serialization = (
-            operation_output_rows[0][0],
-            operation_output_rows[0][1],
-            operation_output_rows[0][2],
-            operation_output_rows[0][3],
-            operation_output_rows[0][4],
-        )
-
         # If the provided and recorded function name are different, throw an exception
-        if function_name != recorded_function_name:
+        if function_name != recorded[2]:
             raise DBOSUnexpectedStepError(
                 workflow_id=workflow_id,
                 step_id=function_id,
                 expected_name=function_name,
-                recorded_name=recorded_function_name,
+                recorded_name=recorded[2],
             )
 
         result: RecordedResult = {
-            "output": output,
-            "error": error,
-            "serialization": serialization,
-            "child_workflow_id": child_workflow_id,
-            "child_shard_key": (
-                operation_output_rows[0][5] if child_key is not None else None
-            ),
+            "output": recorded[0],
+            "error": recorded[1],
+            "serialization": recorded[4],
+            "child_workflow_id": recorded[3],
+            "child_shard_key": recorded[5] if len(recorded) > 5 else None,
         }
         return result
 
@@ -6673,6 +6676,18 @@ class SystemDatabase(ABC):
             dbos_logger.error(f"Error connecting to the DBOS system database: {e}")
             raise
 
+    @contextmanager
+    def _single_statement_connection(self) -> Generator[sa.Connection, None, None]:
+        """A connection for one statement, which is atomic alone: autocommit saves the BEGIN
+        and COMMIT round trips. SQLite keeps its transaction."""
+        if self._is_sqlite:
+            with self.engine.begin() as c:
+                yield c
+            return
+        with self.engine.connect() as c:
+            c.execution_options(isolation_level="AUTOCOMMIT")
+            yield c
+
     def _stream_insert_stmt(
         self,
         workflow_uuid: str,
@@ -6716,6 +6731,238 @@ class SystemDatabase(ABC):
             ),
         )
 
+    def _stream_write_in_one_statement(self) -> bool:
+        """Whether a stream write runs as one statement. SQLite cannot put an INSERT in a WITH
+        clause; CockroachDB and sharded databases keep a statement per check until verified there.
+        """
+        return not self._is_sqlite and not self._is_cockroach and not self.sharded
+
+    def _is_stream_offset_conflict(self, e: DBAPIError) -> bool:
+        """Whether e is two writers racing for one stream offset, which resolves on retry."""
+        diag = getattr(e.orig, "diag", None)
+        return (
+            self._is_unique_constraint_violation(e)
+            and getattr(diag, "table_name", None) == "streams"
+        )
+
+    def _build_stream_write(self, key_columns: List[str], from_workflow: bool) -> Any:
+        """One statement inserting at the next offset, then locking the workflow row; from a workflow it also
+        gates on status and recorded step and records the step. Each CTE runs after the one it tests.
+        """
+        ws = self.tables.workflow_status
+        oo = self.tables.operation_outputs
+        st = self.tables.streams
+        # One object per name, so each parameter appears once in the statement's binds.
+        keys = {c: sa.bindparam(f"key_{c}", type_=ws.c[c].type) for c in key_columns}
+        wf_id = sa.bindparam("wf_id", type_=ws.c.workflow_uuid.type)
+        function_id = sa.bindparam("function_id", type_=st.c.function_id.type)
+        key = sa.bindparam("key", type_=st.c.key.type)
+        owner = sa.bindparam("owner", type_=ws.c.owner_xid.type)
+        one: sa.ColumnClause[Any] = sa.literal_column("1")
+
+        def of(table: sa.Table) -> List[sa.ColumnElement[bool]]:
+            return [table.c[c] == p for c, p in keys.items()] + [
+                table.c.workflow_uuid == wf_id
+            ]
+
+        def has_rows(cte: Any) -> sa.Exists:
+            return sa.exists(sa.select(one).select_from(cte))
+
+        gates: List[sa.ColumnElement[bool]] = []
+        if from_workflow:
+            status = sa.select(ws.c.status).where(*of(ws)).cte("status")
+            recorded = (
+                sa.select(
+                    oo.c.output,
+                    oo.c.error,
+                    oo.c.function_name,
+                    oo.c.child_workflow_id,
+                    oo.c.serialization,
+                )
+                .where(*of(oo), oo.c.function_id == function_id)
+                .cte("recorded")
+            )
+            # A cancelled workflow or an already recorded step writes nothing.
+            gates = [
+                sa.exists(
+                    sa.select(one)
+                    .select_from(status)
+                    .where(status.c.status != WorkflowStatusString.CANCELLED.value)
+                ),
+                ~has_rows(recorded),
+            ]
+        next_offset = (
+            sa.func.coalesce(
+                sa.select(sa.func.max(st.c.offset))
+                .where(*of(st), st.c.key == key)
+                .correlate(None)
+                .scalar_subquery(),
+                -1,
+            )
+            + 1
+        )
+        inserted = (
+            sa.insert(st)
+            .from_select(
+                [*key_columns, "workflow_uuid", "function_id", "key"]
+                + ["value", "serialization", "offset"],
+                sa.select(
+                    *[p.label(c) for c, p in keys.items()],
+                    wf_id.label("workflow_uuid"),
+                    function_id.label("function_id"),
+                    key.label("key"),
+                    sa.bindparam("value", type_=st.c.value.type).label("value"),
+                    sa.bindparam("serialization", type_=st.c.serialization.type).label(
+                        "serialization"
+                    ),
+                    next_offset.label("offset"),
+                ).where(*gates),
+            )
+            .returning(one)
+            .cte("inserted")
+        )
+        # FOR NO KEY UPDATE, held to commit so a hand-off cannot land before the write does.
+        locked = (
+            sa.select(ws.c.owner_xid)
+            .where(*of(ws), has_rows(inserted), owner.isnot(None))
+            .with_for_update(key_share=True)
+            .cte("locked")
+        )
+        locked_owner = (
+            sa.select(locked.c.owner_xid).scalar_subquery().label("owner_xid")
+        )
+        if not from_workflow:
+            return sa.select(locked_owner)
+
+        insert = self.dialect.insert(oo)
+        stepped = (
+            insert.from_select(
+                [*key_columns, "workflow_uuid", "function_id", "function_name"]
+                + ["started_at_epoch_ms", "completed_at_epoch_ms", "application_name"]
+                + ["retention_timestamp"],
+                sa.select(
+                    *[p.label(c) for c, p in keys.items()],
+                    wf_id.label("workflow_uuid"),
+                    function_id.label("function_id"),
+                    sa.bindparam("function_name", type_=oo.c.function_name.type).label(
+                        "function_name"
+                    ),
+                    sa.bindparam(
+                        "started_at", type_=oo.c.started_at_epoch_ms.type
+                    ).label("started_at_epoch_ms"),
+                    sa.bindparam(
+                        "completed_at", type_=oo.c.completed_at_epoch_ms.type
+                    ).label("completed_at_epoch_ms"),
+                    sa.bindparam(
+                        "application_name", type_=oo.c.application_name.type
+                    ).label("application_name"),
+                    self._now_ms_sql().label("retention_timestamp"),
+                ).where(
+                    has_rows(inserted),
+                    sa.or_(
+                        owner.is_(None),
+                        sa.exists(
+                            sa.select(one)
+                            .select_from(locked)
+                            .where(locked.c.owner_xid == owner)
+                        ),
+                    ),
+                ),
+            )
+            # As in _record_operation_result_txn: an existing row comes back for the caller to compare.
+            .on_conflict_do_update(
+                index_elements=self._key_conflict("workflow_uuid", "function_id"),
+                set_={"completed_at_epoch_ms": oo.c.completed_at_epoch_ms},
+            )
+            .returning(oo.c.completed_at_epoch_ms)
+            .cte("stepped")
+        )
+        return sa.select(
+            sa.select(status.c.status).scalar_subquery().label("status"),
+            recorded.c.output,
+            recorded.c.error,
+            recorded.c.function_name,
+            recorded.c.child_workflow_id,
+            recorded.c.serialization,
+            locked_owner,
+            sa.select(stepped.c.completed_at_epoch_ms)
+            .scalar_subquery()
+            .label("completed_at"),
+        ).select_from(
+            sa.select(one.label("one")).subquery("one").outerjoin(recorded, sa.true())
+        )
+
+    def _write_stream_from_workflow_in_one_statement(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        key: str,
+        serialized_value: Optional[str],
+        serialization: Optional[str],
+        function_name: str,
+        start_time: int,
+    ) -> bool:
+        """Write a stream value and record its step in one statement; False if already recorded."""
+        keys = self._wf_values(workflow_uuid)
+        owner_xid = current_owner_xid(workflow_uuid)
+        values: Dict[str, Any] = {
+            **{f"key_{column}": value for column, value in keys.items()},
+            "wf_id": workflow_uuid,
+            "function_id": function_id,
+            "key": key,
+            "value": serialized_value,
+            "serialization": serialization,
+            "function_name": function_name,
+            "started_at": start_time,
+            "application_name": self.app_name,
+            "owner": owner_xid,
+        }
+        build = lambda: self._build_stream_write(list(keys), from_workflow=True)
+        while True:
+            completed_at = int(time.time() * 1000)
+            values["completed_at"] = completed_at
+            try:
+                with self.engine.begin() as c:
+                    row = self._execute_prepared(
+                        c,
+                        "write_stream_from_workflow",
+                        values,
+                        build,
+                        insert_columns=False,
+                    ).one()
+                    m = row._mapping
+                    recorded = self._recorded_result(
+                        workflow_uuid,
+                        function_id,
+                        function_name,
+                        m["status"],
+                        None if m["function_name"] is None else tuple(row)[1:6],
+                    )
+                    if recorded is not None:
+                        dbos_logger.debug(
+                            f"Replaying writeStream, id: {function_id}, key: {key}"
+                        )
+                        self._raise_recorded_error(recorded)
+                        return False
+                    # Raised inside the transaction, so the stream row rolls back with it.
+                    if owner_xid is not None and m["owner_xid"] != owner_xid:
+                        raise DBOSWorkflowConflictIDError(workflow_uuid)
+                    if (
+                        m["completed_at"] is None
+                        or int(m["completed_at"]) != completed_at
+                    ):
+                        raise DBOSStepNondeterminismError(workflow_uuid, function_id)
+                    return True
+            except sa.exc.IntegrityError as e:
+                if not self._is_stream_offset_conflict(e):
+                    if self._is_unique_constraint_violation(e):
+                        raise DBOSStepNondeterminismError(workflow_uuid, function_id)
+                    raise
+                dbos_logger.warning(
+                    f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
+                )
+                time.sleep(0.1)
+
     @db_retry()
     def write_stream_from_step(
         self,
@@ -6736,18 +6983,45 @@ class SystemDatabase(ABC):
             self.serializer,
         )
 
-        stmt = self._stream_insert_stmt(
-            workflow_uuid, function_id, key, serialized_value, serialization
-        )
         owner_xid = current_owner_xid(workflow_uuid)
+        keys = self._wf_values(workflow_uuid)
+        combined = owner_xid is not None and self._stream_write_in_one_statement()
+        values: Dict[str, Any] = {
+            **{f"key_{column}": value for column, value in keys.items()},
+            "wf_id": workflow_uuid,
+            "function_id": function_id,
+            "key": key,
+            "value": serialized_value,
+            "serialization": serialization,
+            "owner": owner_xid,
+        }
+        build = lambda: self._build_stream_write(list(keys), from_workflow=False)
+        stmt = (
+            None
+            if combined
+            else self._stream_insert_stmt(
+                workflow_uuid, function_id, key, serialized_value, serialization
+            )
+        )
 
         while True:
             try:
                 with self.engine.begin() as c:
-                    c.execute(stmt)
-                    # After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
-                    if owner_xid is not None:
-                        self._check_owner_txn(c, workflow_uuid, owner_xid)
+                    if stmt is None:
+                        locked_owner = self._execute_prepared(
+                            c,
+                            "write_stream_from_step",
+                            values,
+                            build,
+                            insert_columns=False,
+                        ).scalar()
+                        if locked_owner != owner_xid:
+                            raise DBOSWorkflowConflictIDError(workflow_uuid)
+                    else:
+                        c.execute(stmt)
+                        # After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
+                        if owner_xid is not None:
+                            self._check_owner_txn(c, workflow_uuid, owner_xid)
                 self._signal_notification(
                     _dbos_streams_channel, f"{workflow_uuid}::{key}"
                 )
@@ -6783,6 +7057,20 @@ class SystemDatabase(ABC):
         )
 
         start_time = int(time.time() * 1000)
+        if self._stream_write_in_one_statement():
+            if self._write_stream_from_workflow_in_one_statement(
+                workflow_uuid,
+                function_id,
+                key,
+                serialized_value,
+                serialization,
+                function_name,
+                start_time,
+            ):
+                self._signal_notification(
+                    _dbos_streams_channel, f"{workflow_uuid}::{key}"
+                )
+            return
         stmt = self._stream_insert_stmt(
             workflow_uuid,
             function_id,
@@ -6888,29 +7176,46 @@ class SystemDatabase(ABC):
         it out-of-band while the workflow is still running, so a caller that stops reading must
         first drain to the first empty offset.
         """
-        # LEFT JOIN so a workflow with nothing at offset still reports its status. The offset range
-        # keeps this a single range scan on the (workflow_uuid, key, offset) primary key.
-        join = self.tables.workflow_status.outerjoin(
-            self.tables.streams,
-            sa.and_(
-                self._wf_join(self.tables.streams, self.tables.workflow_status),
-                self.tables.streams.c.key == key,
-                self.tables.streams.c.offset >= offset,
-                self.tables.streams.c.offset < offset + limit,
-            ),
-        )
-        # Polling read (listener-less clients poll the offset) under the limiter; inside db_retry so the permit frees across backoff.
-        with self.poll_limiter, self.engine.begin() as c:
-            rows = c.execute(
-                sa.select(
-                    self.tables.workflow_status.c.status,
-                    self.tables.streams.c.value,
-                    self.tables.streams.c.serialization,
-                    self.tables.streams.c.offset,
-                )
+        keys = self._wf_values(workflow_uuid)
+        params: Dict[str, Any] = {
+            **{f"key_{column}": value for column, value in keys.items()},
+            "wf_id": workflow_uuid,
+            "key": key,
+            "start": offset,
+            "end": offset + limit,
+        }
+
+        def build() -> Any:
+            ws, st = self.tables.workflow_status, self.tables.streams
+            # LEFT JOIN so a workflow with nothing at offset still reports its status. The offset range
+            # keeps this a single range scan on the (workflow_uuid, key, offset) primary key.
+            join = ws.outerjoin(
+                st,
+                sa.and_(
+                    self._wf_join(st, ws),
+                    st.c.key == sa.bindparam("key", type_=st.c.key.type),
+                    st.c.offset >= sa.bindparam("start", type_=st.c.offset.type),
+                    st.c.offset < sa.bindparam("end", type_=st.c.offset.type),
+                ),
+            )
+            return (
+                sa.select(ws.c.status, st.c.value, st.c.serialization, st.c.offset)
                 .select_from(join)
-                .where(*self._wf(self.tables.workflow_status, workflow_uuid))
-                .order_by(self.tables.streams.c.offset)
+                .where(
+                    *[
+                        ws.c[c] == sa.bindparam(f"key_{c}", type_=ws.c[c].type)
+                        for c in keys
+                    ],
+                    ws.c.workflow_uuid
+                    == sa.bindparam("wf_id", type_=ws.c.workflow_uuid.type),
+                )
+                .order_by(st.c.offset)
+            )
+
+        # Polling read (listener-less clients poll the offset) under the limiter; inside db_retry so the permit frees across backoff.
+        with self.poll_limiter, self._single_statement_connection() as c:
+            rows = self._execute_prepared(
+                c, "read_stream_values", params, build, insert_columns=False
             ).fetchall()
 
         if not rows:

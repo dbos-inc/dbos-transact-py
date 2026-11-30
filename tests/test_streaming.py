@@ -7,7 +7,7 @@ from typing import Any, cast
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 # Public API
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -17,6 +17,8 @@ from dbos._error import (
     DBOSAwaitedWorkflowCancelledError,
     DBOSNonExistentWorkflowError,
     DBOSStreamTimeoutError,
+    DBOSUnexpectedStepError,
+    DBOSWorkflowCancelledError,
 )
 from dbos._schemas.system_database import SystemSchema
 from dbos._serialization import (
@@ -1167,6 +1169,196 @@ def test_stream_write_from_step(dbos: DBOS) -> None:
 
     # Verify the step was called exactly 4 times (3 failures + 1 success)
     assert call_count == 4
+
+
+def _stream_offsets(dbos: DBOS, wfid: str, key: str) -> list[int]:
+    streams = SystemSchema.streams
+    with dbos._sys_db.engine.begin() as c:
+        return [
+            row[0]
+            for row in c.execute(
+                sa.select(streams.c.offset)
+                .where(streams.c.workflow_uuid == wfid, streams.c.key == key)
+                .order_by(streams.c.offset)
+            )
+        ]
+
+
+def test_stream_write_replays_recorded_step(dbos: DBOS) -> None:
+    """A write whose step is already recorded writes nothing; one recorded under another name is refused."""
+
+    @DBOS.workflow()
+    def writer() -> None:
+        DBOS.write_stream("k", "a")
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        writer()
+    function_id = next(
+        step["function_id"]
+        for step in DBOS.list_workflow_steps(wfid)
+        if step["function_name"] == "DBOS.writeStream"
+    )
+    sys_db = dbos._sys_db
+    fmt = WorkflowSerializationFormat.DEFAULT
+    sys_db.write_stream_from_workflow(
+        wfid, function_id, "k", "b", serialization_type=fmt
+    )
+    with pytest.raises(DBOSUnexpectedStepError):
+        sys_db.write_stream_from_workflow(
+            wfid,
+            function_id,
+            "k",
+            "c",
+            serialization_type=fmt,
+            function_name="DBOS.closeStream",
+        )
+    assert list(DBOS.read_stream(wfid, "k")) == ["a"]
+
+
+def test_stream_write_to_cancelled_workflow_writes_nothing(dbos: DBOS) -> None:
+    """A write from a cancelled workflow raises and leaves neither a value nor a step behind."""
+
+    @DBOS.workflow()
+    def writer() -> None:
+        DBOS.write_stream("k", "a")
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        writer()
+    set_workflow_status(dbos._sys_db, wfid, "CANCELLED")
+    with pytest.raises(DBOSWorkflowCancelledError):
+        dbos._sys_db.write_stream_from_workflow(
+            wfid, 50, "k", "b", serialization_type=WorkflowSerializationFormat.DEFAULT
+        )
+    assert _stream_offsets(dbos, wfid, "k") == [0]
+    assert all(step["function_id"] != 50 for step in DBOS.list_workflow_steps(wfid))
+
+
+@pytest.mark.asyncio
+async def test_stream_concurrent_step_writers(dbos: DBOS) -> None:
+    """Concurrent steps of one workflow appending to one stream all land, at contiguous offsets."""
+    n = 16
+
+    @DBOS.step()
+    async def write_step(i: int) -> None:
+        await DBOS.write_stream_async("k", i)
+
+    @DBOS.workflow()
+    async def writer() -> None:
+        await asyncio.gather(*[write_step(i) for i in range(n)])
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        await writer()
+    values = [v async for v in DBOS.read_stream_async(wfid, "k")]
+    assert sorted(values) == list(range(n))
+    assert _stream_offsets(dbos, wfid, "k") == list(range(n))
+
+
+@pytest.mark.parametrize("writer_kind", ["workflow", "step"])
+def test_stream_write_inserts_before_taking_owner_lock(
+    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None, writer_kind: str
+) -> None:
+    """A stream write holds its new row before it waits on the workflow row's lock, the order the
+    workflow-level writes lock in, so concurrent writers cannot deadlock."""
+    started = threading.Event()
+    release = threading.Event()
+
+    @DBOS.step()
+    def write_step() -> None:
+        started.set()
+        assert release.wait(30)
+        DBOS.write_stream("k", "v")
+
+    @DBOS.workflow()
+    def writer() -> None:
+        if writer_kind == "step":
+            write_step()
+            return
+        started.set()
+        assert release.wait(30)
+        DBOS.write_stream("k", "v")
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        handle = DBOS.start_workflow(writer)
+    assert started.wait(10)
+    engine = dbos._sys_db.engine
+    ws = SystemSchema.workflow_status
+    with engine.connect() as holder:
+        txn = holder.begin()
+        holder.execute(
+            sa.select(ws.c.owner_xid)
+            .where(ws.c.workflow_uuid == wfid)
+            .with_for_update(key_share=True)
+        )
+        release.set()
+
+        def writer_waits() -> None:
+            with engine.connect() as c:
+                waiting = c.execute(
+                    sa.text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                ).scalar()
+            assert waiting
+
+        retry_until_success(writer_waits, interval=0.05, max_attempts=200)
+        # The writer's uncommitted row at offset 0 blocks a second insert there.
+        with engine.connect() as probe:
+            probe.execute(sa.text("SET lock_timeout = '200ms'"))
+            with pytest.raises(OperationalError, match="lock timeout"):
+                probe.execute(
+                    sa.insert(SystemSchema.streams).values(
+                        workflow_uuid=wfid,
+                        key="k",
+                        value="probe",
+                        offset=0,
+                        function_id=999,
+                    )
+                )
+            probe.rollback()
+        txn.rollback()
+    handle.get_result()
+    assert list(DBOS.read_stream(wfid, "k")) == ["v"]
+
+
+@pytest.mark.parametrize("writer_kind", ["workflow", "step"])
+def test_stream_write_is_one_statement(
+    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None, writer_kind: str
+) -> None:
+    """On Postgres a stream write, from a workflow or a step, issues one statement in its transaction."""
+    statements: list[str] = []
+    wfid = str(uuid.uuid4())
+
+    def capture(
+        conn: Any, cursor: Any, statement: str, params: Any, context: Any, many: bool
+    ) -> None:
+        if isinstance(params, dict) and wfid in params.values():
+            statements.append(statement)
+
+    def write() -> None:
+        engine = dbos._sys_db.engine
+        sa_event.listen(engine, "before_cursor_execute", capture)
+        try:
+            DBOS.write_stream("k", "v")
+        finally:
+            sa_event.remove(engine, "before_cursor_execute", capture)
+
+    @DBOS.step()
+    def write_step() -> None:
+        write()
+
+    @DBOS.workflow()
+    def writer() -> None:
+        if writer_kind == "step":
+            write_step()
+        else:
+            write()
+
+    with SetWorkflowID(wfid):
+        writer()
+    assert len(statements) == 1, statements
+    assert list(DBOS.read_stream(wfid, "k")) == ["v"]
 
 
 @pytest.mark.asyncio

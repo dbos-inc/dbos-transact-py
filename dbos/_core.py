@@ -3412,6 +3412,29 @@ def read_stream(
         sys_db.unregister_stream_listener(payload, event)
 
 
+class _UndecodableStreamValue:
+    """A read-ahead stream value whose deserialization failed, raised when it is delivered."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+
+def _read_stream_values_decoded(
+    sys_db: "SystemDatabase", workflow_id: str, key: str, offset: int, limit: int
+) -> Tuple[Optional[str], List[Tuple[Optional[str], Optional[str], Any]]]:
+    """read_stream_values, deserializing in the same hop off the event loop, as a custom serializer may
+    block. A failure is raised at its value's turn, so earlier values arrive first."""
+    status, values = sys_db.read_stream_values(workflow_id, key, offset, limit)
+    decoded: List[Tuple[Optional[str], Optional[str], Any]] = []
+    for value, serialization in values:
+        try:
+            item: Any = deserialize_value(value, serialization, sys_db.serializer)
+        except Exception as e:
+            item = _UndecodableStreamValue(e)
+        decoded.append((value, serialization, item))
+    return status, decoded
+
+
 async def read_stream_async(
     sys_db: "SystemDatabase",
     workflow_id: str,
@@ -3444,17 +3467,23 @@ async def read_stream_async(
         event, payload = sys_db.register_stream_listener(workflow_id, key)
     final_read = False
     # Serialized values read ahead of offset; pending[0] is always the value at offset.
-    pending: Deque[Tuple[Optional[str], Optional[str]]] = deque()
+    pending: Deque[Tuple[Optional[str], Optional[str], Any]] = deque()
     try:
         while True:
             # One step per delivered value, reserved before the read so it spans the wait.
             step_ctx = recorder.begin()
-            await asyncio.to_thread(recorder.check_cancelled)
+            # Without a step to record, the recorder has nothing to check, so skip its thread hops.
+            if step_ctx is not None:
+                await asyncio.to_thread(recorder.check_cancelled)
             # The timeout is per value: the clock restarts every time one is delivered.
             deadline = (
                 time.time() + timeout_seconds if timeout_seconds is not None else None
             )
-            recorded = await asyncio.to_thread(recorder.replay, step_ctx)
+            recorded = (
+                _no_recorded_value
+                if step_ctx is None
+                else await asyncio.to_thread(recorder.replay, step_ctx)
+            )
             if recorded is not _no_recorded_value:
                 # Settled from history, so the step is no longer in flight.
                 recorder.end()
@@ -3463,7 +3492,7 @@ async def read_stream_async(
                 yield recorded
                 offset += 1
                 continue
-            row: Optional[Tuple[Optional[str], Optional[str]]] = None
+            row: Optional[Tuple[Optional[str], Optional[str], Any]] = None
             while True:
                 if pending:
                     # Read ahead by an earlier round trip; written values never change.
@@ -3475,7 +3504,12 @@ async def read_stream_async(
                 # One round trip for the next values and the workflow's status.
                 with bind_shard_keys(target_key):
                     status, values = await asyncio.to_thread(
-                        sys_db.read_stream_values, workflow_id, key, offset, batch_size
+                        _read_stream_values_decoded,
+                        sys_db,
+                        workflow_id,
+                        key,
+                        offset,
+                        batch_size,
                     )
                 if status is None:
                     raise DBOSNonExistentWorkflowError("target", workflow_id)
@@ -3483,7 +3517,7 @@ async def read_stream_async(
                     row = values[0]
                     # A rewind can delete a close sentinel, so read one only at its own offset.
                     for later in values[1:]:
-                        if is_serialized_stream_closed_sentinel(*later):
+                        if is_serialized_stream_closed_sentinel(later[0], later[1]):
                             break
                         pending.append(later)
                     break
@@ -3508,24 +3542,22 @@ async def read_stream_async(
                         )
                         raise error
                     wait_for = min(remaining, polling_interval)
-                await asyncio.to_thread(recorder.check_cancelled)
+                if step_ctx is not None:
+                    await asyncio.to_thread(recorder.check_cancelled)
                 await event.wait_async(timeout=wait_for)
-            # Deserialized only when delivered, off the event loop as a custom serializer may block.
-            value = (
-                _no_stream_value
-                if row is None
-                else await asyncio.to_thread(
-                    deserialize_value, row[0], row[1], sys_db.serializer
-                )
-            )
+            value = _no_stream_value if row is None else row[2]
+            if isinstance(value, _UndecodableStreamValue):
+                raise value.error
             if value is _no_stream_value or is_stream_closed_sentinel(value):
                 # The end is recorded too, so a replay stops exactly where this read did.
-                await asyncio.to_thread(
-                    recorder.record, step_ctx, _dbos_stream_closed_sentinel
-                )
+                if step_ctx is not None:
+                    await asyncio.to_thread(
+                        recorder.record, step_ctx, _dbos_stream_closed_sentinel
+                    )
                 return
             # Recorded before the yield, so a crash after the workflow acts on the value still replays it.
-            await asyncio.to_thread(recorder.record, step_ctx, value)
+            if step_ctx is not None:
+                await asyncio.to_thread(recorder.record, step_ctx, value)
             yield value
             offset += 1
     finally:
