@@ -18,6 +18,7 @@ import pytest
 import sqlalchemy as sa
 from psycopg import errors
 from pydantic import BaseModel
+from sqlalchemy import event as sa_event
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from dbos import (
@@ -4482,8 +4483,8 @@ def test_idle_queue_poll_skips_dequeue(dbos: DBOS, skip_with_sharding: None) -> 
     lock = threading.Lock()
     poll_queue = dbos._sys_db.poll_queue
 
-    def counting_poll_queue(queue: Queue) -> Any:
-        result = poll_queue(queue)
+    def counting_poll_queue(queue: Queue, **kwargs: Any) -> Any:
+        result = poll_queue(queue, **kwargs)
         name = threading.current_thread().name
         with lock:
             polls[name] = polls.get(name, 0) + 1
@@ -4526,6 +4527,77 @@ def test_idle_queue_poll_skips_dequeue(dbos: DBOS, skip_with_sharding: None) -> 
     limited = queues["limited"].enqueue(workflow, 2)
     assert partitioned.get_result() == 1
     assert limited.get_result() == 2
+
+
+def test_full_worker_poll_skips_probe(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
+) -> None:
+    """A worker at its concurrency cap reloads its config but never probes for enqueued work."""
+    started = threading.Event()
+    release = threading.Event()
+
+    @DBOS.workflow()
+    def blocked(x: int) -> int:
+        started.set()
+        release.wait()
+        return x
+
+    queue = DBOS.register_queue(
+        f"full-{uuid.uuid4().hex[:8]}", worker_concurrency=1, polling_interval_sec=0.01
+    )
+    thread = f"queue-worker-{queue.name}"
+    first = queue.enqueue(blocked, 1)
+    # Once its body runs, the first workflow counts against the worker's cap.
+    assert started.wait(timeout=10)
+    second = queue.enqueue(blocked, 2)
+
+    statements: List[str] = []
+    polls = 0
+    lock = threading.Lock()
+    poll_queue = dbos._sys_db.poll_queue
+
+    def counting_poll_queue(queue: Queue, **kwargs: Any) -> Any:
+        nonlocal polls
+        result = poll_queue(queue, **kwargs)
+        if threading.current_thread().name == thread:
+            with lock:
+                polls += 1
+        return result
+
+    def before_cursor_execute(
+        conn: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        if threading.current_thread().name == thread:
+            with lock:
+                statements.append(statement)
+
+    def polled_while_full() -> None:
+        with lock:
+            assert polls >= 3, polls
+
+    sa_event.listen(dbos._sys_db.engine, "before_cursor_execute", before_cursor_execute)
+    monkeypatch.setattr(dbos._sys_db, "poll_queue", counting_poll_queue)
+    try:
+        retry_until_success(polled_while_full, interval=0.1, max_attempts=100)
+    finally:
+        monkeypatch.undo()
+        sa_event.remove(
+            dbos._sys_db.engine, "before_cursor_execute", before_cursor_execute
+        )
+    with lock:
+        polled = list(statements)
+    # Only the config reload ran; a probe or dequeue would read workflow_status.
+    assert polled and not [s for s in polled if "workflow_status" in s], polled
+    assert second.get_status().status == WorkflowStatusString.ENQUEUED.value
+
+    release.set()
+    assert first.get_result() == 1
+    assert second.get_result() == 2
 
 
 def test_idle_queue_probe_query_plan(

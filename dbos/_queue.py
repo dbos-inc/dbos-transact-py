@@ -885,7 +885,10 @@ def queue_worker_thread(
         if not dbos._sys_db.sharded:
             # One transaction reloads the config and checks for enqueued work, so an idle poll costs one commit and skips the dequeue.
             try:
-                latest, scopes = dbos._sys_db.poll_queue(queue)
+                # The budget is checked against the reloaded config, inside the poll.
+                latest, scopes = dbos._sys_db.poll_queue(
+                    queue, has_room=lambda q: worker_budget(q, worker_load()) > 0
+                )
             except Exception as e:
                 if not stop_event.is_set():
                     dbos.logger.warning(f"Exception polling queue {queue.name}: {e}")

@@ -5557,11 +5557,12 @@ class SystemDatabase(ABC):
 
     @db_retry()
     def poll_queue(
-        self, queue: "Queue"
+        self,
+        queue: "Queue",
+        has_room: Optional[Callable[["Queue"], bool]] = None,
     ) -> Tuple[Optional["Queue"], List[Optional[str]]]:
-        """An unsharded queue worker's reads before each dequeue, in one transaction: the
-        queue's current config (None once its row is deleted; a queue the database does not
-        back is returned as is) and its dequeue scopes, none while nothing is enqueued.
+        """An unsharded worker's per-poll reads in one transaction: the reloaded config (None once
+        deleted) and its dequeue scopes, none while nothing is enqueued or has_room(config) is false.
         """
         ws = self.tables.workflow_status
         with self.engine.begin() as c:
@@ -5570,6 +5571,9 @@ class SystemDatabase(ABC):
                 latest = self.get_queue(queue.name, conn=c)
             if latest is None:
                 return None, []
+            # A full worker would claim nothing, so skip the probe.
+            if has_room is not None and not has_room(latest):
+                return latest, []
             # Every dequeue claims only rows matching this, so no row means nothing to claim.
             enqueued = c.execute(
                 sa.select(sa.literal(1))
