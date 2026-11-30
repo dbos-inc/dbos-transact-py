@@ -1,7 +1,6 @@
 import asyncio
 import importlib.metadata
 import os
-import sqlite3
 import sys
 import threading
 import uuid
@@ -20,6 +19,10 @@ def sqlite_has_subsec() -> bool:
     which millisecond timestamps need. This depends on the SQLite library, not on the
     Python version: Python 3.12 on Debian 12 links SQLite 3.40, where
     unixepoch('subsec') returns NULL."""
+    try:
+        import sqlite3
+    except ImportError:
+        return False
     return sqlite3.sqlite_version_info >= (3, 42, 0)
 
 
