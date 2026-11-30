@@ -46,6 +46,7 @@ from dbos._utils import (
     retriable_postgres_exception,
     retriable_sqlite_exception,
     serialization_failure,
+    sqlite_has_subsec,
 )
 
 from ._context import (
@@ -1178,9 +1179,9 @@ class SystemDatabase(ABC):
 
     def _now_ms_sql(self) -> Any:
         # Cast to BIGINT: EXTRACT yields numeric, which casts any bigint column compared against it, costing that column its index.
-        # SQLite's CURRENT_TIMESTAMP is second-precision; use unixepoch('subsec') for ms.
+        # SQLite's CURRENT_TIMESTAMP is second-precision; use unixepoch('subsec') for ms where SQLite has it.
         if self.engine.dialect.name == "sqlite":
-            if sys.version_info >= (3, 12):
+            if sqlite_has_subsec():
                 return sa.cast(sa.func.unixepoch("subsec") * 1000, sa.BigInteger)
             return sa.cast(sa.func.strftime("%s", "now") * 1000, sa.BigInteger)
         return sa.cast(sa.func.extract("epoch", sa.func.now()) * 1000, sa.BigInteger)
@@ -5556,6 +5557,39 @@ class SystemDatabase(ABC):
         """Scopes a queue's workers dequeue from in turn; one unkeyed scope unless sharded."""
         return [None]
 
+    @db_retry()
+    def poll_queue(
+        self,
+        queue: "Queue",
+        has_room: Optional[Callable[["Queue"], bool]] = None,
+    ) -> Tuple[Optional["Queue"], List[Optional[str]]]:
+        """An unsharded worker's per-poll reads in one transaction: the reloaded config (None once
+        deleted) and its dequeue scopes, none while nothing is enqueued or has_room(config) is false.
+        """
+        ws = self.tables.workflow_status
+        with self.engine.begin() as c:
+            latest: Optional["Queue"] = queue
+            if queue.database_backed_queue:
+                latest = self.get_queue(queue.name, conn=c)
+            if latest is None:
+                return None, []
+            # A full worker would claim nothing, so skip the probe.
+            if has_room is not None and not has_room(latest):
+                return latest, []
+            # Every dequeue claims only rows matching this, so no row means nothing to claim.
+            enqueued = c.execute(
+                sa.select(sa.literal(1))
+                .where(*self._scoped(ws))
+                .where(ws.c.queue_name == queue.name)
+                .where(ws.c.status == WorkflowStatusString.ENQUEUED.value)
+                .where(self._in_flight_status_prover())
+                .where(self._name_filter(ws.c.application_name, self.app_name))
+                # Index order keeps Postgres on the in-flight index; a bare LIMIT 1 can bet on a sequential scan when other queues hold ENQUEUED rows.
+                .order_by(ws.c.priority.asc(), ws.c.created_at.asc())
+                .limit(1)
+            ).first()
+            return latest, [None] if enqueued is not None else []
+
     def is_lock_conflict(self, error: DBAPIError) -> bool:
         """Whether a dequeue failed because another worker holds the rows it needs."""
         return isinstance(error.orig, pg_errors.LockNotAvailable)
@@ -6471,8 +6505,9 @@ class SystemDatabase(ABC):
         self, statuses: List[WorkflowStatusInternal]
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """The status and input rows a batch insert writes for these ENQUEUED workflows."""
-        # Stamp created_at monotonic within each partition key so per-key order holds across batches; unordered rows (no key) get wall-clock time.
+        # Stamp created_at monotonic within each partition key so per-key order holds across batches; unordered rows (no key) get the database's statement time, as a single insert does.
         now_ms = int(time.time() * 1000)
+        db_now_ms = self._statement_ms_sql()
         # On first sight of a key, seed its cursor from the DB high-water mark so per-key order survives a restart/rebalance instead of resetting to wall-clock.
         # Cursors are scoped per (queue, partition key), matching how the dequeue query orders rows.
         batch_keys = {
@@ -6485,7 +6520,7 @@ class SystemDatabase(ABC):
                 k for k in batch_keys if k not in self._batch_created_at_cursors
             ]
         seeds = self._max_partition_key_created_at(unseen_keys)
-        created_ats: List[int] = []
+        created_ats: List[Any] = []
         with self._batch_created_at_lock:
             for seeded_key, seeded_max in seeds.items():
                 # Advance past the DB high-water mark; max() guards a concurrent batch that already advanced this key.
@@ -6496,7 +6531,7 @@ class SystemDatabase(ABC):
             for status in statuses:
                 partition_key = status["queue_partition_key"]
                 if partition_key is None:
-                    created_ats.append(now_ms)
+                    created_ats.append(db_now_ms)
                     continue
                 key = (status["queue_name"], partition_key)
                 value = next_for_key.get(key)
