@@ -7,7 +7,7 @@ from typing import Any, cast
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 # Public API
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -1203,6 +1203,72 @@ async def test_stream_concurrent_step_writers(dbos: DBOS) -> None:
     assert _stream_offsets(dbos, wfid, "k") == list(range(n))
 
 
+@pytest.mark.parametrize("writer_kind", ["workflow", "step"])
+def test_stream_write_inserts_before_taking_owner_lock(
+    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None, writer_kind: str
+) -> None:
+    """A stream write holds its new row before it waits on the workflow row's lock, the order the
+    workflow-level writes lock in, so concurrent writers cannot deadlock."""
+    started = threading.Event()
+    release = threading.Event()
+
+    @DBOS.step()
+    def write_step() -> None:
+        started.set()
+        assert release.wait(30)
+        DBOS.write_stream("k", "v")
+
+    @DBOS.workflow()
+    def writer() -> None:
+        if writer_kind == "step":
+            write_step()
+            return
+        started.set()
+        assert release.wait(30)
+        DBOS.write_stream("k", "v")
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        handle = DBOS.start_workflow(writer)
+    assert started.wait(10)
+    engine = dbos._sys_db.engine
+    ws = SystemSchema.workflow_status
+    with engine.connect() as holder:
+        txn = holder.begin()
+        holder.execute(
+            sa.select(ws.c.owner_xid)
+            .where(ws.c.workflow_uuid == wfid)
+            .with_for_update(key_share=True)
+        )
+        release.set()
+
+        def writer_waits() -> None:
+            with engine.connect() as c:
+                waiting = c.execute(
+                    sa.text("SELECT count(*) FROM pg_locks WHERE NOT granted")
+                ).scalar()
+            assert waiting
+
+        retry_until_success(writer_waits, interval=0.05, max_attempts=200)
+        # The writer's uncommitted row at offset 0 blocks a second insert there.
+        with engine.connect() as probe:
+            probe.execute(sa.text("SET lock_timeout = '200ms'"))
+            with pytest.raises(OperationalError, match="lock timeout"):
+                probe.execute(
+                    sa.insert(SystemSchema.streams).values(
+                        workflow_uuid=wfid,
+                        key="k",
+                        value="probe",
+                        offset=0,
+                        function_id=999,
+                    )
+                )
+            probe.rollback()
+        txn.rollback()
+    handle.get_result()
+    assert list(DBOS.read_stream(wfid, "k")) == ["v"]
+
+
 @pytest.mark.asyncio
 async def test_async_stream_basic_write_read(dbos: DBOS) -> None:
     """Test basic async stream write and read functionality."""
@@ -1796,7 +1862,9 @@ def _insert_stream_value_without_notifying(
         value, WorkflowSerializationFormat.DEFAULT, sys_db.serializer
     )
     with sys_db.engine.begin() as c:
-        sys_db._insert_stream_value(c, workflow_id, 0, key, serialized, serialization)
+        sys_db._write_stream_value_txn(
+            c, workflow_id, 0, key, serialized, serialization, owner_xid=None
+        )
 
 
 def test_read_stream_timeout(dbos: DBOS, client: DBOSClient) -> None:
