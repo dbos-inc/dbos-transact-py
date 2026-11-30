@@ -516,33 +516,34 @@ class PostgresSystemDatabase(SystemDatabase):
             if was_empty:
                 self._notifier_condition.notify()
 
-    def _wait_for_notification_batch(self) -> bool:
-        """Wait for pending work and its fixed coalescing deadline, or stop."""
-        with self._notifier_condition:
-            if not self._run_background_processes:
-                return False
-            if not any(self._pending_notifications.values()):
-                self._notifier_condition.wait(timeout=1.0)
-            if not self._run_background_processes or not any(
-                self._pending_notifications.values()
-            ):
-                return False
-
-            deadline = time.monotonic() + self._notification_coalesce_sec
-            while self._run_background_processes:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return True
-                self._notifier_condition.wait(timeout=min(remaining, 1.0))
-            return False
-
     def run_notifier(self) -> None:
         """Flush coalesced notifications after work arrives, keeping the async-notify queue lock off the write path."""
         if not self.use_listen_notify:
             return
+
+        def wait_for_batch() -> bool:
+            """Wait for pending work and its fixed coalescing deadline; False if there is none yet or the notifier is stopping."""
+            with self._notifier_condition:
+                if not self._run_background_processes:
+                    return False
+                if not any(self._pending_notifications.values()):
+                    self._notifier_condition.wait(timeout=1.0)
+                if not self._run_background_processes or not any(
+                    self._pending_notifications.values()
+                ):
+                    return False
+
+                deadline = time.monotonic() + self._notification_coalesce_sec
+                while self._run_background_processes:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return True
+                    self._notifier_condition.wait(timeout=min(remaining, 1.0))
+                return False
+
         while self._run_background_processes:
             try:
-                if self._wait_for_notification_batch():
+                if wait_for_batch():
                     self._flush_notifications()
             except Exception as e:
                 # Last resort: a failing flush logs and drops its batch internally, so this catches only unexpected errors, which must not kill the sole push path.
