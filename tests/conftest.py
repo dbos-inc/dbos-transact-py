@@ -585,17 +585,22 @@ def retry_until_success(
 
 
 def wait_for_client_listener(client: DBOSClient) -> None:
-    """Block until a use_listen_notify client's listener has issued its LISTENs.
+    """Block until a use_listen_notify client's listener has issued its LISTENs."""
+    wait_for_listener(cast(PostgresSystemDatabase, client._sys_db))
 
-    The listener thread starts asynchronously in the constructor, so a notification
-    committed before its LISTEN lands is dropped (Postgres does not replay to a
-    session that subscribes late) and the waiter then blocks until its 60s fallback
-    re-check. Tests that fire a notification must gate on this first.
+
+def wait_for_listener(sys_db: PostgresSystemDatabase) -> None:
+    """Block until a system database's notification listener has issued its LISTENs.
+
+    The listener thread starts asynchronously (at launch, or in a client's
+    constructor), so a notification committed before its LISTEN lands is dropped
+    (Postgres does not replay to a session that subscribes late) and the waiter then
+    blocks until its 60s fallback re-check. Tests that fire a notification must gate
+    on this first.
 
     The listener holds _listener_thread_lock across connecting and issuing every
     LISTEN, so acquiring that lock and observing a connection proves they are live.
     """
-    sys_db = cast(PostgresSystemDatabase, client._sys_db)
 
     def listener_ready() -> None:
         with sys_db._listener_thread_lock:
