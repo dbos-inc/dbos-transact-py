@@ -93,10 +93,20 @@ def test_package(
             )
 
             # initalize the app with dbos scaffolding
-            subprocess.check_call(
-                ["dbos", "init", template_name, "--template", template_name],
-                cwd=temp_path,
-            )
+            def init_app() -> None:
+                # dbos-app-starter downloads from the GitHub API, and init prints a failed download instead of exiting nonzero, so retry until main.py arrives.
+                result = subprocess.run(
+                    ["dbos", "init", template_name, "--template", template_name],
+                    cwd=temp_path,
+                    capture_output=True,
+                    text=True,
+                )
+                root = Path(temp_path)
+                assert any(root.glob("main.py")) or any(
+                    root.glob("*/main.py")
+                ), f"dbos init produced no main.py:\n{result.stdout}{result.stderr}"
+
+            retry_until_success(init_app)
             port = serve_on_free_port(temp_path)
 
             # Run schema migration
