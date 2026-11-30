@@ -6791,10 +6791,10 @@ class SystemDatabase(ABC):
                 # Only an offset conflict resolves on retry; anything else would spin forever.
                 if not self._is_unique_constraint_violation(e):
                     raise
-                dbos_logger.warning(
+                # The violation means the rival writer committed, so an immediate retry sees its offset.
+                dbos_logger.debug(
                     f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
                 )
-                time.sleep(0.1)
                 continue
 
     @db_retry()
@@ -6844,10 +6844,9 @@ class SystemDatabase(ABC):
                     # Only an offset conflict is worth retrying; see write_stream_from_step.
                     if not self._is_unique_constraint_violation(e):
                         raise
-                    dbos_logger.warning(
+                    dbos_logger.debug(
                         f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
                     )
-                    time.sleep(0.1)
                     continue
 
                 output: OperationResultInternal = {
