@@ -6836,7 +6836,8 @@ class SystemDatabase(ABC):
         step: Optional[OperationResultInternal] = None,
     ) -> None:
         """Insert a stream value at the next offset, check the writer still owns the workflow, and
-        record step if given. Outside SQLite one statement does all three."""
+        record step if given. With an owner on an unsharded Postgres-family database, one statement does all three.
+        """
         keys = self._wf_values(workflow_uuid)
         values: Dict[str, Any] = {
             **{f"key_{column}": value for column, value in keys.items()},
@@ -6847,8 +6848,8 @@ class SystemDatabase(ABC):
             "serialization": serialization,
         }
         completed_at = int(time.time() * 1000)
-        # SQLite cannot put an INSERT in a WITH clause; without an owner there is no lock to take.
-        if self._is_sqlite or owner_xid is None:
+        # SQLite cannot put an INSERT in a WITH clause, routers get plain statements, and no owner means no lock.
+        if self._is_sqlite or self.sharded or owner_xid is None:
             self._execute_prepared(
                 conn,
                 "insert_stream_value",
