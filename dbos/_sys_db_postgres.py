@@ -516,6 +516,9 @@ class PostgresSystemDatabase(SystemDatabase):
             if was_empty:
                 self._notifier_condition.notify()
 
+    # Longest the notifier waits before rechecking for work and shutdown without being woken; a backstop, as signals and stop wake it.
+    _notifier_max_wait_sec: float = 1.0
+
     def run_notifier(self) -> None:
         """Flush coalesced notifications after work arrives, keeping the async-notify queue lock off the write path."""
         if not self.use_listen_notify:
@@ -527,7 +530,7 @@ class PostgresSystemDatabase(SystemDatabase):
                 if not self._run_background_processes:
                     return False
                 if not any(self._pending_notifications.values()):
-                    self._notifier_condition.wait(timeout=1.0)
+                    self._notifier_condition.wait(timeout=self._notifier_max_wait_sec)
                 if not self._run_background_processes or not any(
                     self._pending_notifications.values()
                 ):
@@ -538,7 +541,9 @@ class PostgresSystemDatabase(SystemDatabase):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         return True
-                    self._notifier_condition.wait(timeout=min(remaining, 1.0))
+                    self._notifier_condition.wait(
+                        timeout=min(remaining, self._notifier_max_wait_sec)
+                    )
                 return False
 
         while self._run_background_processes:

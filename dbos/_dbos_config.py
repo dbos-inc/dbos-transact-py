@@ -249,7 +249,7 @@ def translate_dbos_config_to_config_file(config: DBOSConfig) -> ConfigFile:
         ] = interval
     if "notification_coalesce_sec" in config:
         coalesce = config["notification_coalesce_sec"]
-        # Reject NaN/inf too (they slip past a bare < 0.001) so run_notifier's time.sleep can't crash.
+        # Reject NaN/inf too (they slip past a bare < 0.001): run_notifier's coalescing deadline must be finite, or pending notifications would never flush.
         if coalesce is not None and (not math.isfinite(coalesce) or coalesce < 0.001):
             raise DBOSInitializationError(
                 f"notification_coalesce_sec must be a finite number at least 0.001 seconds, got {coalesce}"

@@ -32,6 +32,7 @@ from tests.conftest import (
     retry_until_success,
     set_workflow_status,
     wait_for_client_listener,
+    wait_for_listener,
 )
 
 
@@ -735,14 +736,26 @@ def _recorded_pg_notify(sys_db: PostgresSystemDatabase) -> Iterator[list[list[st
         sa_event.remove(sys_db.engine, "before_cursor_execute", record)
 
 
+def _stretch_notifier_backstop(
+    sys_db: PostgresSystemDatabase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raise the notifier's unwoken-wait backstop from 1s to 30s, so a missing wakeup stalls the test past any timeout instead of hiding behind a 1s recheck."""
+    monkeypatch.setattr(sys_db, "_notifier_max_wait_sec", 30.0)
+    # Wake the notifier out of the 1s wait it is already in; it finds no work and its next wait uses the new value.
+    with sys_db._notifier_condition:
+        sys_db._notifier_condition.notify_all()
+
+
 def test_stream_notifier_waits_for_work(
     dbos: DBOS,
     skip_with_sqlite: None,
     skip_with_sharding: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The notifier does not flush while idle, and a signal wakes it to push promptly."""
+    """The notifier does not flush while idle, and a signal wakes it to push."""
     sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    wait_for_listener(sys_db)
+    _stretch_notifier_backstop(sys_db, monkeypatch)
     real_flush = sys_db._flush_notifications
     flushes = 0
 
@@ -759,7 +772,8 @@ def test_stream_notifier_waits_for_work(
     event, payload_key = sys_db.register_stream_listener(wfid, "key")
     try:
         sys_db._signal_notification(_dbos_streams_channel, f"{wfid}::key")
-        assert event.wait(timeout=0.5), "notifier did not promptly push signaled work"
+        # Without the signal's wakeup, the notifier would sleep out its 30s backstop.
+        assert event.wait(timeout=10), "notifier did not push signaled work"
         assert flushes == 1
     finally:
         sys_db.unregister_stream_listener(payload_key, event)
@@ -841,6 +855,7 @@ def test_stream_notifier_stops_promptly(
     (notifier_thread,) = [
         t for t in dbos._background_threads if t.name.endswith("(run_notifier)")
     ]
+    _stretch_notifier_backstop(sys_db, monkeypatch)
     monkeypatch.setattr(sys_db, "_notification_coalesce_sec", 30.0)
     payload = f"{uuid.uuid4()}::shutdown"
     with _recorded_pg_notify(sys_db) as batches:
@@ -848,9 +863,9 @@ def test_stream_notifier_stops_promptly(
             sys_db._signal_notification(_dbos_streams_channel, payload)
         time.sleep(0.1)  # Let the notifier settle into its wait
         sys_db.stop_background_processes()
-        # Without a wakeup, the idle wait lasts 1s and the coalescing wait 30s.
-        notifier_thread.join(timeout=0.5)
-        assert not notifier_thread.is_alive(), "notifier did not stop promptly"
+        # Without the stop's wakeup, the notifier would sleep out its 30s backstop or coalescing window.
+        notifier_thread.join(timeout=10)
+        assert not notifier_thread.is_alive(), "stopping did not wake the notifier"
         assert batches == ([[payload]] if pending else [])
 
 
@@ -999,6 +1014,7 @@ def test_stream_notifier_survives_flush_error(
     monkeypatch.setattr(sys_db, "_flush_notifications", flaky_flush)
     good_wf = str(uuid.uuid4())
     good_key = "post_error"
+    wait_for_listener(sys_db)
     event, payload_key = sys_db.register_stream_listener(good_wf, good_key)
     try:
         sys_db._signal_notification(_dbos_streams_channel, f"{good_wf}::{good_key}")
