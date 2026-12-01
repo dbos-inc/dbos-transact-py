@@ -1655,8 +1655,7 @@ class DBOS:
                 function call.
             durable_retries(bool): If True, retry durably: checkpoint each attempt and
                 each backoff sleep as its own step, so a recovered workflow resumes from its
-                last attempt. Implies `retries_allowed`. The step reserves
-                `2 * max_attempts - 1` step IDs.
+                last attempt.
 
         """
 
