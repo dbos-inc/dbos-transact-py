@@ -573,8 +573,8 @@ class PostgresSystemDatabase(SystemDatabase):
             if not batch:
                 continue
             try:
-                # One statement, one transaction: one round trip and one acquisition of the async-notify queue lock; unnest emits one notification per payload.
-                with self.engine.begin() as c:
+                # One autocommit statement: one round trip and one acquisition of the async-notify queue lock; unnest emits one notification per payload.
+                with self._single_statement_connection() as c:
                     c.execute(
                         sa.text(
                             "SELECT pg_notify(:channel, p) FROM unnest(CAST(:payloads AS text[])) AS p"

@@ -31,6 +31,7 @@ from tests.conftest import (
     reexecute_workflow_by_id,
     retry_until_success,
     set_workflow_status,
+    using_sqlite,
     wait_for_client_listener,
     wait_for_listener,
 )
@@ -65,6 +66,18 @@ def test_basic_stream_write_read(dbos: DBOS) -> None:
         read_values.append(value)
 
     assert read_values == test_values
+
+    # Single statements run in autocommit, which must not outlive their checkout.
+    if not using_sqlite():
+        engine = dbos._sys_db.engine
+        pool = cast(sa.pool.QueuePool, engine.pool)
+        # At least one, even if background threads hold every pooled connection right now.
+        idle = [engine.raw_connection() for _ in range(max(1, pool.checkedin()))]
+        try:
+            assert not any(getattr(c.driver_connection, "autocommit") for c in idle)
+        finally:
+            for c in idle:
+                c.close()
 
 
 def test_stream_read_offset(dbos: DBOS) -> None:
@@ -1909,9 +1922,10 @@ def _insert_stream_value_without_notifying(
     serialized, serialization = serialize_value(
         value, WorkflowSerializationFormat.DEFAULT, sys_db.serializer
     )
-    stmt = sys_db._stream_insert_stmt(workflow_id, 0, key, serialized, serialization)
     with sys_db.engine.begin() as c:
-        c.execute(stmt)
+        sys_db._write_stream_value_txn(
+            c, workflow_id, 0, key, serialized, serialization, owner_xid=None
+        )
 
 
 def test_read_stream_timeout(dbos: DBOS, client: DBOSClient) -> None:
@@ -2312,7 +2326,8 @@ async def test_stream_array_like_values_async(dbos: DBOS, client: DBOSClient) ->
     assert (await DBOS.read_stream_offset_async(wfid, stream_key, 0)).tag == "a"
 
 
-def test_read_stream_notices_cancellation(dbos: DBOS) -> None:
+@pytest.mark.parametrize("reader", ["sync", "async"])
+def test_read_stream_notices_cancellation(dbos: DBOS, reader: str) -> None:
     """A reader waiting on a live producer observes its own cancellation, rather than blocking
     until the producer finishes."""
     stream_key = "cancel_stream"
@@ -2333,13 +2348,24 @@ def test_read_stream_notices_cancellation(dbos: DBOS) -> None:
             entered.set()
         return seen
 
+    @DBOS.workflow()
+    async def async_reader_workflow(target_id: str) -> list[Any]:
+        seen: list[Any] = []
+        async for value in DBOS.read_stream_async(target_id, stream_key):
+            seen.append(value)
+            entered.set()
+        return seen
+
     wfid = str(uuid.uuid4())
     with SetWorkflowID(wfid):
         writer_handle = DBOS.start_workflow(writer_workflow)
     try:
         reader_id = str(uuid.uuid4())
         with SetWorkflowID(reader_id):
-            reader_handle = DBOS.start_workflow(reader_workflow, wfid)
+            reader_fn: Any = (
+                reader_workflow if reader == "sync" else async_reader_workflow
+            )
+            reader_handle = DBOS.start_workflow(reader_fn, wfid)
         assert entered.wait(10)
         DBOS.cancel_workflow(reader_id)
         with pytest.raises(DBOSAwaitedWorkflowCancelledError):

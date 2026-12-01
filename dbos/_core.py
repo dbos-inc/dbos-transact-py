@@ -3449,12 +3449,18 @@ async def read_stream_async(
         while True:
             # One step per delivered value, reserved before the read so it spans the wait.
             step_ctx = recorder.begin()
-            await asyncio.to_thread(recorder.check_cancelled)
+            # Without a step to record, the recorder has nothing to check, so skip its thread hops.
+            if step_ctx is not None:
+                await asyncio.to_thread(recorder.check_cancelled)
             # The timeout is per value: the clock restarts every time one is delivered.
             deadline = (
                 time.time() + timeout_seconds if timeout_seconds is not None else None
             )
-            recorded = await asyncio.to_thread(recorder.replay, step_ctx)
+            recorded = (
+                _no_recorded_value
+                if step_ctx is None
+                else await asyncio.to_thread(recorder.replay, step_ctx)
+            )
             if recorded is not _no_recorded_value:
                 # Settled from history, so the step is no longer in flight.
                 recorder.end()
@@ -3508,24 +3514,25 @@ async def read_stream_async(
                         )
                         raise error
                     wait_for = min(remaining, polling_interval)
-                await asyncio.to_thread(recorder.check_cancelled)
+                if step_ctx is not None:
+                    await asyncio.to_thread(recorder.check_cancelled)
                 await event.wait_async(timeout=wait_for)
-            # Deserialized only when delivered, off the event loop as a custom serializer may block.
+            # Deserialized only when delivered.
             value = (
                 _no_stream_value
                 if row is None
-                else await asyncio.to_thread(
-                    deserialize_value, row[0], row[1], sys_db.serializer
-                )
+                else deserialize_value(row[0], row[1], sys_db.serializer)
             )
             if value is _no_stream_value or is_stream_closed_sentinel(value):
                 # The end is recorded too, so a replay stops exactly where this read did.
-                await asyncio.to_thread(
-                    recorder.record, step_ctx, _dbos_stream_closed_sentinel
-                )
+                if step_ctx is not None:
+                    await asyncio.to_thread(
+                        recorder.record, step_ctx, _dbos_stream_closed_sentinel
+                    )
                 return
             # Recorded before the yield, so a crash after the workflow acts on the value still replays it.
-            await asyncio.to_thread(recorder.record, step_ctx, value)
+            if step_ctx is not None:
+                await asyncio.to_thread(recorder.record, step_ctx, value)
             yield value
             offset += 1
     finally:
