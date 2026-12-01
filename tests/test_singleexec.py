@@ -519,9 +519,11 @@ async def test_cancelled_async_direct_call_is_no_longer_active(dbos: DBOS) -> No
         await asyncio.sleep(30)
 
     task = asyncio.create_task(workflow())
-    await started.wait()
-    assert len(dbos._active_workflows_set.activeList()) == 1
-    task.cancel()
+    try:
+        await asyncio.wait_for(started.wait(), 30)
+        assert len(dbos._active_workflows_set.activeList()) == 1
+    finally:
+        task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert dbos._active_workflows_set.activeList() == []

@@ -1039,9 +1039,7 @@ class ActiveWorkflowEntry:
         self._released = False
 
     def release(self) -> None:
-        if not self._released:
-            self._released = True
-            self._active._remove(self._key, self._bucket)
+        self._active._remove(self)
 
 
 class _ReleaseOnExit(AbstractContextManager[None, Literal[False]]):
@@ -1105,11 +1103,16 @@ class ActiveWorkflowById:
             self._m.setdefault(key, []).append(bucket)
         return ActiveWorkflowEntry(self, key, bucket)
 
-    def _remove(self, key: str, bucket: QueueBucket) -> None:
-        # The entry's own bucket: a resumed workflow's executions can sit in different queues.
+    def _remove(self, entry: ActiveWorkflowEntry) -> None:
+        key = entry._key
         with self._lock:
+            # Checked under the lock, so releases racing on two threads remove the bucket once.
+            if entry._released:
+                return
+            entry._released = True
+            # The entry's own bucket: a resumed workflow's executions can sit in different queues.
             buckets = self._m[key]
-            buckets.remove(bucket)
+            buckets.remove(entry._bucket)
             idle = not buckets
             if idle:
                 del self._m[key]
