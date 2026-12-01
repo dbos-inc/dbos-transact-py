@@ -985,6 +985,10 @@ class DBOS:
                     stores=self._external_stores,
                     serializer=self._serializer,
                     check_caller_owner=True,
+                    is_active_workflow=self._active_workflows_set.is_active,
+                )
+                self._active_workflows_set.on_idle = (
+                    self._external_storage_field.release_workflow
                 )
 
             # Register the current application version
@@ -2484,8 +2488,11 @@ class DBOS:
         key: Optional[str] = None,
         shard_key: Optional[str] = None,
         store_id: Optional[str] = None,
+        cache: bool = True,
     ) -> ExternalObjectRef[T]:
-        """Upload a value to an external store (if there are multiple, specify one with store_id) and return a ref to it. A bytes value is stored as is, without serialization, which is fastest for large objects."""
+        """Upload a value to an external store (if there are multiple, specify one with store_id) and return a ref to it. A bytes value is stored as is, without serialization, which is fastest for large objects.
+        Within a workflow, cache keeps the stored bytes in memory until the workflow finishes, so later loads in this process skip the download; pass cache=False for values too large to hold.
+        """
         check_async("store_external_object")
         external_storage = _get_dbos_instance()._external_storage()
         ctx = get_local_dbos_context()
@@ -2501,6 +2508,7 @@ class DBOS:
                     serialization_type=serialization_type,
                     key=key,
                     store_id=store_id,
+                    cache=cache,
                 )
             return external_storage.store(
                 value,
@@ -2508,6 +2516,7 @@ class DBOS:
                 serialization_type=serialization_type,
                 key=key,
                 store_id=store_id,
+                cache=cache,
             )
 
     @classmethod
@@ -2522,8 +2531,11 @@ class DBOS:
         key: Optional[str] = None,
         shard_key: Optional[str] = None,
         store_id: Optional[str] = None,
+        cache: bool = True,
     ) -> ExternalObjectRef[T]:
-        """Upload a value to an external store (if there are multiple, specify one with store_id) and return a ref to it. A bytes value is stored as is, without serialization, which is fastest for large objects."""
+        """Upload a value to an external store (if there are multiple, specify one with store_id) and return a ref to it. A bytes value is stored as is, without serialization, which is fastest for large objects.
+        Within a workflow, cache keeps the stored bytes in memory until the workflow finishes, so later loads in this process skip the download; pass cache=False for values too large to hold.
+        """
         external_storage = _get_dbos_instance()._external_storage()
         await cls._configure_asyncio_thread_pool()
         ctx = get_local_dbos_context()
@@ -2539,6 +2551,7 @@ class DBOS:
                     serialization_type=serialization_type,
                     key=key,
                     store_id=store_id,
+                    cache=cache,
                 )
             return await external_storage.store_async(
                 value,
@@ -2546,22 +2559,31 @@ class DBOS:
                 serialization_type=serialization_type,
                 key=key,
                 store_id=store_id,
+                cache=cache,
             )
 
     @classmethod
-    def load_external_object(cls, ref: ExternalObjectRef[T]) -> T:
-        """Load the value an external object ref points to. Call it from a step, not a workflow, and use the value in that step: a step's return value is checkpointed, so return only a small result."""
+    def load_external_object(
+        cls, ref: ExternalObjectRef[T], *, cache: bool = True
+    ) -> T:
+        """Load the value an external object ref points to. Call it from a step, not a workflow, and use the value in that step: a step's return value is checkpointed, so return only a small result.
+        A value cached in this process is read from memory; otherwise, within a workflow, cache keeps the downloaded bytes in memory until the workflow finishes.
+        """
         check_async("load_external_object")
         _refuse_load_in_workflow("load_external_object")
-        return cast(T, _get_dbos_instance()._external_storage().get(ref))
+        return cast(T, _get_dbos_instance()._external_storage().get(ref, cache=cache))
 
     @classmethod
-    async def load_external_object_async(cls, ref: ExternalObjectRef[T]) -> T:
-        """Load the value an external object ref points to. Call it from a step, not a workflow, and use the value in that step: a step's return value is checkpointed, so return only a small result."""
+    async def load_external_object_async(
+        cls, ref: ExternalObjectRef[T], *, cache: bool = True
+    ) -> T:
+        """Load the value an external object ref points to. Call it from a step, not a workflow, and use the value in that step: a step's return value is checkpointed, so return only a small result.
+        A value cached in this process is read from memory; otherwise, within a workflow, cache keeps the downloaded bytes in memory until the workflow finishes.
+        """
         _refuse_load_in_workflow("load_external_object_async")
         external_storage = _get_dbos_instance()._external_storage()
         await cls._configure_asyncio_thread_pool()
-        return cast(T, await external_storage.get_async(ref))
+        return cast(T, await external_storage.get_async(ref, cache=cache))
 
     @classmethod
     def set_event(

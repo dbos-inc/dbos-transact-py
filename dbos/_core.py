@@ -1044,6 +1044,23 @@ class ActiveWorkflowEntry:
             self._active._remove(self._key, self._bucket)
 
 
+class _ReleaseOnExit(AbstractContextManager[None, Literal[False]]):
+    """Releases the entries added to it on any exit, including an async cancellation."""
+
+    def __init__(self) -> None:
+        self.entries: List[ActiveWorkflowEntry] = []
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+    ) -> Literal[False]:
+        for entry in self.entries:
+            entry.release()
+        return False
+
+
 class ActiveWorkflowById:
     """Executions running in this process, by workflow ID.
 
@@ -1056,6 +1073,8 @@ class ActiveWorkflowById:
         self._lock = threading.Lock()
         # One queue bucket (queue_name, queue_partition_key) per running execution of the ID.
         self._m: dict[str, List[QueueBucket]] = {}
+        # Called with an ID once its last execution here ends.
+        self.on_idle: Optional[Callable[[str], None]] = None
 
     def add(
         self,
@@ -1075,8 +1094,15 @@ class ActiveWorkflowById:
         with self._lock:
             buckets = self._m[key]
             buckets.remove(bucket)
-            if not buckets:
+            idle = not buckets
+            if idle:
                 del self._m[key]
+        if idle and self.on_idle is not None:
+            self.on_idle(key)
+
+    def is_active(self, key: str) -> bool:
+        with self._lock:
+            return key in self._m
 
     def activeList(self) -> List[str]:
         with self._lock:
@@ -2174,8 +2200,13 @@ def workflow_wrapper(
                 dbos, status["workflow_uuid"], shard_key=status["shard_key"]
             )
 
+        active = _ReleaseOnExit()
+
         def get_wf_invoke() -> Callable[[Callable[[], R]], R]:
-            return _get_wf_invoke_func(dbos, init_status["status"])
+            status = init_status["status"]
+            entry = dbos._active_workflows_set.add(status["workflow_uuid"])
+            active.entries.append(entry)
+            return _get_wf_invoke_func(dbos, status, entry.release)
 
         def record_get_result(func: Callable[[], R]) -> R:
             """
@@ -2243,6 +2274,7 @@ def workflow_wrapper(
         outcome = (
             wfOutcome.wrap(get_wf_invoke, dbos=dbos)
             .intercept(check_and_init, dbos=dbos)
+            .also(active)
             .also(DBOSAssumeRole(rr))
             .also(EnterDBOSWorkflow(attributes, newwfctx))
             # Outside EnterDBOSWorkflow so the span starts under the carrier; inside record_get_result (caller's trace).

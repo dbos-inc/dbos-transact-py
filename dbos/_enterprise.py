@@ -312,6 +312,7 @@ class ExternalStorage(Protocol):
         serialization_type: Optional["WorkflowSerializationFormat"],
         key: Optional[str],
         store_id: Optional[str],
+        cache: bool = False,
     ) -> "ExternalObjectRef[Any]": ...
 
     async def store_async(
@@ -322,11 +323,17 @@ class ExternalStorage(Protocol):
         serialization_type: Optional["WorkflowSerializationFormat"],
         key: Optional[str],
         store_id: Optional[str],
+        cache: bool = False,
     ) -> "ExternalObjectRef[Any]": ...
 
-    def get(self, ref: "ExternalObjectRef[Any]") -> Any: ...
+    def get(self, ref: "ExternalObjectRef[Any]", *, cache: bool = False) -> Any: ...
 
-    async def get_async(self, ref: "ExternalObjectRef[Any]") -> Any: ...
+    async def get_async(
+        self, ref: "ExternalObjectRef[Any]", *, cache: bool = False
+    ) -> Any: ...
+
+    # Drops what the workflow cached, once it has no execution left in this process.
+    def release_workflow(self, workflow_id: str) -> None: ...
 
 
 class ExternalStorageFactory(Protocol):
@@ -337,6 +344,7 @@ class ExternalStorageFactory(Protocol):
         stores: Sequence["ExternalStore"],
         serializer: "Serializer",
         check_caller_owner: bool = False,
+        is_active_workflow: Optional[Callable[[str], bool]] = None,
     ) -> ExternalStorage: ...
 
 
