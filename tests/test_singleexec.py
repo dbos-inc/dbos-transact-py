@@ -20,6 +20,7 @@ from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, LoopAwareEvent
 from tests.conftest import (
     reexecute_workflow_by_id,
     retry_until_success,
+    retry_until_success_async,
     set_workflow_status,
     using_sharding,
     using_sqlite,
@@ -524,6 +525,46 @@ async def test_cancelled_async_direct_call_is_no_longer_active(dbos: DBOS) -> No
     with pytest.raises(asyncio.CancelledError):
         await task
     assert dbos._active_workflows_set.activeList() == []
+
+
+@pytest.mark.asyncio
+async def test_async_direct_call_cancelled_while_registering_is_released(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    active = dbos._active_workflows_set
+    real_add = active.add
+    entered = threading.Event()
+    proceed = threading.Event()
+    added = threading.Event()
+
+    # Holds the worker thread inside registration, where a cancellation can't stop it.
+    def blocking_add(key: str, *args: Any) -> Any:
+        entered.set()
+        assert proceed.wait(30)
+        entry = real_add(key, *args)
+        added.set()
+        return entry
+
+    monkeypatch.setattr(active, "add", blocking_add)
+
+    @DBOS.workflow()
+    async def workflow() -> None:
+        pass
+
+    task = asyncio.create_task(workflow())
+    try:
+        assert await asyncio.to_thread(entered.wait, 30)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        proceed.set()
+    assert await asyncio.to_thread(added.wait, 30)
+
+    def released() -> None:
+        assert active.activeList() == []
+
+    await retry_until_success_async(released, interval=0.05, max_attempts=100)
 
 
 def _steal_ownership(dbos: DBOS, wfid: str) -> None:

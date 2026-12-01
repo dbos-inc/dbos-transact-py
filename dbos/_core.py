@@ -1045,10 +1045,23 @@ class ActiveWorkflowEntry:
 
 
 class _ReleaseOnExit(AbstractContextManager[None, Literal[False]]):
-    """Releases the entries added to it on any exit, including an async cancellation."""
+    """Releases the entries it registered on any exit, including an async cancellation."""
 
-    def __init__(self) -> None:
-        self.entries: List[ActiveWorkflowEntry] = []
+    def __init__(self, active: "ActiveWorkflowById") -> None:
+        self._active = active
+        self._lock = threading.Lock()
+        self._closed = False
+        self._entries: List[ActiveWorkflowEntry] = []
+
+    def add(self, key: str) -> ActiveWorkflowEntry:
+        entry = self._active.add(key)
+        with self._lock:
+            if not self._closed:
+                self._entries.append(entry)
+                return entry
+        # Exited already: a cancelled async call's worker thread got here late.
+        entry.release()
+        return entry
 
     def __exit__(
         self,
@@ -1056,7 +1069,10 @@ class _ReleaseOnExit(AbstractContextManager[None, Literal[False]]):
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
     ) -> Literal[False]:
-        for entry in self.entries:
+        with self._lock:
+            self._closed = True
+            entries, self._entries = self._entries, []
+        for entry in entries:
             entry.release()
         return False
 
@@ -2200,12 +2216,11 @@ def workflow_wrapper(
                 dbos, status["workflow_uuid"], shard_key=status["shard_key"]
             )
 
-        active = _ReleaseOnExit()
+        active = _ReleaseOnExit(dbos._active_workflows_set)
 
         def get_wf_invoke() -> Callable[[Callable[[], R]], R]:
             status = init_status["status"]
-            entry = dbos._active_workflows_set.add(status["workflow_uuid"])
-            active.entries.append(entry)
+            entry = active.add(status["workflow_uuid"])
             return _get_wf_invoke_func(dbos, status, entry.release)
 
         def record_get_result(func: Callable[[], R]) -> R:
