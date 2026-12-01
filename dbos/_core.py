@@ -80,6 +80,7 @@ from ._error import (
     DBOSStepTimeoutError,
     DBOSStreamNondeterminismError,
     DBOSStreamTimeoutError,
+    DBOSUnserializableStepError,
     DBOSWorkflowCancelledError,
     DBOSWorkflowConflictIDError,
     DBOSWorkflowFunctionNotFoundError,
@@ -2522,7 +2523,10 @@ def _invoke_step_durable_retries(
     base = step_ctx.function_id
     sys_db = dbos._sys_db
 
-    def replay(ctx: DBOSContext, last: bool) -> Union[NoResult, R, _RetriedAttempt]:
+    def attempt_label(attempt: int) -> str:
+        return f"attempt {attempt + 1} of {max_attempts}"
+
+    def replay(ctx: DBOSContext, attempt: int) -> Union[NoResult, R, _RetriedAttempt]:
         recorded = sys_db.check_operation_execution(
             ctx.workflow_id, ctx.function_id, step_name
         )
@@ -2539,13 +2543,22 @@ def _invoke_step_durable_retries(
                     recorded["output"], recorded["serialization"], dbos._serializer
                 ),
             )
-        error = deserialize_exception(
-            recorded["error"], recorded["serialization"], dbos._serializer
-        )
+        try:
+            error = deserialize_exception(
+                recorded["error"], recorded["serialization"], dbos._serializer
+            )
+        except Exception as cause:
+            raise DBOSUnserializableStepError(
+                step_name,
+                ctx.function_id,
+                f"{attempt_label(attempt)} has a recorded exception that can no "
+                f"longer be deserialized ({type(cause).__qualname__}: {cause}). "
+                f"Was its exception class renamed, moved, or changed?",
+            ) from cause
         # A recorded backoff sleep is what marks the failed attempt as retried.
         sleep = (
             None
-            if last
+            if attempt == max_attempts - 1
             else sys_db.check_operation_execution(
                 ctx.workflow_id, ctx.function_id + 1, "DBOS.sleep"
             )
@@ -2594,9 +2607,29 @@ def _invoke_step_durable_retries(
                 step_name, max_attempts, [*errors, error]
             )
         result = new_result(ctx, start_ms)
-        result["error"], result["serialization"] = serialize_exception(
-            final if final is not None else error, None, dbos._serializer
-        )
+        try:
+            # Read it back too: recovery must be able to decode what is recorded.
+            serialized, serialization = serialize_exception(
+                final if final is not None else error, None, dbos._serializer
+            )
+            deserialize_exception(serialized, serialization, dbos._serializer)
+        except Exception as cause:
+            final = DBOSUnserializableStepError(
+                step_name,
+                ctx.function_id,
+                f"{attempt_label(attempt)} raised {type(error).__qualname__}: {error}, "
+                f"which cannot be checkpointed ({type(cause).__qualname__}: {cause}). "
+                f"Durable retries record every attempt's exception, so it must "
+                f"survive serialization; raise a serializable exception to retry durably.",
+            )
+            final.__cause__ = error
+            try:
+                serialized, serialization = serialize_exception(
+                    final, None, dbos._serializer
+                )
+            except Exception:
+                raise final
+        result["error"], result["serialization"] = serialized, serialization
         if final is not None:
             sys_db.record_operation_result(result)
             raise final
@@ -2624,7 +2657,7 @@ def _invoke_step_durable_retries(
                 EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
                 EnterDBOSStepRetry(attempt, max_attempts),
             ):
-                replayed = replay(ctx, attempt == max_attempts - 1)
+                replayed = replay(ctx, attempt)
                 if isinstance(replayed, _RetriedAttempt):
                     retried = replayed
                 elif not isinstance(replayed, NoResult):
@@ -2656,9 +2689,7 @@ def _invoke_step_durable_retries(
                 EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
                 EnterDBOSStepRetry(attempt, max_attempts),
             ):
-                replayed = await asyncio.to_thread(
-                    replay, ctx, attempt == max_attempts - 1
-                )
+                replayed = await asyncio.to_thread(replay, ctx, attempt)
                 if isinstance(replayed, _RetriedAttempt):
                     retried = replayed
                 elif not isinstance(replayed, NoResult):

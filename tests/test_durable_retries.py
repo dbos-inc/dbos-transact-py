@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import uuid
 from typing import Any, List, Optional, Tuple
 
@@ -6,7 +7,12 @@ import pytest
 import sqlalchemy as sa
 
 from dbos import DBOS, SetWorkflowID
-from dbos._error import DBOSException, DBOSMaxStepRetriesExceeded, DBOSStepTimeoutError
+from dbos._error import (
+    DBOSException,
+    DBOSMaxStepRetriesExceeded,
+    DBOSStepTimeoutError,
+    DBOSUnserializableStepError,
+)
 from dbos._schemas.system_database import SystemSchema
 
 from .conftest import reexecute_workflow_by_id
@@ -18,6 +24,30 @@ class RetryableError(Exception):
 
 class FatalError(Exception):
     pass
+
+
+class KeywordOnlyError(Exception):
+    """Pickles, but cannot be unpickled: its constructor needs a keyword argument."""
+
+    def __init__(self, message: str, *, code: int) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class LockHoldingError(Exception):
+    """Cannot be pickled at all."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.lock = threading.Lock()
+
+
+def make_error(kind: str) -> Exception:
+    return (
+        KeywordOnlyError("bad", code=503)
+        if kind == "keyword"
+        else LockHoldingError("bad")
+    )
 
 
 def journal(wfid: str) -> List[Tuple[int, str, bool]]:
@@ -499,3 +529,110 @@ async def test_durable_retries_async_stay_off_event_loop(
     assert replayed == "ok"
     assert calls == 2
     assert on_loop == []
+
+
+@pytest.mark.parametrize("kind", ["keyword", "lock"])
+@pytest.mark.parametrize("max_attempts", [1, 3])
+def test_durable_retries_unserializable_error_fails_fast(
+    dbos: DBOS, kind: str, max_attempts: int
+) -> None:
+    calls = 0
+
+    @DBOS.step(
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=max_attempts,
+    )
+    def step() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise make_error(kind)
+        return "ok"
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        return step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        with pytest.raises(DBOSUnserializableStepError) as excinfo:
+            workflow()
+    # The live error names the attempt and the offending exception, and chains it.
+    message = str(excinfo.value)
+    assert "step ID 1" in message and f"attempt 1 of {max_attempts}" in message
+    assert ("KeywordOnlyError" if kind == "keyword" else "LockHoldingError") in message
+    assert isinstance(excinfo.value.__cause__, (KeywordOnlyError, LockHoldingError))
+    assert calls == 1
+    steps = DBOS.list_workflow_steps(wfid)
+    assert [s["function_id"] for s in steps] == [1]
+    assert isinstance(steps[0]["error"], DBOSUnserializableStepError)
+
+    # Replay re-raises the recorded error without running the step again.
+    with pytest.raises(DBOSUnserializableStepError):
+        reexecute_workflow_by_id(dbos, wfid).get_result()
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_unserializable_error_fails_fast_async(
+    dbos: DBOS,
+) -> None:
+    calls = 0
+
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=3
+    )
+    async def step() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise LockHoldingError("bad")
+        return "ok"
+
+    @DBOS.workflow()
+    async def workflow() -> str:
+        return await step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        with pytest.raises(DBOSUnserializableStepError):
+            await workflow()
+    assert calls == 1
+
+
+def test_durable_retries_undecodable_recorded_error(dbos: DBOS) -> None:
+    calls = 0
+
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=3
+    )
+    def step() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RetryableError("transient")
+        return "ok"
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        return step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert workflow() == "ok"
+
+    # A recorded exception that no longer decodes, as after its class changed.
+    oo = SystemSchema.operation_outputs
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(oo)
+            .where(oo.c.workflow_uuid == wfid, oo.c.function_id == 1)
+            .values(error=dbos._serializer.serialize(KeywordOnlyError("x", code=1)))
+        )
+    with pytest.raises(
+        DBOSUnserializableStepError, match="can no longer be deserialized"
+    ):
+        reexecute_workflow_by_id(dbos, wfid).get_result()
+    assert calls == 2
