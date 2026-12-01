@@ -58,6 +58,7 @@ from dbos._workflow_commands import (
 
 from ._classproperty import classproperty
 from ._core import (
+    DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     DEFAULT_POLLING_INTERVAL,
     ActiveWorkflowById,
     StepOptions,
@@ -1626,6 +1627,7 @@ class DBOS:
         interval_seconds: float = 1.0,
         max_attempts: int = 3,
         backoff_rate: float = 2.0,
+        max_interval_seconds: float = DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
         should_retry: Optional[
             Callable[[BaseException], Union[bool, Awaitable[bool]]]
         ] = None,
@@ -1641,6 +1643,7 @@ class DBOS:
             interval_seconds(float): Time between retry attempts
             backoff_rate(float): Multiplier for exponentially increasing `interval_seconds` between retries
             max_attempts(int): Maximum number of retries before raising an exception
+            max_interval_seconds(float): Upper bound on the delay between retry attempts (default: one hour)
             should_retry(Callable[[BaseException], Union[bool, Awaitable[bool]]]):
                 Optional predicate called with a raised exception to decide whether the
                 step should be retried. If it returns False (or an awaitable resolving
@@ -1666,6 +1669,7 @@ class DBOS:
             interval_seconds=interval_seconds,
             max_attempts=max_attempts,
             backoff_rate=backoff_rate,
+            max_interval_seconds=max_interval_seconds,
             should_retry=should_retry,
             preemptible=preemptible,
             timeout_seconds=timeout_seconds,

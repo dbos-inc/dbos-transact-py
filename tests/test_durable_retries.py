@@ -217,12 +217,13 @@ def test_durable_retries_backoff(dbos: DBOS) -> None:
         retries_allowed=True,
         interval_seconds=0.1,
         backoff_rate=2.0,
-        max_attempts=3,
+        max_interval_seconds=0.2,
+        max_attempts=4,
     )
     def flaky() -> None:
         nonlocal calls
         calls += 1
-        if calls < 3:
+        if calls < 4:
             raise RetryableError("fail")
 
     @DBOS.workflow()
@@ -232,15 +233,17 @@ def test_durable_retries_backoff(dbos: DBOS) -> None:
     wfid = str(uuid.uuid4())
     with SetWorkflowID(wfid):
         workflow()
-    sleeps = [s for s in DBOS.list_workflow_steps(wfid) if s["function_id"] in (2, 4)]
-    assert [s["function_name"] for s in sleeps] == ["DBOS.sleep", "DBOS.sleep"]
+    sleeps = [
+        s for s in DBOS.list_workflow_steps(wfid) if s["function_id"] in (2, 4, 6)
+    ]
+    assert [s["function_name"] for s in sleeps] == ["DBOS.sleep"] * 3
     durations = []
     for s in sleeps:
         assert s["started_at_epoch_ms"] is not None
         assert s["completed_at_epoch_ms"] is not None
         durations.append(s["completed_at_epoch_ms"] - s["started_at_epoch_ms"])
-    assert abs(durations[0] - 100) <= 5
-    assert abs(durations[1] - 200) <= 5
+    # The third backoff (400ms) is capped at max_interval_seconds.
+    assert [abs(d - e) <= 5 for d, e in zip(durations, [100, 200, 200])] == [True] * 3
 
 
 @pytest.mark.asyncio

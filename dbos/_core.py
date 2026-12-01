@@ -478,6 +478,9 @@ class WorkflowHandleAsyncPolling(Generic[R]):
         return stat
 
 
+DEFAULT_MAX_RETRY_INTERVAL_SECONDS: float = 3600  # 1 Hour
+
+
 class StepOptions(TypedDict, total=False):
     """
     Configuration options for steps.
@@ -500,6 +503,10 @@ class StepOptions(TypedDict, total=False):
         backoff_rate:
             Multiplier applied to `interval_seconds` after
             each failed attempt (e.g. 2.0 = exponential backoff).
+
+        max_interval_seconds:
+            Upper bound (in seconds) on the delay between retry attempts.
+            Defaults to 3600 (one hour).
 
         should_retry:
             Optional predicate called with a raised exception to decide
@@ -529,6 +536,7 @@ class StepOptions(TypedDict, total=False):
     interval_seconds: float
     max_attempts: int
     backoff_rate: float
+    max_interval_seconds: float
     should_retry: Optional[Callable[[BaseException], Union[bool, Awaitable[bool]]]]
     preemptible: bool
     timeout_seconds: Optional[float]
@@ -541,6 +549,7 @@ DEFAULT_STEP_OPTIONS: StepOptions = {
     "interval_seconds": 1.0,
     "max_attempts": 3,
     "backoff_rate": 2.0,
+    "max_interval_seconds": DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     "should_retry": None,
     "preemptible": False,
     "timeout_seconds": None,
@@ -2467,17 +2476,19 @@ async def _supervise_step(
             step_task.exception()
 
 
-_MAX_RETRY_INTERVAL_SECONDS: float = 3600  # 1 Hour
-
-
-def _retry_delay(interval_seconds: float, backoff_rate: float, attempt: int) -> float:
+def _retry_delay(
+    interval_seconds: float,
+    backoff_rate: float,
+    max_interval_seconds: float,
+    attempt: int,
+) -> float:
     try:
         delay = interval_seconds * (backoff_rate**attempt)
     except OverflowError:
         # backoff_rate**attempt passed the largest float, long after the
         # delay reached the cap.
-        delay = _MAX_RETRY_INTERVAL_SECONDS if interval_seconds > 0 else 0.0
-    return min(delay, _MAX_RETRY_INTERVAL_SECONDS)
+        delay = max_interval_seconds if interval_seconds > 0 else 0.0
+    return min(delay, max_interval_seconds)
 
 
 def durable_retry_reserved_ids(durable_retries: bool, max_attempts: int) -> int:
@@ -2503,6 +2514,7 @@ def _invoke_step_durable_retries(
     max_attempts: int,
     interval_seconds: float,
     backoff_rate: float,
+    max_interval_seconds: float,
     should_retry: Optional[Callable[[BaseException], Union[bool, Awaitable[bool]]]],
 ) -> R | Coroutine[Any, Any, R]:
     """Run a step whose attempts and backoff sleeps are each checkpointed at their own
@@ -2588,7 +2600,9 @@ def _invoke_step_durable_retries(
         if final is not None:
             sys_db.record_operation_result(result)
             raise final
-        delay = _retry_delay(interval_seconds, backoff_rate, attempt)
+        delay = _retry_delay(
+            interval_seconds, backoff_rate, max_interval_seconds, attempt
+        )
         dbos.logger.warning(
             f"Step being durably retried (attempt {attempt + 1} of {max_attempts})",
             exc_info=error,
@@ -2693,6 +2707,7 @@ def invoke_step(
     interval_seconds: float,
     max_attempts: int,
     backoff_rate: float,
+    max_interval_seconds: float = DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     should_retry: Optional[
         Callable[[BaseException], Union[bool, Awaitable[bool]]]
     ] = None,
@@ -2760,7 +2775,9 @@ def invoke_step(
                     "retryIntervalSeconds": interval_seconds,
                 },
             )
-        return _retry_delay(interval_seconds, backoff_rate, attempt)
+        return _retry_delay(
+            interval_seconds, backoff_rate, max_interval_seconds, attempt
+        )
 
     def record_step_result(func: Callable[[], R]) -> R:
         ctx = assert_current_dbos_context()
@@ -2857,6 +2874,7 @@ def invoke_step(
             max_attempts=max_attempts,
             interval_seconds=interval_seconds,
             backoff_rate=backoff_rate,
+            max_interval_seconds=max_interval_seconds,
             should_retry=should_retry,
         )
     # The supervisor sits inside the retry layer, so each attempt gets a fresh
@@ -2901,6 +2919,7 @@ def run_step(
             interval_seconds=options["interval_seconds"],
             max_attempts=options["max_attempts"],
             backoff_rate=options["backoff_rate"],
+            max_interval_seconds=options["max_interval_seconds"],
             should_retry=options["should_retry"],
             preemptible=options["preemptible"],
             timeout_seconds=options["timeout_seconds"],
@@ -2950,6 +2969,7 @@ async def run_step_async(
                 interval_seconds=options["interval_seconds"],
                 max_attempts=options["max_attempts"],
                 backoff_rate=options["backoff_rate"],
+                max_interval_seconds=options["max_interval_seconds"],
                 should_retry=options["should_retry"],
                 preemptible=options["preemptible"],
                 timeout_seconds=options["timeout_seconds"],
@@ -2981,6 +3001,7 @@ def decorate_step(
     interval_seconds: float,
     max_attempts: int,
     backoff_rate: float,
+    max_interval_seconds: float = DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     should_retry: Optional[
         Callable[[BaseException], Union[bool, Awaitable[bool]]]
     ] = None,
@@ -3044,6 +3065,7 @@ def decorate_step(
                         interval_seconds=interval_seconds,
                         max_attempts=max_attempts,
                         backoff_rate=backoff_rate,
+                        max_interval_seconds=max_interval_seconds,
                         should_retry=should_retry,
                         preemptible=preemptible,
                         timeout_seconds=timeout_seconds,
