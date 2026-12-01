@@ -522,8 +522,6 @@ class StepOptions(TypedDict, total=False):
             If True, retry the step durably: each attempt and each backoff
             sleep is checkpointed as its own step, so a recovered workflow
             resumes from its last attempt instead of restarting the retries.
-            Implies `retries_allowed`. The step reserves `2 * max_attempts - 1`
-            step IDs whether or not it needs every attempt.
     """
 
     name: Optional[str]
@@ -2702,6 +2700,11 @@ def invoke_step(
     timeout_seconds: Optional[float] = None,
     durable_retries: bool = False,
 ) -> R | Coroutine[Any, Any, R]:
+    if durable_retries and not retries_allowed:
+        raise DBOSException(
+            f"Step {step_name} sets durable_retries without retries_allowed. "
+            f"Durable retries require retries_allowed=True."
+        )
     if durable_retries and max_attempts < 1:
         raise DBOSException(
             f"Step {step_name} has max_attempts={max_attempts}. "
@@ -2986,6 +2989,11 @@ def decorate_step(
     durable_retries: bool = False,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        if durable_retries and not retries_allowed:
+            raise DBOSException(
+                f"Step {name or func.__qualname__} sets durable_retries without retries_allowed. "
+                f"Durable retries require retries_allowed=True."
+            )
         if durable_retries and max_attempts < 1:
             raise DBOSException(
                 f"Step {name or func.__qualname__} has max_attempts={max_attempts}. "

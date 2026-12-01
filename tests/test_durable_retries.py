@@ -1,6 +1,6 @@
 import asyncio
 import uuid
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 
 import pytest
 import sqlalchemy as sa
@@ -42,7 +42,9 @@ def test_durable_retries_checkpoint_each_attempt(dbos: DBOS) -> None:
     calls = 0
     attempts_seen: List[Any] = []
 
-    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=4)
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=4
+    )
     def flaky() -> str:
         nonlocal calls
         calls += 1
@@ -98,7 +100,9 @@ def test_durable_retries_checkpoint_each_attempt(dbos: DBOS) -> None:
 async def test_durable_retries_async(dbos: DBOS) -> None:
     calls = 0
 
-    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=3
+    )
     async def flaky() -> str:
         nonlocal calls
         calls += 1
@@ -128,7 +132,9 @@ async def test_durable_retries_async(dbos: DBOS) -> None:
 def test_durable_retries_exhausted(dbos: DBOS) -> None:
     calls = 0
 
-    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=3
+    )
     def broken() -> None:
         nonlocal calls
         calls += 1
@@ -170,6 +176,7 @@ def test_durable_retries_replay_ignores_should_retry(dbos: DBOS) -> None:
 
     @DBOS.step(
         durable_retries=True,
+        retries_allowed=True,
         interval_seconds=0,
         max_attempts=5,
         should_retry=should_retry,
@@ -206,7 +213,11 @@ def test_durable_retries_backoff(dbos: DBOS) -> None:
     calls = 0
 
     @DBOS.step(
-        durable_retries=True, interval_seconds=0.1, backoff_rate=2.0, max_attempts=3
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0.1,
+        backoff_rate=2.0,
+        max_attempts=3,
     )
     def flaky() -> None:
         nonlocal calls
@@ -242,11 +253,15 @@ async def test_durable_retries_concurrent_step_ids(dbos: DBOS) -> None:
             raise RetryableError(key)
         return key
 
-    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=3
+    )
     async def step_a() -> str:
         return await flaky("a", 2)
 
-    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    @DBOS.step(
+        durable_retries=True, retries_allowed=True, interval_seconds=0, max_attempts=3
+    )
     async def step_b() -> str:
         return await flaky("b", 0)
 
@@ -283,7 +298,11 @@ async def test_durable_retries_timeout_per_attempt(dbos: DBOS) -> None:
     calls = 0
 
     @DBOS.step(
-        durable_retries=True, interval_seconds=0, max_attempts=2, timeout_seconds=0.2
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=2,
+        timeout_seconds=0.2,
     )
     async def slow_then_fast() -> str:
         nonlocal calls
@@ -314,7 +333,12 @@ def test_durable_retries_run_step(dbos: DBOS) -> None:
             raise RetryableError("fail")
         return "ok"
 
-    options: Any = {"durable_retries": True, "interval_seconds": 0, "max_attempts": 3}
+    options: Any = {
+        "durable_retries": True,
+        "retries_allowed": True,
+        "interval_seconds": 0,
+        "max_attempts": 3,
+    }
 
     @DBOS.workflow()
     def workflow() -> Tuple[str, int]:
@@ -342,7 +366,12 @@ async def test_durable_retries_run_step_async(dbos: DBOS) -> None:
             raise RetryableError("fail")
         return "ok"
 
-    options: Any = {"durable_retries": True, "interval_seconds": 0, "max_attempts": 2}
+    options: Any = {
+        "durable_retries": True,
+        "retries_allowed": True,
+        "interval_seconds": 0,
+        "max_attempts": 2,
+    }
 
     @DBOS.workflow()
     async def workflow() -> Tuple[str, int]:
@@ -358,6 +387,35 @@ async def test_durable_retries_run_step_async(dbos: DBOS) -> None:
 def test_durable_retries_need_an_attempt(dbos: DBOS) -> None:
     with pytest.raises(DBOSException, match="at least one attempt"):
 
-        @DBOS.step(durable_retries=True, max_attempts=0)
+        @DBOS.step(durable_retries=True, retries_allowed=True, max_attempts=0)
         def never() -> None:
             pass
+
+
+@pytest.mark.parametrize("retries_allowed", [None, False])
+def test_durable_retries_require_retries_allowed(
+    dbos: DBOS, retries_allowed: Optional[bool]
+) -> None:
+    flags: Any = {"durable_retries": True}
+    if retries_allowed is not None:
+        flags["retries_allowed"] = retries_allowed
+
+    with pytest.raises(DBOSException, match="retries_allowed=True"):
+
+        @DBOS.step(**flags)
+        def decorated() -> None:
+            pass
+
+    calls = 0
+
+    def step() -> None:
+        nonlocal calls
+        calls += 1
+
+    @DBOS.workflow()
+    def workflow() -> None:
+        DBOS.run_step(flags, step)
+
+    with pytest.raises(DBOSException, match="retries_allowed=True"):
+        workflow()
+    assert calls == 0
