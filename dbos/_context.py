@@ -241,7 +241,17 @@ class DBOSContext:
             rv.serialization_type = self.serialization_type
         return rv
 
-    def snapshot_step_ctx(self, reserve_sleep_id: bool = False) -> DBOSContext:
+    def snapshot_step_ctx(
+        self, reserve_sleep_id: bool = False, *, reserve_ids: int = 0
+    ) -> DBOSContext:
+        rv = self.step_ctx_at(self.function_id + 1)
+        self.function_id += 1 + reserve_ids
+        if reserve_sleep_id:
+            self.function_id += 1
+        return rv
+
+    def step_ctx_at(self, function_id: int) -> DBOSContext:
+        """A fresh step context with this context's identity, at the given step ID."""
         rv = self.create_child(is_for_workflow=False)
         rv.executor_id = self.executor_id
         rv.app_id = self.app_id
@@ -249,10 +259,7 @@ class DBOSContext:
         rv.shard_key = self.shard_key
         rv.owner_xid = self.owner_xid
         rv.workflow_deadline_epoch_ms = self.workflow_deadline_epoch_ms
-        self.function_id += 1
-        rv.function_id = self.function_id
-        if reserve_sleep_id:
-            self.function_id += 1
+        rv.function_id = function_id
         return rv
 
     @staticmethod
@@ -567,12 +574,14 @@ def assert_current_dbos_context() -> DBOSContext:
     return rv
 
 
-def snapshot_step_context(reserve_sleep_id: bool = False) -> Optional[DBOSContext]:
+def snapshot_step_context(
+    reserve_sleep_id: bool = False, *, reserve_ids: int = 0
+) -> Optional[DBOSContext]:
     ctx = get_local_dbos_context()
     if ctx is None:
         return None
     if ctx.is_workflow():
-        return ctx.snapshot_step_ctx(reserve_sleep_id)
+        return ctx.snapshot_step_ctx(reserve_sleep_id, reserve_ids=reserve_ids)
     return ctx
 
 

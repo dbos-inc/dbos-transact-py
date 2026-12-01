@@ -4000,6 +4000,38 @@ class SystemDatabase(ABC):
 
         record_operation_result_retry()
 
+    def record_step_retry(
+        self,
+        result: OperationResultInternal,
+        sleep_function_id: int,
+        seconds: float,
+    ) -> float:
+        """Checkpoint a failed step attempt and its backoff sleep in one transaction.
+        The sleep row marks the attempt as retried; returns the sleep's end time."""
+        now = time.time()
+        completed_at = int(now * 1000)
+        end_time = now + seconds
+        sleep_result: OperationResultInternal = {
+            "workflow_uuid": result["workflow_uuid"],
+            "function_id": sleep_function_id,
+            "function_name": "DBOS.sleep",
+            "started_at_epoch_ms": completed_at,
+            "output": DBOSPortableJSON.serialize(end_time),
+            "error": None,
+            "serialization": DBOSPortableJSON.name(),
+            "child_workflow_id": None,
+        }
+
+        @db_retry(sys_db=self)
+        def record_step_retry_retry() -> None:
+            with self._own_key(result["workflow_uuid"]), self.engine.begin() as c:
+                self._record_operation_result_txn(result, completed_at, c)
+                self._record_operation_result_txn(sleep_result, int(end_time * 1000), c)
+            DebugTriggers.debug_trigger_point(DebugTriggers.DEBUG_TRIGGER_STEP_COMMIT)
+
+        record_step_retry_retry()
+        return end_time
+
     def _record_operation_error(
         self,
         workflow_id: str,

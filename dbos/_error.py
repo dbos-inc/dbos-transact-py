@@ -75,6 +75,7 @@ class DBOSErrorCode(Enum):
     ExternalObjectIntegrity = 32
     ExternalStoreFailed = 33
     WorkflowArchiveNotConfigured = 34
+    UnserializableStepError = 35
 
 
 #######################################
@@ -279,6 +280,23 @@ class DBOSStepTimeoutError(DBOSException):
     def __reduce__(self) -> Any:
         # Tell pickle how to reconstruct this object
         return (self.__class__, (self.step_name, self.timeout_seconds))
+
+
+class DBOSUnserializableStepError(DBOSException):
+    """Exception raised when a durably retried step's exception cannot be checkpointed and read back."""
+
+    def __init__(self, step_name: str, step_id: int, reason: str) -> None:
+        self.step_name = step_name
+        self.step_id = step_id
+        self.reason = reason
+        super().__init__(
+            f"Step {step_name} (step ID {step_id}) {reason}",
+            dbos_error_code=DBOSErrorCode.UnserializableStepError.value,
+        )
+
+    def __reduce__(self) -> Any:
+        # Tell pickle how to reconstruct this object
+        return (self.__class__, (self.step_name, self.step_id, self.reason))
 
 
 class DBOSUnexpectedStepError(DBOSException):

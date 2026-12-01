@@ -26,6 +26,7 @@ from typing import (
     Generic,
     List,
     Literal,
+    NamedTuple,
     Optional,
     ParamSpec,
     Tuple,
@@ -46,6 +47,7 @@ from ._context import (
     DBOSContextSetAuth,
     DuplicationPolicy,
     EnterDBOSStepCtx,
+    EnterDBOSStepRetry,
     EnterDBOSWorkflow,
     SetEnqueueOptions,
     SetShardKey,
@@ -78,6 +80,7 @@ from ._error import (
     DBOSStepTimeoutError,
     DBOSStreamNondeterminismError,
     DBOSStreamTimeoutError,
+    DBOSUnserializableStepError,
     DBOSWorkflowCancelledError,
     DBOSWorkflowConflictIDError,
     DBOSWorkflowFunctionNotFoundError,
@@ -476,6 +479,9 @@ class WorkflowHandleAsyncPolling(Generic[R]):
         return stat
 
 
+DEFAULT_MAX_RETRY_INTERVAL_SECONDS: float = 3600  # 1 Hour
+
+
 class StepOptions(TypedDict, total=False):
     """
     Configuration options for steps.
@@ -499,6 +505,10 @@ class StepOptions(TypedDict, total=False):
             Multiplier applied to `interval_seconds` after
             each failed attempt (e.g. 2.0 = exponential backoff).
 
+        max_interval_seconds:
+            Upper bound (in seconds) on the delay between retry attempts.
+            Defaults to 3600 (one hour).
+
         should_retry:
             Optional predicate called with a raised exception to decide
             whether the step should be retried. If it returns False (or
@@ -515,6 +525,11 @@ class StepOptions(TypedDict, total=False):
             runs for longer than this many seconds. Only supported for async
             steps. Each retry attempt gets a fresh timeout. Inert outside a
             workflow, where the step runs as a normal function call.
+
+        durable_retries:
+            If True, retry the step durably: each attempt and each backoff
+            sleep is checkpointed as its own step, so a recovered workflow
+            resumes from its last attempt instead of restarting the retries.
     """
 
     name: Optional[str]
@@ -522,9 +537,11 @@ class StepOptions(TypedDict, total=False):
     interval_seconds: float
     max_attempts: int
     backoff_rate: float
+    max_interval_seconds: float
     should_retry: Optional[Callable[[BaseException], Union[bool, Awaitable[bool]]]]
     preemptible: bool
     timeout_seconds: Optional[float]
+    durable_retries: bool
 
 
 DEFAULT_STEP_OPTIONS: StepOptions = {
@@ -533,9 +550,11 @@ DEFAULT_STEP_OPTIONS: StepOptions = {
     "interval_seconds": 1.0,
     "max_attempts": 3,
     "backoff_rate": 2.0,
+    "max_interval_seconds": DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     "should_retry": None,
     "preemptible": False,
     "timeout_seconds": None,
+    "durable_retries": False,
 }
 
 
@@ -2458,6 +2477,275 @@ async def _supervise_step(
             step_task.exception()
 
 
+def _retry_delay(
+    interval_seconds: float,
+    backoff_rate: float,
+    max_interval_seconds: float,
+    attempt: int,
+) -> float:
+    try:
+        delay = interval_seconds * (backoff_rate**attempt)
+    except OverflowError:
+        # backoff_rate**attempt passed the largest float, long after the
+        # delay reached the cap.
+        delay = max_interval_seconds if interval_seconds > 0 else 0.0
+    return min(delay, max_interval_seconds)
+
+
+def durable_retry_reserved_ids(durable_retries: bool, max_attempts: int) -> int:
+    """Step IDs a step reserves past its own: an attempt and a backoff sleep per retry."""
+    return 2 * (max_attempts - 1) if durable_retries and max_attempts > 1 else 0
+
+
+class _RetriedAttempt(NamedTuple):
+    """A failed attempt that was retried, and when its backoff sleep ends."""
+
+    error: Exception
+    sleep_end_time: float
+
+
+class _AttemptRetried(Exception):
+    """Raised to leave a retried attempt's step context, so its span ends as failed."""
+
+    def __init__(self, retried: _RetriedAttempt) -> None:
+        super().__init__(str(retried.error))
+        self.retried = retried
+
+
+def _invoke_step_durable_retries(
+    dbos: "DBOS",
+    step_ctx: DBOSContext,
+    step_partial: Callable[[], Union[R, Coroutine[Any, Any, R]]],
+    *,
+    is_async: bool,
+    step_name: str,
+    attributes: TracedAttributes,
+    max_attempts: int,
+    interval_seconds: float,
+    backoff_rate: float,
+    max_interval_seconds: float,
+    should_retry: Optional[Callable[[BaseException], Union[bool, Awaitable[bool]]]],
+) -> R | Coroutine[Any, Any, R]:
+    """Run a step whose attempts and backoff sleeps are each checkpointed at their own
+    step ID, attempt i at base + 2i and the sleep after it at base + 2i + 1."""
+    base = step_ctx.function_id
+    sys_db = dbos._sys_db
+
+    def attempt_label(attempt: int) -> str:
+        return f"attempt {attempt + 1} of {max_attempts}"
+
+    def replay(ctx: DBOSContext, attempt: int) -> Union[NoResult, R, _RetriedAttempt]:
+        recorded = sys_db.check_operation_execution(
+            ctx.workflow_id, ctx.function_id, step_name
+        )
+        if recorded is None:
+            dbos.logger.debug(f"Running step, id: {ctx.function_id}, name: {step_name}")
+            return NoResult()
+        dbos.logger.debug(f"Replaying step, id: {ctx.function_id}, name: {step_name}")
+        if recorded["error"] is None:
+            if recorded["output"] is None:
+                raise Exception("Output and error are both None")
+            return cast(
+                R,
+                deserialize_value(
+                    recorded["output"], recorded["serialization"], dbos._serializer
+                ),
+            )
+        try:
+            error = deserialize_exception(
+                recorded["error"], recorded["serialization"], dbos._serializer
+            )
+        except Exception as cause:
+            raise DBOSUnserializableStepError(
+                step_name,
+                ctx.function_id,
+                f"{attempt_label(attempt)} has a recorded exception that can no "
+                f"longer be deserialized ({type(cause).__qualname__}: {cause}). "
+                f"Was its exception class renamed, moved, or changed?",
+            ) from cause
+        # A recorded backoff sleep is what marks the failed attempt as retried.
+        sleep = (
+            None
+            if attempt == max_attempts - 1
+            else sys_db.check_operation_execution(
+                ctx.workflow_id, ctx.function_id + 1, "DBOS.sleep"
+            )
+        )
+        if sleep is None:
+            raise error
+        assert sleep["output"] is not None, "no recorded end time"
+        end_time = deserialize_value(
+            sleep["output"], sleep["serialization"], dbos._serializer
+        )
+        return _RetriedAttempt(error, cast(float, end_time))
+
+    def new_result(ctx: DBOSContext, start_ms: int) -> OperationResultInternal:
+        return {
+            "workflow_uuid": ctx.workflow_id,
+            "function_id": ctx.function_id,
+            "function_name": step_name,
+            "output": None,
+            "error": None,
+            "serialization": None,
+            "started_at_epoch_ms": start_ms,
+            "child_workflow_id": None,
+        }
+
+    def record_success(ctx: DBOSContext, start_ms: int, output: Any) -> None:
+        result = new_result(ctx, start_ms)
+        result["output"], result["serialization"] = serialize_value(
+            output, None, dbos._serializer
+        )
+        sys_db.record_operation_result(result)
+
+    def settle_failure(
+        ctx: DBOSContext,
+        start_ms: int,
+        attempt: int,
+        error: Exception,
+        retryable: bool,
+        errors: list[Exception],
+    ) -> _RetriedAttempt:
+        """Checkpoint a failed live attempt, then raise or return the retry to sleep on."""
+        final: Optional[Exception] = None
+        if not retryable:
+            final = error
+        elif attempt == max_attempts - 1:
+            final = DBOSMaxStepRetriesExceeded(
+                step_name, max_attempts, [*errors, error]
+            )
+        result = new_result(ctx, start_ms)
+        try:
+            # Read it back too: recovery must be able to decode what is recorded.
+            serialized, serialization = serialize_exception(
+                final if final is not None else error, None, dbos._serializer
+            )
+            deserialize_exception(serialized, serialization, dbos._serializer)
+        except Exception as cause:
+            final = DBOSUnserializableStepError(
+                step_name,
+                ctx.function_id,
+                f"{attempt_label(attempt)} raised {type(error).__qualname__}: {error}, "
+                f"which cannot be checkpointed ({type(cause).__qualname__}: {cause}). "
+                f"Durable retries record every attempt's exception, so it must "
+                f"survive serialization; raise a serializable exception to retry durably.",
+            )
+            final.__cause__ = error
+            try:
+                serialized, serialization = serialize_exception(
+                    final, None, dbos._serializer
+                )
+            except Exception:
+                raise final
+        result["error"], result["serialization"] = serialized, serialization
+        if final is not None:
+            sys_db.record_operation_result(result)
+            raise final
+        delay = _retry_delay(
+            interval_seconds, backoff_rate, max_interval_seconds, attempt
+        )
+        dbos.logger.warning(
+            f"Step being durably retried (attempt {attempt + 1} of {max_attempts})",
+            exc_info=error,
+        )
+        span = ctx.get_current_dbos_span()
+        if span:
+            span.add_event(
+                f"Step attempt {attempt} failed",
+                {"error": str(error), "retryIntervalSeconds": delay},
+            )
+        end_time = sys_db.record_step_retry(result, ctx.function_id + 1, delay)
+        return _RetriedAttempt(error, end_time)
+
+    def run_sync() -> R:
+        errors: list[Exception] = []
+        for attempt in range(max_attempts):
+            attempt_ctx = step_ctx.step_ctx_at(base + 2 * attempt)
+            try:
+                with (
+                    EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
+                    EnterDBOSStepRetry(attempt, max_attempts),
+                ):
+                    replayed = replay(ctx, attempt)
+                    if isinstance(replayed, _RetriedAttempt):
+                        retried = replayed
+                    elif not isinstance(replayed, NoResult):
+                        return replayed
+                    else:
+                        start_ms = int(time.time() * 1000)
+                        try:
+                            output = cast(R, step_partial())
+                        except DBOSWorkflowCancelledError:
+                            raise
+                        except Exception as error:
+                            retryable = should_retry is None or bool(
+                                should_retry(error)
+                            )
+                            retried = settle_failure(
+                                ctx, start_ms, attempt, error, retryable, errors
+                            )
+                        else:
+                            record_success(ctx, start_ms, output)
+                            return output
+                    raise _AttemptRetried(retried)
+            except _AttemptRetried as failed:
+                retried = failed.retried
+            errors.append(retried.error)
+            time.sleep(max(0.0, retried.sleep_end_time - time.time()))
+        raise AssertionError("the last attempt returns or raises")
+
+    async def run_async() -> R:
+        await dbos._configure_asyncio_thread_pool()
+        errors: list[Exception] = []
+        for attempt in range(max_attempts):
+            attempt_ctx = step_ctx.step_ctx_at(base + 2 * attempt)
+            try:
+                with (
+                    EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
+                    EnterDBOSStepRetry(attempt, max_attempts),
+                ):
+                    replayed = await asyncio.to_thread(replay, ctx, attempt)
+                    if isinstance(replayed, _RetriedAttempt):
+                        retried = replayed
+                    elif not isinstance(replayed, NoResult):
+                        return replayed
+                    else:
+                        start_ms = int(time.time() * 1000)
+                        try:
+                            output = await cast(Coroutine[Any, Any, R], step_partial())
+                        except DBOSWorkflowCancelledError:
+                            raise
+                        except Exception as error:
+                            retryable = True
+                            if should_retry is not None:
+                                verdict = should_retry(error)
+                                if inspect.isawaitable(verdict):
+                                    verdict = await verdict
+                                retryable = bool(verdict)
+                            retried = await asyncio.to_thread(
+                                settle_failure,
+                                ctx,
+                                start_ms,
+                                attempt,
+                                error,
+                                retryable,
+                                errors,
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                record_success, ctx, start_ms, output
+                            )
+                            return output
+                    raise _AttemptRetried(retried)
+            except _AttemptRetried as failed:
+                retried = failed.retried
+            errors.append(retried.error)
+            await asyncio.sleep(max(0.0, retried.sleep_end_time - time.time()))
+        raise AssertionError("the last attempt returns or raises")
+
+    return run_async() if is_async else run_sync()
+
+
 def invoke_step(
     dbos: "DBOS",
     step_ctx: DBOSContext,
@@ -2470,12 +2758,24 @@ def invoke_step(
     interval_seconds: float,
     max_attempts: int,
     backoff_rate: float,
+    max_interval_seconds: float = DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     should_retry: Optional[
         Callable[[BaseException], Union[bool, Awaitable[bool]]]
     ] = None,
     preemptible: bool = False,
     timeout_seconds: Optional[float] = None,
+    durable_retries: bool = False,
 ) -> R | Coroutine[Any, Any, R]:
+    if durable_retries and not retries_allowed:
+        raise DBOSException(
+            f"Step {step_name} sets durable_retries without retries_allowed. "
+            f"Durable retries require retries_allowed=True."
+        )
+    if durable_retries and max_attempts < 1:
+        raise DBOSException(
+            f"Step {step_name} has max_attempts={max_attempts}. "
+            f"Durable retries need at least one attempt."
+        )
     if (
         should_retry is not None
         and inspect.iscoroutinefunction(should_retry)
@@ -2510,7 +2810,6 @@ def invoke_step(
 
     step_start_time = int(time.time() * 1000)
     attempts = max_attempts if retries_allowed else 1
-    max_retry_interval_seconds: float = 3600  # 1 Hour
 
     def on_exception(attempt: int, error: BaseException) -> float:
         dbos.logger.warning(
@@ -2527,13 +2826,9 @@ def invoke_step(
                     "retryIntervalSeconds": interval_seconds,
                 },
             )
-        try:
-            delay = interval_seconds * (backoff_rate**attempt)
-        except OverflowError:
-            # backoff_rate**attempt passed the largest float, long after the
-            # delay reached the cap.
-            delay = max_retry_interval_seconds if interval_seconds > 0 else 0.0
-        return min(delay, max_retry_interval_seconds)
+        return _retry_delay(
+            interval_seconds, backoff_rate, max_interval_seconds, attempt
+        )
 
     def record_step_result(func: Callable[[], R]) -> R:
         ctx = assert_current_dbos_context()
@@ -2619,6 +2914,20 @@ def invoke_step(
         )
     else:
         step_partial = functools.partial(func, *args, **kwargs)
+    if durable_retries:
+        return _invoke_step_durable_retries(
+            dbos,
+            step_ctx,
+            step_partial,
+            is_async=inspect.iscoroutinefunction(func),
+            step_name=step_name,
+            attributes=attributes,
+            max_attempts=max_attempts,
+            interval_seconds=interval_seconds,
+            backoff_rate=backoff_rate,
+            max_interval_seconds=max_interval_seconds,
+            should_retry=should_retry,
+        )
     # The supervisor sits inside the retry layer, so each attempt gets a fresh
     # deadline and retry sleeps are not charged against it.
     stepOutcome = Outcome[R].make(step_partial)
@@ -2661,9 +2970,11 @@ def run_step(
             interval_seconds=options["interval_seconds"],
             max_attempts=options["max_attempts"],
             backoff_rate=options["backoff_rate"],
+            max_interval_seconds=options["max_interval_seconds"],
             should_retry=options["should_retry"],
             preemptible=options["preemptible"],
             timeout_seconds=options["timeout_seconds"],
+            durable_retries=options["durable_retries"],
         )
         if inspect.iscoroutinefunction(func):
             return dbos._background_event_loop.submit_coroutine(
@@ -2709,9 +3020,11 @@ async def run_step_async(
                 interval_seconds=options["interval_seconds"],
                 max_attempts=options["max_attempts"],
                 backoff_rate=options["backoff_rate"],
+                max_interval_seconds=options["max_interval_seconds"],
                 should_retry=options["should_retry"],
                 preemptible=options["preemptible"],
                 timeout_seconds=options["timeout_seconds"],
+                durable_retries=options["durable_retries"],
             )
 
         if inspect.iscoroutinefunction(func):
@@ -2739,13 +3052,25 @@ def decorate_step(
     interval_seconds: float,
     max_attempts: int,
     backoff_rate: float,
+    max_interval_seconds: float = DEFAULT_MAX_RETRY_INTERVAL_SECONDS,
     should_retry: Optional[
         Callable[[BaseException], Union[bool, Awaitable[bool]]]
     ] = None,
     preemptible: bool = False,
     timeout_seconds: Optional[float] = None,
+    durable_retries: bool = False,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        if durable_retries and not retries_allowed:
+            raise DBOSException(
+                f"Step {name or func.__qualname__} sets durable_retries without retries_allowed. "
+                f"Durable retries require retries_allowed=True."
+            )
+        if durable_retries and max_attempts < 1:
+            raise DBOSException(
+                f"Step {name or func.__qualname__} has max_attempts={max_attempts}. "
+                f"Durable retries need at least one attempt."
+            )
         if preemptible and not inspect.iscoroutinefunction(func):
             raise DBOSException(
                 f"Step {name or func.__qualname__} is sync but preemptible=True. "
@@ -2764,6 +3089,7 @@ def decorate_step(
                 )
 
         step_name = name if name is not None else func.__qualname__
+        reserved_ids = durable_retry_reserved_ids(durable_retries, max_attempts)
 
         fi = get_or_create_func_info(func)
 
@@ -2781,7 +3107,7 @@ def decorate_step(
                 with DBOSAssumeRole(rr):
                     return invoke_step(
                         dbosreg.dbos,
-                        ctx.snapshot_step_ctx(),
+                        ctx.snapshot_step_ctx(reserve_ids=reserved_ids),
                         func,
                         args,
                         kwargs,
@@ -2790,9 +3116,11 @@ def decorate_step(
                         interval_seconds=interval_seconds,
                         max_attempts=max_attempts,
                         backoff_rate=backoff_rate,
+                        max_interval_seconds=max_interval_seconds,
                         should_retry=should_retry,
                         preemptible=preemptible,
                         timeout_seconds=timeout_seconds,
+                        durable_retries=durable_retries,
                     )
             else:
                 return func(*args, **kwargs)
