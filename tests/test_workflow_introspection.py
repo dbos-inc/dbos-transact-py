@@ -1708,12 +1708,22 @@ def test_step_conflict_over_child_workflow_row(dbos: DBOS) -> None:
 
     # A stream write recorded at the same step detects the conflict too, and keeps no value.
     token = str(uuid.uuid4())
-    ws, streams = SystemSchema.workflow_status, SystemSchema.streams
+    ws, oo, streams = (
+        SystemSchema.workflow_status,
+        SystemSchema.operation_outputs,
+        SystemSchema.streams,
+    )
     with dbos._sys_db.engine.begin() as c:
         c.execute(
             sa.update(ws)
             .where(ws.c.workflow_uuid == workflow_id)
             .values(status="PENDING", owner_xid=token)
+        )
+        # A past completion time, so the write's own timestamp can never match it.
+        c.execute(
+            sa.update(oo)
+            .where(oo.c.workflow_uuid == workflow_id, oo.c.function_id == 10)
+            .values(completed_at_epoch_ms=1)
         )
     with pytest.raises(DBOSStepNondeterminismError):
         with dbos._sys_db.engine.begin() as c:

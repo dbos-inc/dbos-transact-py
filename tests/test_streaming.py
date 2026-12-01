@@ -71,11 +71,10 @@ def test_basic_stream_write_read(dbos: DBOS) -> None:
     if not using_sqlite():
         engine = dbos._sys_db.engine
         pool = cast(sa.pool.QueuePool, engine.pool)
-        idle = [engine.raw_connection() for _ in range(pool.checkedin())]
+        # At least one, even if background threads hold every pooled connection right now.
+        idle = [engine.raw_connection() for _ in range(max(1, pool.checkedin()))]
         try:
-            assert idle and not any(
-                getattr(c.driver_connection, "autocommit") for c in idle
-            )
+            assert not any(getattr(c.driver_connection, "autocommit") for c in idle)
         finally:
             for c in idle:
                 c.close()
