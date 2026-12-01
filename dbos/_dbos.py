@@ -68,8 +68,10 @@ from ._core import (
     close_stream,
     decorate_step,
     decorate_workflow,
+    durable_retry_reserved_ids,
     enqueue_workflow_with_options,
     enqueue_workflow_with_options_async,
+    normalize_step_options,
     read_stream,
     read_stream_async,
     read_stream_offset,
@@ -480,6 +482,13 @@ class ScheduleInput(TypedDict, total=False):
     shard_key: Optional[str]
 
 
+def _reserved_step_ids(dbos_step_options: Optional[StepOptions]) -> int:
+    options = normalize_step_options(dbos_step_options)
+    return durable_retry_reserved_ids(
+        options["durable_retries"], options["max_attempts"]
+    )
+
+
 class StepReservation:
     """A step ID drawn by `DBOS.reserve_step`, run exactly once later with `run` or `run_async`.
     It must run in the workflow that reserved it; a reservation that never runs leaves a gap in the step IDs.
@@ -494,7 +503,11 @@ class StepReservation:
         """The reserved step ID."""
         return self._step_ctx.function_id
 
-    def _claim(self) -> None:
+    def _claim(self, dbos_step_options: Optional[StepOptions]) -> None:
+        if (dbos_step_options or {}).get("durable_retries"):
+            raise DBOSException(
+                "A step reservation holds a single step ID, so it cannot run a step with durable_retries"
+            )
         if self._used:
             raise DBOSException("A step reservation can only be run once")
         step_ctx = self._step_ctx
@@ -537,7 +550,7 @@ class StepReservation:
     ) -> R:
         """Invoke a step function at the reserved step ID and checkpoint its result."""
         check_async("run")
-        self._claim()
+        self._claim(dbos_step_options)
         return run_step(
             _get_dbos_instance(),
             self._step_ctx,
@@ -573,7 +586,7 @@ class StepReservation:
         **kwargs: P.kwargs,
     ) -> R:
         """Invoke a step function on the event loop at the reserved step ID and checkpoint its result."""
-        self._claim()
+        self._claim(dbos_step_options)
         await DBOS._configure_asyncio_thread_pool()
         return await run_step_async(
             _get_dbos_instance(),
@@ -1618,6 +1631,7 @@ class DBOS:
         ] = None,
         preemptible: bool = False,
         timeout_seconds: Optional[float] = None,
+        durable_retries: bool = False,
     ) -> Callable[[Callable[P, R]], Callable[P, R]]:
         """
         Decorate and configure a function for use as a DBOS step.
@@ -1639,6 +1653,10 @@ class DBOS:
                 supported for async steps. Each retry attempt gets a fresh timeout. The
                 timeout is inert outside a workflow, where the step runs as a normal
                 function call.
+            durable_retries(bool): If True, retry durably: checkpoint each attempt and
+                each backoff sleep as its own step, so a recovered workflow resumes from its
+                last attempt. Implies `retries_allowed`. The step reserves
+                `2 * max_attempts - 1` step IDs.
 
         """
 
@@ -1652,6 +1670,7 @@ class DBOS:
             should_retry=should_retry,
             preemptible=preemptible,
             timeout_seconds=timeout_seconds,
+            durable_retries=durable_retries,
         )
 
     @classmethod
@@ -1870,7 +1889,7 @@ class DBOS:
 
         return run_step(
             _get_dbos_instance(),
-            snapshot_step_context(reserve_sleep_id=False),
+            snapshot_step_context(reserve_ids=_reserved_step_ids(dbos_step_options)),
             func,
             dbos_step_options or {},
             args,
@@ -1916,7 +1935,9 @@ class DBOS:
         else:
             pass
 
-        step_ctx = snapshot_step_context(reserve_sleep_id=False)
+        step_ctx = snapshot_step_context(
+            reserve_ids=_reserved_step_ids(dbos_step_options)
+        )
         await cls._configure_asyncio_thread_pool()
         return await run_step_async(
             _get_dbos_instance(),

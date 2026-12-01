@@ -1,0 +1,363 @@
+import asyncio
+import uuid
+from typing import Any, List, Tuple
+
+import pytest
+import sqlalchemy as sa
+
+from dbos import DBOS, SetWorkflowID
+from dbos._error import DBOSException, DBOSMaxStepRetriesExceeded, DBOSStepTimeoutError
+from dbos._schemas.system_database import SystemSchema
+
+from .conftest import reexecute_workflow_by_id
+
+
+class RetryableError(Exception):
+    pass
+
+
+class FatalError(Exception):
+    pass
+
+
+def journal(wfid: str) -> List[Tuple[int, str, bool]]:
+    """(step ID, name, failed) for each recorded step."""
+    return [
+        (s["function_id"], s["function_name"], s["error"] is not None)
+        for s in DBOS.list_workflow_steps(wfid)
+    ]
+
+
+def delete_steps_from(dbos: DBOS, wfid: str, function_id: int) -> None:
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.delete(SystemSchema.operation_outputs).where(
+                SystemSchema.operation_outputs.c.workflow_uuid == wfid,
+                SystemSchema.operation_outputs.c.function_id >= function_id,
+            )
+        )
+
+
+def test_durable_retries_checkpoint_each_attempt(dbos: DBOS) -> None:
+    calls = 0
+    attempts_seen: List[Any] = []
+
+    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=4)
+    def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        status = DBOS.step_status
+        if status is not None:
+            attempts_seen.append((status.step_id, status.current_attempt))
+        if calls < 3:
+            raise RetryableError(f"fail {calls}")
+        return "ok"
+
+    @DBOS.step()
+    def after() -> int:
+        step_id = DBOS.step_id
+        assert step_id is not None
+        return step_id
+
+    @DBOS.workflow()
+    def workflow() -> Tuple[str, int]:
+        return flaky(), after()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert workflow() == ("ok", 8)
+    assert calls == 3
+    assert attempts_seen == [(1, 0), (3, 1), (5, 2)]
+    name = flaky.__qualname__
+    assert journal(wfid) == [
+        (1, name, True),
+        (2, "DBOS.sleep", False),
+        (3, name, True),
+        (4, "DBOS.sleep", False),
+        (5, name, False),
+        (8, after.__qualname__, False),
+    ]
+
+    # Replay runs no attempt again.
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == ("ok", 8)
+    assert calls == 3
+
+    # A crash after attempt 1's retry was recorded resumes at attempt 2.
+    delete_steps_from(dbos, wfid, 5)
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == ("ok", 8)
+    assert calls == 4
+
+    # Outside a workflow the step is a plain call.
+    calls = 0
+    with pytest.raises(RetryableError):
+        flaky()
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_async(dbos: DBOS) -> None:
+    calls = 0
+
+    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    async def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 2:
+            raise RetryableError("fail")
+        return "ok"
+
+    @DBOS.workflow()
+    async def workflow() -> str:
+        return await flaky()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await workflow() == "ok"
+    assert calls == 2
+    name = flaky.__qualname__
+    expected = [(1, name, True), (2, "DBOS.sleep", False), (3, name, False)]
+    assert await asyncio.to_thread(journal, wfid) == expected
+
+    replayed = await asyncio.to_thread(
+        lambda: reexecute_workflow_by_id(dbos, wfid).get_result()
+    )
+    assert replayed == "ok"
+    assert calls == 2
+
+
+def test_durable_retries_exhausted(dbos: DBOS) -> None:
+    calls = 0
+
+    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    def broken() -> None:
+        nonlocal calls
+        calls += 1
+        raise RetryableError(f"fail {calls}")
+
+    @DBOS.step()
+    def after() -> int:
+        step_id = DBOS.step_id
+        assert step_id is not None
+        return step_id
+
+    @DBOS.workflow()
+    def workflow() -> Tuple[List[str], int]:
+        try:
+            broken()
+        except DBOSMaxStepRetriesExceeded as e:
+            return [str(err) for err in e.errors], after()
+        raise AssertionError("expected DBOSMaxStepRetriesExceeded")
+
+    wfid = str(uuid.uuid4())
+    expected = (["fail 1", "fail 2", "fail 3"], 6)
+    with SetWorkflowID(wfid):
+        assert workflow() == expected
+    assert calls == 3
+    steps = DBOS.list_workflow_steps(wfid)
+    assert isinstance(steps[4]["error"], DBOSMaxStepRetriesExceeded)
+    assert [s["function_id"] for s in steps] == [1, 2, 3, 4, 5, 6]
+
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == expected
+    assert calls == 3
+
+
+def test_durable_retries_replay_ignores_should_retry(dbos: DBOS) -> None:
+    calls = 0
+    retry_fatal = False
+
+    def should_retry(e: BaseException) -> bool:
+        return retry_fatal or not isinstance(e, FatalError)
+
+    @DBOS.step(
+        durable_retries=True,
+        interval_seconds=0,
+        max_attempts=5,
+        should_retry=should_retry,
+    )
+    def step() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RetryableError("transient")
+        if calls == 2:
+            raise FatalError("fatal")
+        return "ok"
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        return step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        with pytest.raises(FatalError):
+            workflow()
+    assert calls == 2
+    name = step.__qualname__
+    assert journal(wfid) == [(1, name, True), (2, "DBOS.sleep", False), (3, name, True)]
+
+    # The recorded history, not the predicate, decides on replay.
+    retry_fatal = True
+    with pytest.raises(FatalError):
+        reexecute_workflow_by_id(dbos, wfid).get_result()
+    assert calls == 2
+
+
+def test_durable_retries_backoff(dbos: DBOS) -> None:
+    calls = 0
+
+    @DBOS.step(
+        durable_retries=True, interval_seconds=0.1, backoff_rate=2.0, max_attempts=3
+    )
+    def flaky() -> None:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise RetryableError("fail")
+
+    @DBOS.workflow()
+    def workflow() -> None:
+        flaky()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        workflow()
+    sleeps = [s for s in DBOS.list_workflow_steps(wfid) if s["function_id"] in (2, 4)]
+    assert [s["function_name"] for s in sleeps] == ["DBOS.sleep", "DBOS.sleep"]
+    durations = []
+    for s in sleeps:
+        assert s["started_at_epoch_ms"] is not None
+        assert s["completed_at_epoch_ms"] is not None
+        durations.append(s["completed_at_epoch_ms"] - s["started_at_epoch_ms"])
+    assert abs(durations[0] - 100) <= 5
+    assert abs(durations[1] - 200) <= 5
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_concurrent_step_ids(dbos: DBOS) -> None:
+    calls = {"a": 0, "b": 0}
+
+    async def flaky(key: str, failures: int) -> str:
+        calls[key] += 1
+        if calls[key] <= failures:
+            raise RetryableError(key)
+        return key
+
+    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    async def step_a() -> str:
+        return await flaky("a", 2)
+
+    @DBOS.step(durable_retries=True, interval_seconds=0, max_attempts=3)
+    async def step_b() -> str:
+        return await flaky("b", 0)
+
+    @DBOS.step()
+    async def after() -> int:
+        step_id = DBOS.step_id
+        assert step_id is not None
+        return step_id
+
+    @DBOS.workflow()
+    async def workflow() -> Tuple[List[str], int]:
+        results = await asyncio.gather(step_a(), step_b())
+        return list(results), await after()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await workflow() == (["a", "b"], 11)
+    # Each step owns a fixed block, however many attempts it needs.
+    steps = await asyncio.to_thread(journal, wfid)
+    a, b = step_a.__qualname__, step_b.__qualname__
+    assert steps == [
+        (1, a, True),
+        (2, "DBOS.sleep", False),
+        (3, a, True),
+        (4, "DBOS.sleep", False),
+        (5, a, False),
+        (6, b, False),
+        (11, after.__qualname__, False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_timeout_per_attempt(dbos: DBOS) -> None:
+    calls = 0
+
+    @DBOS.step(
+        durable_retries=True, interval_seconds=0, max_attempts=2, timeout_seconds=0.2
+    )
+    async def slow_then_fast() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.sleep(30)
+        return "ok"
+
+    @DBOS.workflow()
+    async def workflow() -> str:
+        return await slow_then_fast()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await workflow() == "ok"
+    steps = await DBOS.list_workflow_steps_async(wfid)
+    assert isinstance(steps[0]["error"], DBOSStepTimeoutError)
+    assert steps[2]["output"] == "ok"
+
+
+def test_durable_retries_run_step(dbos: DBOS) -> None:
+    calls = 0
+
+    def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 2:
+            raise RetryableError("fail")
+        return "ok"
+
+    options: Any = {"durable_retries": True, "interval_seconds": 0, "max_attempts": 3}
+
+    @DBOS.workflow()
+    def workflow() -> Tuple[str, int]:
+        result = DBOS.run_step(options, flaky)
+        reservation = DBOS.reserve_step()
+        with pytest.raises(DBOSException, match="durable_retries"):
+            reservation.run(options, flaky)
+        return result, reservation.step_id
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert workflow() == ("ok", 6)
+    assert calls == 2
+    assert [s[0] for s in journal(wfid)] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_run_step_async(dbos: DBOS) -> None:
+    calls = 0
+
+    async def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 2:
+            raise RetryableError("fail")
+        return "ok"
+
+    options: Any = {"durable_retries": True, "interval_seconds": 0, "max_attempts": 2}
+
+    @DBOS.workflow()
+    async def workflow() -> Tuple[str, int]:
+        result = await DBOS.run_step_async(options, flaky)
+        return result, DBOS.reserve_step().step_id
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await workflow() == ("ok", 4)
+    assert [s[0] for s in await asyncio.to_thread(journal, wfid)] == [1, 2, 3]
+
+
+def test_durable_retries_need_an_attempt(dbos: DBOS) -> None:
+    with pytest.raises(DBOSException, match="at least one attempt"):
+
+        @DBOS.step(durable_retries=True, max_attempts=0)
+        def never() -> None:
+            pass
