@@ -4,7 +4,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Any, List, Tuple, cast
+from typing import Any, List, Tuple, Union, cast
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -133,6 +133,41 @@ def test_schedule_crud(dbos: DBOS) -> None:
     DBOS.delete_schedule("test-schedule")
     assert DBOS.get_schedule("test-schedule") is None
     assert len(DBOS.list_schedules()) == 0
+
+
+def test_list_schedules_prefix_escapes_like_wildcards(dbos: DBOS) -> None:
+    """`_` and `%` in a prefix are literal characters, not SQL LIKE wildcards."""
+
+    @DBOS.workflow()
+    def my_workflow(scheduled_at: datetime, ctx: Any) -> None:
+        pass
+
+    cron = daily_cron_far_from_now()
+    for name in (
+        "nightly_etl",
+        "nightlyXetl",
+        "nightly_etl_extra",
+        "100%done",
+        "100Xdone",
+    ):
+        DBOS.create_schedule(
+            schedule_name=name,
+            workflow_fn=my_workflow,
+            schedule=cron,
+        )
+
+    def names(prefix: Union[str, List[str]]) -> set[str]:
+        return {
+            s["schedule_name"] for s in DBOS.list_schedules(schedule_name_prefix=prefix)
+        }
+
+    assert names("nightly_etl") == {"nightly_etl", "nightly_etl_extra"}
+    assert names("100%") == {"100%done"}
+    assert names(["nightly_etl", "100%"]) == {
+        "nightly_etl",
+        "nightly_etl_extra",
+        "100%done",
+    }
 
 
 class _StaleContext:

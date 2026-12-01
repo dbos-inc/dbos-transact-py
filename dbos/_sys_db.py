@@ -7419,7 +7419,9 @@ class SystemDatabase(ABC):
                 query = query.where(
                     sa.or_(
                         *(
-                            self.tables.workflow_schedules.c.schedule_name.startswith(p)
+                            self.tables.workflow_schedules.c.schedule_name.startswith(
+                                p, autoescape=True
+                            )
                             for p in prefixes
                         )
                     )
