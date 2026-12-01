@@ -4008,8 +4008,9 @@ class SystemDatabase(ABC):
     ) -> float:
         """Checkpoint a failed step attempt and its backoff sleep in one transaction.
         The sleep row marks the attempt as retried; returns the sleep's end time."""
-        completed_at = int(time.time() * 1000)
-        end_time = time.time() + seconds
+        now = time.time()
+        completed_at = int(now * 1000)
+        end_time = now + seconds
         sleep_result: OperationResultInternal = {
             "workflow_uuid": result["workflow_uuid"],
             "function_id": sleep_function_id,

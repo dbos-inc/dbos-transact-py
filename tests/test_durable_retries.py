@@ -272,8 +272,8 @@ def test_durable_retries_backoff(dbos: DBOS) -> None:
         assert s["started_at_epoch_ms"] is not None
         assert s["completed_at_epoch_ms"] is not None
         durations.append(s["completed_at_epoch_ms"] - s["started_at_epoch_ms"])
-    # The third backoff (400ms) is capped at max_interval_seconds.
-    assert [abs(d - e) <= 5 for d, e in zip(durations, [100, 200, 200])] == [True] * 3
+    # The third backoff (400ms) is capped; only millisecond truncation separates the stamps.
+    assert [abs(d - e) <= 1 for d, e in zip(durations, [100, 200, 200])] == [True] * 3
 
 
 @pytest.mark.asyncio

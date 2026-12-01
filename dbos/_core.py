@@ -2504,6 +2504,14 @@ class _RetriedAttempt(NamedTuple):
     sleep_end_time: float
 
 
+class _AttemptRetried(Exception):
+    """Raised to leave a retried attempt's step context, so its span ends as failed."""
+
+    def __init__(self, retried: _RetriedAttempt) -> None:
+        super().__init__(str(retried.error))
+        self.retried = retried
+
+
 def _invoke_step_durable_retries(
     dbos: "DBOS",
     step_ctx: DBOSContext,
@@ -2653,29 +2661,35 @@ def _invoke_step_durable_retries(
         errors: list[Exception] = []
         for attempt in range(max_attempts):
             attempt_ctx = step_ctx.step_ctx_at(base + 2 * attempt)
-            with (
-                EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
-                EnterDBOSStepRetry(attempt, max_attempts),
-            ):
-                replayed = replay(ctx, attempt)
-                if isinstance(replayed, _RetriedAttempt):
-                    retried = replayed
-                elif not isinstance(replayed, NoResult):
-                    return replayed
-                else:
-                    start_ms = int(time.time() * 1000)
-                    try:
-                        output = cast(R, step_partial())
-                    except DBOSWorkflowCancelledError:
-                        raise
-                    except Exception as error:
-                        retryable = should_retry is None or bool(should_retry(error))
-                        retried = settle_failure(
-                            ctx, start_ms, attempt, error, retryable, errors
-                        )
+            try:
+                with (
+                    EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
+                    EnterDBOSStepRetry(attempt, max_attempts),
+                ):
+                    replayed = replay(ctx, attempt)
+                    if isinstance(replayed, _RetriedAttempt):
+                        retried = replayed
+                    elif not isinstance(replayed, NoResult):
+                        return replayed
                     else:
-                        record_success(ctx, start_ms, output)
-                        return output
+                        start_ms = int(time.time() * 1000)
+                        try:
+                            output = cast(R, step_partial())
+                        except DBOSWorkflowCancelledError:
+                            raise
+                        except Exception as error:
+                            retryable = should_retry is None or bool(
+                                should_retry(error)
+                            )
+                            retried = settle_failure(
+                                ctx, start_ms, attempt, error, retryable, errors
+                            )
+                        else:
+                            record_success(ctx, start_ms, output)
+                            return output
+                    raise _AttemptRetried(retried)
+            except _AttemptRetried as failed:
+                retried = failed.retried
             errors.append(retried.error)
             time.sleep(max(0.0, retried.sleep_end_time - time.time()))
         raise AssertionError("the last attempt returns or raises")
@@ -2685,40 +2699,46 @@ def _invoke_step_durable_retries(
         errors: list[Exception] = []
         for attempt in range(max_attempts):
             attempt_ctx = step_ctx.step_ctx_at(base + 2 * attempt)
-            with (
-                EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
-                EnterDBOSStepRetry(attempt, max_attempts),
-            ):
-                replayed = await asyncio.to_thread(replay, ctx, attempt)
-                if isinstance(replayed, _RetriedAttempt):
-                    retried = replayed
-                elif not isinstance(replayed, NoResult):
-                    return replayed
-                else:
-                    start_ms = int(time.time() * 1000)
-                    try:
-                        output = await cast(Coroutine[Any, Any, R], step_partial())
-                    except DBOSWorkflowCancelledError:
-                        raise
-                    except Exception as error:
-                        retryable = True
-                        if should_retry is not None:
-                            verdict = should_retry(error)
-                            if inspect.isawaitable(verdict):
-                                verdict = await verdict
-                            retryable = bool(verdict)
-                        retried = await asyncio.to_thread(
-                            settle_failure,
-                            ctx,
-                            start_ms,
-                            attempt,
-                            error,
-                            retryable,
-                            errors,
-                        )
+            try:
+                with (
+                    EnterDBOSStepCtx(attributes, attempt_ctx) as ctx,
+                    EnterDBOSStepRetry(attempt, max_attempts),
+                ):
+                    replayed = await asyncio.to_thread(replay, ctx, attempt)
+                    if isinstance(replayed, _RetriedAttempt):
+                        retried = replayed
+                    elif not isinstance(replayed, NoResult):
+                        return replayed
                     else:
-                        await asyncio.to_thread(record_success, ctx, start_ms, output)
-                        return output
+                        start_ms = int(time.time() * 1000)
+                        try:
+                            output = await cast(Coroutine[Any, Any, R], step_partial())
+                        except DBOSWorkflowCancelledError:
+                            raise
+                        except Exception as error:
+                            retryable = True
+                            if should_retry is not None:
+                                verdict = should_retry(error)
+                                if inspect.isawaitable(verdict):
+                                    verdict = await verdict
+                                retryable = bool(verdict)
+                            retried = await asyncio.to_thread(
+                                settle_failure,
+                                ctx,
+                                start_ms,
+                                attempt,
+                                error,
+                                retryable,
+                                errors,
+                            )
+                        else:
+                            await asyncio.to_thread(
+                                record_success, ctx, start_ms, output
+                            )
+                            return output
+                    raise _AttemptRetried(retried)
+            except _AttemptRetried as failed:
+                retried = failed.retried
             errors.append(retried.error)
             await asyncio.sleep(max(0.0, retried.sleep_end_time - time.time()))
         raise AssertionError("the last attempt returns or raises")

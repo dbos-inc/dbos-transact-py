@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import sqlite3
@@ -16,6 +17,7 @@ from opentelemetry._logs import get_logger_provider
 from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 from opentelemetry.trace.span import format_trace_id
 
 import dbos._logger
@@ -1130,3 +1132,66 @@ def test_add_otlp_to_all_loggers_skips_otel_guard_loggers(
         app_logger.propagate = True
 
     assert handler not in logging.root.handlers
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_durable_retry_attempt_spans(
+    config: DBOSConfig, setup_in_memory_otlp_collector: TestOtelType, is_async: bool
+) -> None:
+    exporter, _, _ = setup_in_memory_otlp_collector
+
+    DBOS.destroy(destroy_registry=True)
+    config["enable_otlp"] = True
+    DBOS(config=config)
+    DBOS.launch()
+
+    calls = 0
+
+    def attempt() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise ValueError(f"fail {calls}")
+        return "ok"
+
+    @DBOS.step(
+        name="flaky_sync",
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=3,
+    )
+    def flaky_sync() -> str:
+        return attempt()
+
+    @DBOS.step(
+        name="flaky_async",
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=3,
+    )
+    async def flaky_async() -> str:
+        return attempt()
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        return flaky_sync()
+
+    @DBOS.workflow()
+    async def workflow_async() -> str:
+        return await flaky_async()
+
+    exporter.clear()
+    assert (asyncio.run(workflow_async()) if is_async else workflow()) == "ok"
+
+    name = "flaky_async" if is_async else "flaky_sync"
+    spans = retry_until_success(finished_spans(exporter, name, 3))
+    spans = sorted(spans, key=lambda s: s.start_time or 0)
+    # Each retried attempt's span fails with its own error; the last one succeeds.
+    assert [s.status.status_code for s in spans] == [
+        StatusCode.ERROR,
+        StatusCode.ERROR,
+        StatusCode.OK,
+    ]
+    assert [s.status.description for s in spans[:2]] == ["fail 1", "fail 2"]
