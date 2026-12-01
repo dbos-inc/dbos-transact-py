@@ -422,3 +422,80 @@ def test_durable_retries_require_retries_allowed(
     with pytest.raises(DBOSException, match="retries_allowed=True"):
         workflow()
     assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_async_stay_off_event_loop(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sys_db = dbos._sys_db
+    on_loop: List[str] = []
+
+    def off_loop(name: str) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        on_loop.append(name)
+
+    for method in (
+        "check_operation_execution",
+        "record_operation_result",
+        "record_step_retry",
+    ):
+        original = getattr(sys_db, method)
+
+        def guarded(
+            *args: Any, _name: str = method, _orig: Any = original, **kwargs: Any
+        ) -> Any:
+            off_loop(_name)
+            return _orig(*args, **kwargs)
+
+        monkeypatch.setattr(sys_db, method, guarded)
+
+    calls = 0
+
+    async def should_retry(e: BaseException) -> bool:
+        return not isinstance(e, FatalError)
+
+    @DBOS.step(
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=3,
+        should_retry=should_retry,
+    )
+    async def flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RetryableError("transient")
+        return "ok"
+
+    @DBOS.step(
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=2,
+    )
+    async def broken() -> None:
+        raise RetryableError("down")
+
+    @DBOS.workflow()
+    async def workflow() -> str:
+        result = await flaky()
+        try:
+            await broken()
+        except DBOSMaxStepRetriesExceeded:
+            pass
+        return result
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert await workflow() == "ok"
+    replayed = await asyncio.to_thread(
+        lambda: reexecute_workflow_by_id(dbos, wfid).get_result()
+    )
+    assert replayed == "ok"
+    assert calls == 2
+    assert on_loop == []
