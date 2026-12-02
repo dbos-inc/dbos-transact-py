@@ -2209,21 +2209,23 @@ def test_dlq_enqueued_workflows(dbos: DBOS) -> None:
     # Verify an additional recovery throws puts the workflow in the DLQ status.
     set_workflow_status(dbos._sys_db, blocked_handle.workflow_id, "PENDING")
     DBOS._recover_pending_workflows()
-    time.sleep(2)
 
-    with dbos._sys_db.engine.begin() as c:
-        query = sa.select(SystemSchema.workflow_status.c.recovery_attempts).where(
-            SystemSchema.workflow_status.c.workflow_uuid
-            == blocked_handle.get_workflow_id()
-        )
-        result = c.execute(query)
-        row = result.fetchone()
+    # Recovery re-enqueues it, so the attempt counts once the queue thread claims it again.
+    def dead_lettered() -> None:
+        with dbos._sys_db.engine.begin() as c:
+            query = sa.select(SystemSchema.workflow_status.c.recovery_attempts).where(
+                SystemSchema.workflow_status.c.workflow_uuid
+                == blocked_handle.get_workflow_id()
+            )
+            row = c.execute(query).fetchone()
         assert row is not None
         assert row[0] == max_recovery_attempts + 2
-    assert (
-        blocked_handle.get_status().status
-        == WorkflowStatusString.MAX_RECOVERY_ATTEMPTS_EXCEEDED.value
-    )
+        assert (
+            blocked_handle.get_status().status
+            == WorkflowStatusString.MAX_RECOVERY_ATTEMPTS_EXCEEDED.value
+        )
+
+    retry_until_success(dead_lettered, interval=0.1, max_attempts=300)
     # Dead-lettering keeps the workflow's queue.
     assert blocked_handle.get_status().queue_name == "test_queue"
 

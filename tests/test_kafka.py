@@ -62,7 +62,10 @@ def _producer_or_skip(server: str) -> Producer:
     def on_error(err: KafkaError) -> NoReturn:
         raise Exception(err)
 
-    producer = Producer({"bootstrap.servers": server, "error_cb": on_error})
+    # Idempotent, so a retried send keeps its place: ordering tests key on the produce order.
+    producer = Producer(
+        {"bootstrap.servers": server, "error_cb": on_error, "enable.idempotence": True}
+    )
     try:
         producer.list_topics(timeout=10)
     except Exception:
