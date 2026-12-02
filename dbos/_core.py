@@ -1058,9 +1058,40 @@ class ActiveWorkflowEntry:
         self._released = False
 
     def release(self) -> None:
-        if not self._released:
-            self._released = True
-            self._active._remove(self._key, self._bucket)
+        self._active._remove(self)
+
+
+class _ReleaseOnExit(AbstractContextManager[None, Literal[False]]):
+    """Releases the entries it registered on any exit, including an async cancellation."""
+
+    def __init__(self, active: "ActiveWorkflowById") -> None:
+        self._active = active
+        self._lock = threading.Lock()
+        self._closed = False
+        self._entries: List[ActiveWorkflowEntry] = []
+
+    def add(self, key: str) -> ActiveWorkflowEntry:
+        entry = self._active.add(key)
+        with self._lock:
+            if not self._closed:
+                self._entries.append(entry)
+                return entry
+        # Exited already: a cancelled async call's worker thread got here late.
+        entry.release()
+        return entry
+
+    def __exit__(
+        self,
+        exc_type: Optional[Type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+    ) -> Literal[False]:
+        with self._lock:
+            self._closed = True
+            entries, self._entries = self._entries, []
+        for entry in entries:
+            entry.release()
+        return False
 
 
 class ActiveWorkflowById:
@@ -1075,6 +1106,8 @@ class ActiveWorkflowById:
         self._lock = threading.Lock()
         # One queue bucket (queue_name, queue_partition_key) per running execution of the ID.
         self._m: dict[str, List[QueueBucket]] = {}
+        # Called with an ID once its last execution here ends.
+        self.on_idle: Optional[Callable[[str], None]] = None
 
     def add(
         self,
@@ -1089,13 +1122,25 @@ class ActiveWorkflowById:
             self._m.setdefault(key, []).append(bucket)
         return ActiveWorkflowEntry(self, key, bucket)
 
-    def _remove(self, key: str, bucket: QueueBucket) -> None:
-        # The entry's own bucket: a resumed workflow's executions can sit in different queues.
+    def _remove(self, entry: ActiveWorkflowEntry) -> None:
+        key = entry._key
         with self._lock:
+            # Checked under the lock, so releases racing on two threads remove the bucket once.
+            if entry._released:
+                return
+            entry._released = True
+            # The entry's own bucket: a resumed workflow's executions can sit in different queues.
             buckets = self._m[key]
-            buckets.remove(bucket)
-            if not buckets:
+            buckets.remove(entry._bucket)
+            idle = not buckets
+            if idle:
                 del self._m[key]
+        if idle and self.on_idle is not None:
+            self.on_idle(key)
+
+    def is_active(self, key: str) -> bool:
+        with self._lock:
+            return key in self._m
 
     def activeList(self) -> List[str]:
         with self._lock:
@@ -2193,8 +2238,12 @@ def workflow_wrapper(
                 dbos, status["workflow_uuid"], shard_key=status["shard_key"]
             )
 
+        active = _ReleaseOnExit(dbos._active_workflows_set)
+
         def get_wf_invoke() -> Callable[[Callable[[], R]], R]:
-            return _get_wf_invoke_func(dbos, init_status["status"])
+            status = init_status["status"]
+            entry = active.add(status["workflow_uuid"])
+            return _get_wf_invoke_func(dbos, status, entry.release)
 
         def record_get_result(func: Callable[[], R]) -> R:
             """
@@ -2262,6 +2311,7 @@ def workflow_wrapper(
         outcome = (
             wfOutcome.wrap(get_wf_invoke, dbos=dbos)
             .intercept(check_and_init, dbos=dbos)
+            .also(active)
             .also(DBOSAssumeRole(rr))
             .also(EnterDBOSWorkflow(attributes, newwfctx))
             # Outside EnterDBOSWorkflow so the span starts under the carrier; inside record_get_result (caller's trace).
