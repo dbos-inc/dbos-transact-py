@@ -348,13 +348,15 @@ def test_workflow_commands(config: DBOSConfig) -> None:
         data = json.loads(output)
         assert isinstance(data, list) and len(data) == 10
 
-        # Verify the output is valid JSON
+        # Only example-queue: a */15 cron tick during the run enqueues one more workflow.
         output = subprocess.check_output(
             [
                 "dbos",
                 "workflow",
                 "queue",
                 "list",
+                "--queue-name",
+                "example-queue",
                 "--sys-db-url",
                 db_url,
                 "--schema",
