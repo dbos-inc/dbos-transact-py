@@ -1468,8 +1468,8 @@ class DBOS:
             Setting any ``partition_*`` limit makes the queue partitioned, so every
             enqueue must specify a ``queue_partition_key``, while
             ``global_concurrency``, ``worker_concurrency``, and ``limiter`` continue
-            to apply to the queue as a whole. Deduplication is not supported on
-            partitioned queues.
+            to apply to the queue as a whole. Deduplication IDs are unique across
+            the whole queue, including all of its partitions.
         :param limiter: Rate limit configuration of the form
             ``{"limit": int, "period": float}``. At most ``limit`` workflows
             from the queue will start within any rolling window of ``period``
