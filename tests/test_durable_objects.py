@@ -260,6 +260,65 @@ def test_object_rebuild_failure_fails_the_workflow(dbos: DBOS) -> None:
     assert DBOS.fork_workflow(first.workflow_id, 0).get_result() == 1
 
 
+def test_object_init_runs_off_the_dispatcher(dbos: DBOS) -> None:
+    blocking = {"on": False}
+    building, release, fast_ran = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+
+    @DBOS.durable_object("SlowInit")
+    class SlowInit(DurableObject):
+        def __init__(self) -> None:
+            if blocking["on"] and self.object_id == "slow":
+                building.set()
+                release.wait(10)
+
+        @DBOS.workflow()
+        def handle(self) -> str:
+            if self.object_id == "fast":
+                fast_ran.set()
+            return self.object_id
+
+    mailbox = DBOS.register_queue("slow_init_mailbox", partition_concurrency=1)
+    slow, fast = SlowInit.ref("slow"), SlowInit.ref("fast")
+    blocking["on"] = True
+
+    # While one object's __init__ is stuck, another object on the same queue still starts.
+    with SetEnqueueOptions(queue_partition_key="slow"):
+        slow_handle = mailbox.enqueue(slow.handle)
+    assert building.wait(10)
+    with SetEnqueueOptions(queue_partition_key="fast"):
+        fast_handle = mailbox.enqueue(fast.handle)
+    assert fast_ran.wait(10)
+    release.set()
+    assert (slow_handle.get_result(), fast_handle.get_result()) == ("slow", "fast")
+
+
+@pytest.mark.asyncio
+async def test_dequeued_object_is_built_on_its_workflows_loop(dbos: DBOS) -> None:
+    @DBOS.durable_object("LoopBound")
+    class LoopBound(DurableObject):
+        def __init__(self) -> None:
+            try:
+                self.loop: Any = asyncio.get_running_loop()
+            except RuntimeError:
+                self.loop = None
+
+        @DBOS.workflow()
+        async def same_loop(self) -> bool:
+            return self.loop is asyncio.get_running_loop()
+
+    mailbox = await DBOS.register_queue_async(
+        "loop_bound_mailbox", partition_concurrency=1
+    )
+    # Clients an object builds in __init__ belong to the loop its methods run on.
+    with SetEnqueueOptions(queue_partition_key="l"):
+        handle = await mailbox.enqueue_async(LoopBound.ref("l").same_loop)
+    assert await handle.get_result() is True
+
+
 @pytest.mark.asyncio
 async def test_async_object_workflow(dbos: DBOS) -> None:
     @DBOS.durable_object("AsyncCounter")

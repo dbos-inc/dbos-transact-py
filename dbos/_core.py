@@ -1380,6 +1380,78 @@ async def _execute_workflow_async(
                 entry.release()
 
 
+class _ObjectTarget(NamedTuple):
+    """The durable object a dequeued workflow runs on, built only where it runs."""
+
+    object_cls: Any
+    object_name: str
+    object_id: str
+
+
+def _rebuild_object(
+    dbos: "DBOS", status: WorkflowStatusInternal, target: _ObjectTarget, owner_xid: str
+) -> Any:
+    # Counted in this worker's queue load while it builds, as it will be once it runs.
+    entry = dbos._active_workflows_set.add(
+        status["workflow_uuid"],
+        status.get("queue_name"),
+        status.get("queue_partition_key"),
+    )
+    try:
+        return target.object_cls.ref(target.object_id)
+    except Exception as init_error:
+        # A failing __init__ fails the workflow, rather than leaving it PENDING and holding its partition.
+        dbos.logger.error(
+            f"Workflow {status['workflow_uuid']}: could not rebuild durable object "
+            f"'{target.object_name}' ('{target.object_id}'): {init_error}"
+        )
+        error_str = _serialize_exception_for_persistence(
+            init_error, status["serialization"], dbos._serializer
+        )
+        dbos._sys_db.update_workflow_outcome(
+            status["workflow_uuid"],
+            WorkflowStatusString.ERROR.value,
+            error=error_str,
+            owner_xid=owner_xid,
+        )
+        raise
+    finally:
+        entry.release()
+
+
+def _execute_dequeued_wthread(
+    dbos: "DBOS",
+    status: WorkflowStatusInternal,
+    func: "Callable[P, R]",
+    ctx: DBOSContext,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    otel_ctx: "Optional[OtelContext]",
+    object_target: Optional[_ObjectTarget],
+) -> R:
+    # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
+    if object_target is not None:
+        assert ctx.owner_xid is not None
+        args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
+    return _execute_workflow_wthread(dbos, status, func, ctx, args, kwargs, otel_ctx)
+
+
+async def _execute_dequeued_async(
+    dbos: "DBOS",
+    status: WorkflowStatusInternal,
+    func: "Callable[P, Coroutine[Any, Any, R]]",
+    ctx: DBOSContext,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    object_target: Optional[_ObjectTarget],
+) -> R:
+    # On the event loop that runs the workflow, so clients __init__ creates belong to it.
+    if object_target is not None:
+        assert ctx.owner_xid is not None
+        args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
+    return await _execute_workflow_async(dbos, status, func, ctx, args, kwargs)
+
+
 def execute_dequeued_workflow(
     dbos: "DBOS", status: WorkflowStatusInternal, owner_xid: str
 ) -> "WorkflowHandle[Any]":
@@ -1480,6 +1552,7 @@ def execute_dequeued_workflow(
     recovered_roles_str = status.get("authenticated_roles")
     recovered_roles = json.loads(recovered_roles_str) if recovered_roles_str else None
 
+    object_target: Optional[_ObjectTarget] = None
     with DBOSContextSetAuth(recovered_user, recovered_roles):
         # A durable object method runs on the object its row names, rebuilt from the object's ID
         if status["object_name"] is not None:
@@ -1490,25 +1563,8 @@ def execute_dequeued_workflow(
                     workflow_id,
                     f"durable object '{object_name}' is not registered",
                 )
-            try:
-                object_ref = cast(Any, object_cls).ref(status["object_id"])
-            except Exception as init_error:
-                # A failing __init__ fails the workflow, rather than leaving it PENDING and holding its partition.
-                dbos.logger.error(
-                    f"Workflow {workflow_id}: could not rebuild durable object "
-                    f"'{object_name}' ('{status['object_id']}'): {init_error}"
-                )
-                error_str = _serialize_exception_for_persistence(
-                    init_error, status["serialization"], dbos._serializer
-                )
-                dbos._sys_db.update_workflow_outcome(
-                    workflow_id,
-                    WorkflowStatusString.ERROR.value,
-                    error=error_str,
-                    owner_xid=owner_xid,
-                )
-                raise
-            inputs["args"] = (object_ref,) + inputs["args"]
+            # Built where the workflow runs, never here: __init__ is user code and would stall this queue's dispatch.
+            object_target = _ObjectTarget(object_cls, object_name, status["object_id"])
         # If this function belongs to a configured class, add that class instance as its first argument
         elif status["config_name"] is not None:
             config_name = status["config_name"]
@@ -1570,8 +1626,14 @@ def execute_dequeued_workflow(
 
                 async def start_workflow_task() -> None:
                     task = asyncio.create_task(
-                        _execute_workflow_async(
-                            dbos, status, func, ctx, inputs["args"], inputs["kwargs"]
+                        _execute_dequeued_async(
+                            dbos,
+                            status,
+                            func,
+                            ctx,
+                            inputs["args"],
+                            inputs["kwargs"],
+                            object_target,
                         )
                     )
                     # The loop keeps only weak references to tasks, and the dequeue path keeps no handle (#710).
@@ -1587,7 +1649,7 @@ def execute_dequeued_workflow(
             else:
                 # Onto the thread pool
                 future = dbos._executor.submit(
-                    cast(Callable[..., Any], _execute_workflow_wthread),
+                    cast(Callable[..., Any], _execute_dequeued_wthread),
                     dbos,
                     status,
                     func,
@@ -1595,6 +1657,7 @@ def execute_dequeued_workflow(
                     inputs["args"],
                     inputs["kwargs"],
                     _capture_otel_context(),
+                    object_target,
                 )
                 return WorkflowHandleFuture(
                     workflow_id, future, dbos, shard_key=ctx.shard_key
