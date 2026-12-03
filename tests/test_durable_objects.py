@@ -330,6 +330,44 @@ def test_registration_rules(dbos: DBOS) -> None:
             pass
 
 
+def test_inherited_workflows_need_a_decorated_base(dbos: DBOS) -> None:
+    class UndecoratedBase(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> str:
+            return self.object_id
+
+    # Its workflow would run without its object, so the subclass is refused.
+    with pytest.raises(DBOSException, match="decorate .*UndecoratedBase with"):
+
+        @DBOS.durable_object("FromUndecorated")
+        class FromUndecorated(UndecoratedBase):
+            pass
+
+    # Steps need no object, so an undecorated base may define them.
+    class StepsOnly(DurableObject):
+        @DBOS.step()
+        def helper(self) -> str:
+            return self.object_id
+
+    @DBOS.durable_object("AgentBase")
+    class AgentBase(StepsOnly):
+        @DBOS.workflow()
+        def on_message(self, text: str) -> str:
+            return f"{self.object_id}:{self.helper()}:{text}"
+
+    @DBOS.durable_object("SupportAgent")
+    class SupportAgent(AgentBase):
+        pass
+
+    # A decorated base's workflow runs on, and is recorded and recovered as, the subclass.
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert SupportAgent.ref("c").on_message("hi") == "c:c:hi"
+    status = DBOS.retrieve_workflow(wfid).get_status()
+    assert (status.object_name, status.object_id) == ("SupportAgent", "c")
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == "c:c:hi"
+
+
 def test_workflow_id_reuse_on_another_object_conflicts(dbos: DBOS) -> None:
     @DBOS.durable_object("Conflicting")
     class Conflicting(DurableObject):

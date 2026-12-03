@@ -408,6 +408,17 @@ class DBOSRegistry:
         existing = self.durable_object_map.get(name)
         if existing is not None and existing is not cls:
             raise DBOSException(f"Duplicate registration of durable object '{name}'")
+        # An undecorated base's workflows would run without their object; steps need none.
+        for base in cls.__mro__[1:]:
+            if base is DurableObject or _durable_object_info(base) is not None:
+                continue
+            for attr_name, attribute in base.__dict__.items():
+                if isinstance(attribute, FunctionType) and self._is_workflow(attribute):
+                    raise DBOSException(
+                        f"Durable object {name} inherits workflow {base.__qualname__}.{attr_name} "
+                        f"from a class that is not a durable object: decorate {base.__qualname__} "
+                        "with @DBOS.durable_object(...) too"
+                    )
         if self.dbos is not None and self.dbos._launched:
             _refuse_durable_objects_if_sharded(self.dbos)
 
@@ -430,6 +441,17 @@ class DBOSRegistry:
         setattr(cls, DURABLE_OBJECT_INFO_ATTR, info)
         self.durable_object_map[name] = cls
         return cls
+
+    def _is_workflow(self, func: Callable[..., Any]) -> bool:
+        """Whether func, or a function it wraps, is a registered workflow; steps register under <temp>. names."""
+        name = getattr(func, "dbos_function_name", None)
+        registered = self.workflow_info_map.get(name) if name is not None else None
+        wrapped: Any = func
+        while wrapped is not None:
+            if wrapped is registered:
+                return True
+            wrapped = getattr(wrapped, "__wrapped__", None)
+        return False
 
     def register_poller(
         self, evt: threading.Event, func: Callable[..., Any], *args: Any, **kwargs: Any
