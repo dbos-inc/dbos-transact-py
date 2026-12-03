@@ -365,6 +365,15 @@ class EnqueueOptionsInternal(TypedDict):
     application_name: Optional[str]
 
 
+class DebounceIdentity(TypedDict):
+    """Where a debounced workflow runs; debounces coalesce only when all of it matches."""
+
+    queue_partition_key: Optional[str]
+    config_name: Optional[str]
+    object_name: Optional[str]
+    object_id: Optional[str]
+
+
 class DebounceResult(TypedDict):
     # The winner's workflow ID if an existing debounced DELAYED workflow was extended; None if no bounce occurred.
     bounced_workflow_id: Optional[str]
@@ -376,6 +385,8 @@ class DebounceResult(TypedDict):
     holder_workflow_name: Optional[str]
     # The holder's owning application; a mismatch means the collision is across applications.
     holder_application_name: Optional[str]
+    # Whether the holder runs on the caller's partition, instance and object.
+    holder_identity_matches: bool
 
 
 class RecordedResult(TypedDict):
@@ -2207,6 +2218,7 @@ class SystemDatabase(ABC):
         inputs: str,
         serialization: Optional[str],
         application_name: Optional[str],
+        identity: DebounceIdentity,
         conn: Optional[sa.Connection] = None,
     ) -> DebounceResult:
         """Extend an existing debounced DELAYED workflow's delay and update its inputs.
@@ -2214,9 +2226,10 @@ class SystemDatabase(ABC):
         Performed as a single atomic transaction. The new delay is capped at the
         workflow's debounce_deadline_epoch_ms, if one is set. Matching on
         workflow_name ensures a debounce-key collision between different workflows
-        (e.g. "a"+"b-c" vs "a-b"+"c") never overwrites another workflow's inputs.
-        The bounce acts for ``application_name``: it extends only that
-        application's holders plus unclaimed ones, claiming those for it.
+        (e.g. "a"+"b-c" vs "a-b"+"c") never overwrites another workflow's inputs;
+        matching on ``identity`` likewise never moves one to another partition,
+        instance or object. The bounce acts for ``application_name``: it extends
+        only that application's holders plus unclaimed ones, claiming those for it.
         If nothing matched, returns the current holder (or that the key is unheld)
         so the caller can decide whether to start fresh or surface a conflict.
 
@@ -2226,6 +2239,22 @@ class SystemDatabase(ABC):
 
         def _do(c: sa.Connection) -> DebounceResult:
             wsc = self.tables.workflow_status.c
+            identity_cols = [
+                wsc.queue_partition_key,
+                wsc.config_name,
+                wsc.object_name,
+                wsc.object_id,
+            ]
+            identity_values = [
+                identity["queue_partition_key"],
+                identity["config_name"],
+                identity["object_name"],
+                identity["object_id"],
+            ]
+            identity_match = [
+                col.is_(None) if value is None else col == value
+                for col, value in zip(identity_cols, identity_values)
+            ]
             # Cap the new delay at the debounce deadline, if any (CASE not LEAST/min, for Postgres/SQLite portability).
             capped_delay = sa.case(
                 (
@@ -2244,6 +2273,7 @@ class SystemDatabase(ABC):
                 .where(wsc.deduplication_id == deduplication_id)
                 .where(wsc.status == WorkflowStatusString.DELAYED.value)
                 .where(wsc.is_debounced == True)
+                .where(*identity_match)
                 # Never extend a workflow the target application doesn't own; falls through to the holder below.
                 .where(self._name_filter(wsc.application_name, application_name))
                 .values(
@@ -2276,11 +2306,16 @@ class SystemDatabase(ABC):
                     "holder_is_debounced": False,
                     "holder_workflow_name": None,
                     "holder_application_name": None,
+                    "holder_identity_matches": True,
                 }
             # Unscoped, so a holder that blocked the update above is reportable.
             holder = c.execute(
                 sa.select(
-                    wsc.workflow_uuid, wsc.is_debounced, wsc.name, wsc.application_name
+                    wsc.workflow_uuid,
+                    wsc.is_debounced,
+                    wsc.name,
+                    wsc.application_name,
+                    *identity_cols,
                 )
                 .where(*self._scoped(self.tables.workflow_status))
                 .where(wsc.queue_name == queue_name)
@@ -2293,6 +2328,7 @@ class SystemDatabase(ABC):
                     "holder_is_debounced": False,
                     "holder_workflow_name": None,
                     "holder_application_name": None,
+                    "holder_identity_matches": True,
                 }
             return {
                 "bounced_workflow_id": None,
@@ -2300,6 +2336,7 @@ class SystemDatabase(ABC):
                 "holder_is_debounced": bool(holder[1]),
                 "holder_workflow_name": holder[2],
                 "holder_application_name": holder[3],
+                "holder_identity_matches": list(holder[4:8]) == identity_values,
             }
 
         if conn is not None:
