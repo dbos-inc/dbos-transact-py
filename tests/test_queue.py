@@ -5515,18 +5515,22 @@ def test_enqueue_with_options_ambient_context(dbos: DBOS) -> None:
     assert ambient_status.priority == 5
     DBOS.cancel_workflow(ambient.get_workflow_id())
 
-    # An ambient partition key reaches the row too, where it is rejected
-    # alongside an explicit deduplication ID.
-    with pytest.raises(DBOSException):
-        with SetEnqueueOptions(queue_partition_key="tenant-1"):
-            DBOS.enqueue_workflow_with_options(
-                {
-                    "workflow_name": "with_options_ctx_target",
-                    "queue_name": "with_options_ctx_queue",
-                    "deduplication_id": "never-written",
-                },
-                4,
-            )
+    # An ambient partition key reaches the row too, alongside an explicit deduplication ID.
+    partitioned_opts: EnqueueOptions = {
+        "workflow_name": "with_options_ctx_target",
+        "queue_name": "with_options_ctx_queue",
+    }
+    partitioned_dedup = None if using_sharding() else "partitioned-dedup"
+    if partitioned_dedup is not None:
+        partitioned_opts["deduplication_id"] = partitioned_dedup
+    with SetEnqueueOptions(queue_partition_key="tenant-1", delay_seconds=3600):
+        partitioned: WorkflowHandle[int] = DBOS.enqueue_workflow_with_options(
+            partitioned_opts, 4
+        )
+    partitioned_status = partitioned.get_status()
+    assert partitioned_status.queue_partition_key == "tenant-1"
+    assert partitioned_status.deduplication_id == partitioned_dedup
+    DBOS.cancel_workflow(partitioned.get_workflow_id())
 
     # Ambient authentication is inherited when the options do not set it.
     with DBOSContextSetAuth("bob", ["auditor"]):
