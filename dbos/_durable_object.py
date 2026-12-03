@@ -316,6 +316,19 @@ class DurableObject:
     def __repr__(self) -> str:
         return f"{type(self).__name__}.ref({self._dbos_object_id!r})"
 
+    # Refs to one object are interchangeable: copies, unpickled refs and rebuilt selves compare equal.
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DurableObject):
+            return NotImplemented
+        return (
+            type(self) is type(other)
+            and self._dbos_object_name == other._dbos_object_name
+            and self._dbos_object_id == other._dbos_object_id
+        )
+
+    def __hash__(self) -> int:
+        return hash((type(self), self._dbos_object_name, self._dbos_object_id))
+
     def __reduce__(self) -> Tuple[Any, Tuple[str]]:
         # Rebuilt from its ID, so __init__ runs again and live dependencies are never pickled.
         return (type(self).ref, (self._dbos_object_id,))

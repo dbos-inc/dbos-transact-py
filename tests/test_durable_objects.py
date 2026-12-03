@@ -57,6 +57,10 @@ def test_refs_pickle_and_copy(dbos: DBOS) -> None:
         assert type(clone) is PickledPeer
         assert (clone.object_name, clone.object_id) == ("PickledPeer", "p")
         assert clone.client is not peer.client
+        # A copy is the same object, though its live dependencies are rebuilt.
+        assert clone == peer and hash(clone) == hash(peer)
+    assert len({peer, PickledPeer.ref("p"), copy.copy(peer)}) == 1
+    assert peer != PickledPeer.ref("q")
 
     @DBOS.durable_object("Sender")
     class Sender(DurableObject):
@@ -82,6 +86,9 @@ def test_refs_pickle_and_copy(dbos: DBOS) -> None:
     # Recovery deserializes the inputs again and replays the recorded step and read.
     replayed = reexecute_workflow_by_id(dbos, handle.workflow_id).get_result()
     assert type(replayed) is PickledPeer and replayed.object_id == "p"
+    assert replayed == result == peer
+    # Another object type is never equal, even under the same ID.
+    assert Sender.ref("p") != peer
 
 
 def test_object_workflow_runs_on_its_object(dbos: DBOS) -> None:
