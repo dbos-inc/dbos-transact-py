@@ -142,6 +142,13 @@ def test_replay_returns_recorded_reads(dbos: DBOS) -> None:
     assert reexecute_workflow_by_id(dbos, wfid).get_result() == 1
     assert obj.state.get("n") == 100
 
+    # Each state call is one recorded step.
+    steps = DBOS.list_workflow_steps(wfid)
+    assert [s["function_name"] for s in steps] == [
+        "DBOS.objectState.get",
+        "DBOS.objectState.set",
+    ]
+
 
 def test_enqueued_workflow_rebuilds_its_object(dbos: DBOS) -> None:
     seen: List[str] = []

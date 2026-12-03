@@ -17,8 +17,8 @@ def _durable_object_info(cls: type) -> Optional[DurableObjectInfo]:
 
 
 class DurableObjectState:
-    """One durable object's key/value state. In a workflow each call is a recorded operation;
-    elsewhere it is a plain read or write."""
+    """One durable object's key/value state. In a workflow each call is a step that commits
+    with its checkpoint in one transaction; elsewhere it is a plain read or write."""
 
     def __init__(self, object_name: str, object_id: str) -> None:
         self._object_name = object_name
@@ -160,11 +160,17 @@ class DurableObjectState:
         from ._dbos import _get_dbos_instance
 
         sys_db = _get_dbos_instance()._sys_db
-
-        def fn() -> List[str]:
-            return sys_db.get_object_state_keys(self._object_name, self._object_id)
-
-        return sys_db.call_function_as_step(fn, "DBOS.objectState.keys", ctx)
+        if ctx is not None and ctx.is_workflow():
+            function_name = "DBOS.objectState.keys"
+            with EnterDBOSStepCtx({"name": function_name}, ctx) as step_ctx:
+                return sys_db.get_object_state_keys_from_workflow(
+                    step_ctx.workflow_id,
+                    step_ctx.curr_step_function_id,
+                    function_name,
+                    self._object_name,
+                    self._object_id,
+                )
+        return sys_db.get_object_state_keys(self._object_name, self._object_id)
 
     def _read(
         self, ctx: Optional[DBOSContext], function_name: str, keys: List[str]
@@ -172,11 +178,17 @@ class DurableObjectState:
         from ._dbos import _get_dbos_instance
 
         sys_db = _get_dbos_instance()._sys_db
-
-        def fn() -> Dict[str, Any]:
-            return sys_db.get_object_state(self._object_name, self._object_id, keys)
-
-        return sys_db.call_function_as_step(fn, function_name, ctx)
+        if ctx is not None and ctx.is_workflow():
+            with EnterDBOSStepCtx({"name": function_name}, ctx) as step_ctx:
+                return sys_db.get_object_state_from_workflow(
+                    step_ctx.workflow_id,
+                    step_ctx.curr_step_function_id,
+                    function_name,
+                    self._object_name,
+                    self._object_id,
+                    keys,
+                )
+        return sys_db.get_object_state(self._object_name, self._object_id, keys)
 
     def _set_many(
         self,

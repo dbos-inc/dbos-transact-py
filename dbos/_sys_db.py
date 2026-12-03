@@ -5272,35 +5272,78 @@ class SystemDatabase(ABC):
             t.c.object_id == object_id,
         ]
 
-    @db_retry()
-    def get_object_state(
-        self, object_name: str, object_id: str, keys: List[str]
+    def _read_object_state_txn(
+        self, c: sa.Connection, object_name: str, object_id: str, keys: List[str]
     ) -> Dict[str, Any]:
         """The values stored under keys, read in one statement; unset keys are omitted."""
         if not keys:
             return {}
         t = self.tables.durable_object_state
-        with self.engine.begin() as c:
-            rows = c.execute(
-                sa.select(t.c.key, t.c.value, t.c.serialization).where(
-                    *self._object_state_where(object_name, object_id),
-                    t.c.key.in_(keys),
-                )
-            ).fetchall()
+        rows = c.execute(
+            sa.select(t.c.key, t.c.value, t.c.serialization).where(
+                *self._object_state_where(object_name, object_id),
+                t.c.key.in_(keys),
+            )
+        ).fetchall()
         return {
             row[0]: deserialize_value(row[1], row[2], self.serializer) for row in rows
         }
 
+    def _read_object_state_keys_txn(
+        self, c: sa.Connection, object_name: str, object_id: str
+    ) -> List[str]:
+        t = self.tables.durable_object_state
+        rows = c.execute(
+            sa.select(t.c.key)
+            .where(*self._object_state_where(object_name, object_id))
+            .order_by(t.c.key)
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    @db_retry()
+    def get_object_state(
+        self, object_name: str, object_id: str, keys: List[str]
+    ) -> Dict[str, Any]:
+        with self.engine.begin() as c:
+            return self._read_object_state_txn(c, object_name, object_id, keys)
+
     @db_retry()
     def get_object_state_keys(self, object_name: str, object_id: str) -> List[str]:
-        t = self.tables.durable_object_state
         with self.engine.begin() as c:
-            rows = c.execute(
-                sa.select(t.c.key)
-                .where(*self._object_state_where(object_name, object_id))
-                .order_by(t.c.key)
-            ).fetchall()
-        return [row[0] for row in rows]
+            return self._read_object_state_keys_txn(c, object_name, object_id)
+
+    def get_object_state_from_workflow(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        function_name: str,
+        object_name: str,
+        object_id: str,
+        keys: List[str],
+    ) -> Dict[str, Any]:
+        """Read state and record it as the workflow's step, in one transaction."""
+        return self.call_txn_as_step(
+            workflow_uuid,
+            function_id,
+            function_name,
+            lambda c: self._read_object_state_txn(c, object_name, object_id, keys),
+        )
+
+    def get_object_state_keys_from_workflow(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        function_name: str,
+        object_name: str,
+        object_id: str,
+    ) -> List[str]:
+        """List state keys and record them as the workflow's step, in one transaction."""
+        return self.call_txn_as_step(
+            workflow_uuid,
+            function_id,
+            function_name,
+            lambda c: self._read_object_state_keys_txn(c, object_name, object_id),
+        )
 
     def _write_object_state_txn(
         self,
