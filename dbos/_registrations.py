@@ -31,6 +31,9 @@ class DBOSClassInfo:
 # Attribute holding a durable object class's DurableObjectInfo, read from the class's own __dict__.
 DURABLE_OBJECT_INFO_ATTR = "dbos_durable_object_info"
 
+# Set on a class by @DBOS.dbos_class itself; @DBOS.default_required_roles also creates class info, but not this.
+DBOS_CLASS_MARKER_ATTR = "dbos_class_decorated"
+
 
 @dataclass
 class DurableObjectInfo:

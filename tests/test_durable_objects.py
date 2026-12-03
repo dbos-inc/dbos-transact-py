@@ -171,6 +171,13 @@ def test_state_operations(dbos: DBOS) -> None:
 
     with pytest.raises(DBOSException):
         store.state.set("", 1)
+    # A bare string is one key, not a list of characters.
+    with pytest.raises(DBOSException, match="not a single string"):
+        store.state.get_many("ab")
+    # Keys sort in Python's order on every database, whatever its collation.
+    ordered = Store.ref("ordered")
+    ordered.state.set_many({"a": 1, "B": 2, "_": 3})
+    assert ordered.state.keys() == ["B", "_", "a"]
 
 
 def test_replay_returns_recorded_reads(dbos: DBOS) -> None:
@@ -305,11 +312,34 @@ def test_registration_rules(dbos: DBOS) -> None:
         class Configured(DurableObject, DBOSConfiguredInstance):
             pass
 
+    # dbos_class is refused whichever decorator is applied first.
     with pytest.raises(DBOSException, match="dbos_class"):
 
         @DBOS.durable_object("Both")
         @DBOS.dbos_class()
         class Both(DurableObject):
+            pass
+
+    with pytest.raises(DBOSException, match="dbos_class"):
+
+        @DBOS.dbos_class()
+        @DBOS.durable_object("BothReversed")
+        class BothReversed(DurableObject):
+            pass
+
+    # default_required_roles is allowed in either order.
+    @DBOS.durable_object("RolesInner")
+    @DBOS.default_required_roles(["admin"])
+    class RolesInner(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> None:
+            pass
+
+    @DBOS.default_required_roles(["admin"])
+    @DBOS.durable_object("RolesOuter")
+    class RolesOuter(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> None:
             pass
 
     with pytest.raises(DBOSException, match="instance method"):
@@ -422,6 +452,10 @@ def test_client_enqueue_and_list_filters(dbos: DBOS, client: DBOSClient) -> None
     assert len(client.list_workflows(object_name="Inbox", object_id="i2")) == 1
     with pytest.raises(DBOSException, match="requires object_name"):
         DBOS.list_workflows(object_id="i1")
+    # An empty list filters nothing, so it counts as missing.
+    with pytest.raises(DBOSException, match="requires object_name"):
+        DBOS.list_workflows(object_name=[], object_id="i1")
+    assert len(DBOS.list_workflows(object_name="Inbox", object_id=[])) == 2
 
 
 def test_fork_keeps_the_object(dbos: DBOS) -> None:

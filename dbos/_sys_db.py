@@ -3458,8 +3458,9 @@ class SystemDatabase(ABC):
         schedule_name_list = _to_list(schedule_name)
         shard_key_list = _to_list(shard_key)
         parent_shard_key_list = _to_list(parent_shard_key)
-        object_name_list = _to_list(object_name)
-        object_id_list = _to_list(object_id)
+        # An empty list filters nothing, so it counts as missing.
+        object_name_list = _to_list(object_name) or None
+        object_id_list = _to_list(object_id) or None
         # An object ID only identifies an object within its type, and the object index leads with the name.
         if object_id_list is not None and object_name_list is None:
             raise DBOSException("Filtering by object_id requires object_name")
@@ -5299,11 +5300,10 @@ class SystemDatabase(ABC):
     ) -> List[str]:
         t = self.tables.durable_object_state
         rows = c.execute(
-            sa.select(t.c.key)
-            .where(*self._object_state_where(object_name, object_id))
-            .order_by(t.c.key)
+            sa.select(t.c.key).where(*self._object_state_where(object_name, object_id))
         ).fetchall()
-        return [row[0] for row in rows]
+        # Sorted in Python, so the order doesn't depend on the database's collation.
+        return sorted(row[0] for row in rows)
 
     @db_retry()
     def get_object_state(
@@ -5380,7 +5380,8 @@ class SystemDatabase(ABC):
                         "serialization": serialization,
                         "updated_at": now,
                     }
-                    for key, (serval, serialization) in values.items()
+                    # In key order, so concurrent writers lock rows in one order instead of deadlocking.
+                    for key, (serval, serialization) in sorted(values.items())
                 ]
             )
             c.execute(

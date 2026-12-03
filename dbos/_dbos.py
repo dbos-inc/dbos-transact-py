@@ -104,6 +104,7 @@ from ._queue import (
 )
 from ._recovery import recover_executor_workflows, startup_recovery_thread
 from ._registrations import (
+    DBOS_CLASS_MARKER_ATTR,
     DEFAULT_MAX_RECOVERY_ATTEMPTS,
     DURABLE_OBJECT_INFO_ATTR,
     DBOSClassInfo,
@@ -397,7 +398,7 @@ class DBOSRegistry:
             raise DBOSException(
                 f"Durable object {name} cannot also be a DBOSConfiguredInstance"
             )
-        if "dbos_class_decorator_info" in cls.__dict__:
+        if DBOS_CLASS_MARKER_ATTR in cls.__dict__:
             raise DBOSException(
                 f"Durable object {name} cannot also be decorated with @DBOS.dbos_class"
             )
@@ -1806,8 +1807,13 @@ class DBOS:
         """
 
         def register_class(cls: Type[T]) -> Type[T]:
+            if _durable_object_info(cls) is not None:
+                raise DBOSException(
+                    f"Durable object {cls.__qualname__} cannot also be decorated with @DBOS.dbos_class"
+                )
             # Register the class with the DBOS registry
             _get_or_create_dbos_registry().create_class_info(cls, class_name)
+            setattr(cls, DBOS_CLASS_MARKER_ATTR, True)
             return cls
 
         return register_class

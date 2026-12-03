@@ -151,6 +151,10 @@ class DurableObjectState:
     def _get_many(
         self, ctx: Optional[DBOSContext], keys: Iterable[str]
     ) -> Dict[str, Any]:
+        if isinstance(keys, (str, bytes)):
+            raise DBOSException(
+                "get_many takes an iterable of keys, not a single string; use get(key)"
+            )
         key_list = list(keys)
         for key in key_list:
             _check_key(key)
