@@ -114,7 +114,6 @@ from ._registrations import (
     get_dbos_func_name,
     get_func_info,
     get_or_create_class_info,
-    set_dbos_func_name,
 )
 from ._roles import default_required_roles, required_roles
 from ._scheduler import (
@@ -427,37 +426,9 @@ class DBOSRegistry:
                 continue
             fi.durable_object = info
             fi.func_type = DBOSFuncType.Instance
-            self._rename_durable_object_workflow(
-                attribute, fi.explicit_name, f"{name}.{attr_name}"
-            )
         setattr(cls, DURABLE_OBJECT_INFO_ATTR, info)
         self.durable_object_map[name] = cls
         return cls
-
-    def _rename_durable_object_workflow(
-        self, attribute: Callable[..., Any], explicit_name: bool, new_name: str
-    ) -> None:
-        """Re-register a durable object's workflow method under <object name>.<method>."""
-        chain: list[Any] = []
-        wrapped: Any = attribute
-        while wrapped is not None:
-            chain.append(wrapped)
-            wrapped = getattr(wrapped, "__wrapped__", None)
-        old_name = getattr(attribute, "dbos_function_name", None)
-        registered = (
-            self.workflow_info_map.get(old_name) if old_name is not None else None
-        )
-        # Steps and transactions register under <temp>. names, so only workflows match here.
-        if explicit_name or registered is None or registered not in chain:
-            return
-        del self.workflow_info_map[old_name]  # type: ignore[arg-type]
-        for fn in chain:
-            if hasattr(fn, "dbos_function_name"):
-                set_dbos_func_name(fn, new_name)
-        orig = getattr(registered, "__orig_func", None)
-        if orig is not None:
-            set_dbos_func_name(orig, new_name)
-        self.register_wf_function(new_name, registered)
 
     def register_poller(
         self, evt: threading.Event, func: Callable[..., Any], *args: Any, **kwargs: Any
@@ -1838,8 +1809,8 @@ class DBOS:
 
     @classmethod
     def durable_object(cls, name: str) -> Callable[[Type[T]], Type[T]]:
-        """Register a DurableObject subclass as the durable object ``name``; its workflow
-        methods are registered as ``"<name>.<method>"`` unless they set ``name=``."""
+        """Register a DurableObject subclass as the durable object ``name``, whose instances
+        come from ``ref(object_id)``."""
 
         def register(target: Type[T]) -> Type[T]:
             return _get_or_create_dbos_registry().register_durable_object(target, name)

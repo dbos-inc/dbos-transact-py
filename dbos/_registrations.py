@@ -59,8 +59,6 @@ class DBOSFuncInfo:
     auto_upgrade: Optional[bool] = None
     serialization_type: Optional["WorkflowSerializationFormat"] = None
     validate_args: Optional[ValidateArgsCallable] = None
-    # Set when the workflow was registered under an explicit name=, which a durable object keeps.
-    explicit_name: bool = False
     # Set on the methods of a class decorated with @DBOS.durable_object.
     durable_object: Optional[DurableObjectInfo] = None
 

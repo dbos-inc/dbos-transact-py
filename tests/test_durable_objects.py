@@ -64,7 +64,8 @@ def test_object_workflow_runs_on_its_object(dbos: DBOS) -> None:
     assert a.state.get("count") == 5
 
     status = DBOS.retrieve_workflow(wfid).get_status()
-    assert status.name == "Counter.increment"
+    # Named by qualname, like every workflow, unless name= says otherwise.
+    assert status.name == CounterImpl.increment.__qualname__
     assert (status.object_name, status.object_id) == ("Counter", "a")
     assert status.class_name is None and status.config_name is None
     # self is rebuilt from the row, never serialized into the inputs.
@@ -72,11 +73,7 @@ def test_object_workflow_runs_on_its_object(dbos: DBOS) -> None:
     assert DBOS.retrieve_workflow(wfid).get_result() == 2
 
     names = dbos._registry.workflow_info_map
-    assert "Counter.increment" in names and "counter-read" in names
-    assert (
-        "test_object_workflow_runs_on_its_object.<locals>.CounterImpl.increment"
-        not in names
-    )
+    assert CounterImpl.increment.__qualname__ in names and "counter-read" in names
 
 
 def test_state_operations(dbos: DBOS) -> None:
@@ -294,7 +291,7 @@ def test_workflow_id_reuse_on_another_object_conflicts(dbos: DBOS) -> None:
 def test_client_enqueue_and_list_filters(dbos: DBOS, client: DBOSClient) -> None:
     @DBOS.durable_object("Inbox")
     class Inbox(DurableObject):
-        @DBOS.workflow()
+        @DBOS.workflow(name="Inbox.receive")
         def receive(self, text: str) -> str:
             self.state.set("last", text)
             return f"{self.object_id}:{text}"
@@ -459,7 +456,7 @@ def test_sql_enqueue_function_takes_an_object(
 ) -> None:
     @DBOS.durable_object("SqlEnqueued")
     class SqlEnqueued(DurableObject):
-        @DBOS.workflow()
+        @DBOS.workflow(name="SqlEnqueued.run")
         def run(self, value: str) -> str:
             return f"{self.object_id}:{value}"
 

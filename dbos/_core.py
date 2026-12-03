@@ -2391,7 +2391,6 @@ def decorate_workflow(
             auto_upgrade=auto_upgrade,
         )
         func_name = name if name is not None else func.__qualname__
-        get_or_create_func_info(func).explicit_name = name is not None
         set_dbos_func_name(func, func_name)
         set_dbos_func_name(wrapped_func, func_name)
         reg.register_wf_function(func_name, wrapped_func)
