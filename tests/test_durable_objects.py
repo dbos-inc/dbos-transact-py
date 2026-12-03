@@ -1,4 +1,6 @@
 import asyncio
+import copy
+import pickle
 import threading
 import uuid
 from datetime import datetime
@@ -31,6 +33,54 @@ from tests.conftest import (
 pytestmark = pytest.mark.skipif(
     using_sharding(), reason="durable objects are refused on sharded system databases"
 )
+
+
+# Module-level, as pickle finds a class by its import path.
+class PickledPeer(DurableObject):
+    def __init__(self) -> None:
+        self.client = object()  # a live dependency: rebuilt by __init__, never pickled
+
+
+# Registered at import, so skipped when sharded: a sharded launch refuses any registered durable object.
+if not using_sharding():
+    DBOS.durable_object("PickledPeer")(PickledPeer)
+
+
+def test_refs_pickle_and_copy(dbos: DBOS) -> None:
+    peer = PickledPeer.ref("p")
+    for clone in (
+        pickle.loads(pickle.dumps(peer)),
+        copy.copy(peer),
+        copy.deepcopy(peer),
+    ):
+        assert type(clone) is PickledPeer
+        assert (clone.object_name, clone.object_id) == ("PickledPeer", "p")
+        assert clone.client is not peer.client
+
+    @DBOS.durable_object("Sender")
+    class Sender(DurableObject):
+        @DBOS.workflow()
+        def send(self, to: PickledPeer) -> PickledPeer:
+            echoed = self.echo(to)  # a ref as a step's result
+            self.state.set("peer", echoed)  # and as a state value
+            stored: PickledPeer = self.state.get("peer")
+            stored.state.set("from", self.object_id)
+            return stored  # and as a workflow's result
+
+        @DBOS.step()
+        def echo(self, ref: PickledPeer) -> PickledPeer:
+            return ref
+
+    # A ref as an argument, deserialized when the workflow is dequeued.
+    queue = DBOS.register_queue("pickled_queue")
+    handle = queue.enqueue(Sender.ref("s").send, peer)
+    result = handle.get_result()
+    assert type(result) is PickledPeer and result.object_id == "p"
+    assert peer.state.get("from") == "s"
+
+    # Recovery deserializes the inputs again and replays the recorded step and read.
+    replayed = reexecute_workflow_by_id(dbos, handle.workflow_id).get_result()
+    assert type(replayed) is PickledPeer and replayed.object_id == "p"
 
 
 def test_object_workflow_runs_on_its_object(dbos: DBOS) -> None:

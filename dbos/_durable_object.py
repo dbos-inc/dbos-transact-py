@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Type, TypeVar
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Type, TypeVar
 
 from ._context import DBOSContext, EnterDBOSStepCtx, snapshot_step_context
 from ._error import DBOSException
@@ -311,3 +311,7 @@ class DurableObject:
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}.ref({self._dbos_object_id!r})"
+
+    def __reduce__(self) -> Tuple[Any, Tuple[str]]:
+        # Rebuilt from its ID, so __init__ runs again and live dependencies are never pickled.
+        return (type(self).ref, (self._dbos_object_id,))
