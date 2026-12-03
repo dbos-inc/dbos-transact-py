@@ -1490,7 +1490,24 @@ def execute_dequeued_workflow(
                     workflow_id,
                     f"durable object '{object_name}' is not registered",
                 )
-            object_ref = cast(Any, object_cls).ref(status["object_id"])
+            try:
+                object_ref = cast(Any, object_cls).ref(status["object_id"])
+            except Exception as init_error:
+                # A failing __init__ fails the workflow, rather than leaving it PENDING and holding its partition.
+                dbos.logger.error(
+                    f"Workflow {workflow_id}: could not rebuild durable object "
+                    f"'{object_name}' ('{status['object_id']}'): {init_error}"
+                )
+                error_str = _serialize_exception_for_persistence(
+                    init_error, status["serialization"], dbos._serializer
+                )
+                dbos._sys_db.update_workflow_outcome(
+                    workflow_id,
+                    WorkflowStatusString.ERROR.value,
+                    error=error_str,
+                    owner_xid=owner_xid,
+                )
+                raise
             inputs["args"] = (object_ref,) + inputs["args"]
         # If this function belongs to a configured class, add that class instance as its first argument
         elif status["config_name"] is not None:

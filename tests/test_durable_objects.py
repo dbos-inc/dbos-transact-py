@@ -227,6 +227,38 @@ def test_enqueued_workflow_rebuilds_its_object(dbos: DBOS) -> None:
     assert seen == ["g1", "g1", "g1"]
 
 
+def test_object_rebuild_failure_fails_the_workflow(dbos: DBOS) -> None:
+    failing = {"on": False}
+
+    @DBOS.durable_object("Flaky")
+    class Flaky(DurableObject):
+        def __init__(self) -> None:
+            if failing["on"]:
+                raise ConnectionError("dependency unavailable")
+
+        @DBOS.workflow()
+        def handle(self, x: int) -> int:
+            return x
+
+    mailbox = DBOS.register_queue("flaky_mailbox", partition_concurrency=1)
+    flaky = Flaky.ref("a")
+
+    # The rebuild at dequeue fails: the workflow fails with the error instead of staying PENDING.
+    failing["on"] = True
+    with SetEnqueueOptions(queue_partition_key="a"):
+        first = mailbox.enqueue(flaky.handle, 1)
+    with pytest.raises(ConnectionError, match="dependency unavailable"):
+        first.get_result()
+    assert first.get_status().status == "ERROR"
+
+    # The object's partition is free again, and a fork re-runs the failed call.
+    failing["on"] = False
+    with SetEnqueueOptions(queue_partition_key="a"):
+        second = mailbox.enqueue(flaky.handle, 2)
+    assert second.get_result() == 2
+    assert DBOS.fork_workflow(first.workflow_id, 0).get_result() == 1
+
+
 @pytest.mark.asyncio
 async def test_async_object_workflow(dbos: DBOS) -> None:
     @DBOS.durable_object("AsyncCounter")
