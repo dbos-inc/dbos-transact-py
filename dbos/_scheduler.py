@@ -48,6 +48,9 @@ class _ScheduleDefinition:
     queue_name: Optional[str]
     application_name: Optional[str]
     shard_key: Optional[str]
+    object_name: Optional[str]
+    object_id: Optional[str]
+    queue_partition_key: Optional[str]
 
     @staticmethod
     def of(schedule: WorkflowSchedule, serializer: Serializer) -> "_ScheduleDefinition":
@@ -59,6 +62,9 @@ class _ScheduleDefinition:
             queue_name=schedule.get("queue_name"),
             application_name=schedule.get("application_name"),
             shard_key=schedule.get("shard_key"),
+            object_name=schedule.get("object_name"),
+            object_id=schedule.get("object_id"),
+            queue_partition_key=schedule.get("queue_partition_key"),
         )
 
 
@@ -99,6 +105,9 @@ class _ScheduleEntry:
             schedule.get("cron_timezone"),
             schedule.get("queue_name"),
             schedule.get("shard_key"),
+            schedule.get("object_name"),
+            schedule.get("object_id"),
+            schedule.get("queue_partition_key"),
         )
 
     @staticmethod
@@ -140,7 +149,7 @@ def _scheduled_status(
         "priority": 0,
         "inputs": serializer.serialize(inputs),
         "serialization": None,
-        "queue_partition_key": None,
+        "queue_partition_key": definition.queue_partition_key,
         "forked_from": None,
         "parent_workflow_id": None,
         "started_at_epoch_ms": None,
@@ -152,6 +161,8 @@ def _scheduled_status(
         # Owned where possible: the internal queue's shared name cannot route an unclaimed row.
         "application_name": owner,
         "shard_key": definition.shard_key,
+        "object_name": definition.object_name,
+        "object_id": definition.object_id,
     }
 
 

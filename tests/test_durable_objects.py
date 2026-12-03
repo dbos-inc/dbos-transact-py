@@ -1,0 +1,484 @@
+import asyncio
+import threading
+import uuid
+from datetime import datetime
+from typing import Any, Dict, List
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.exc import DBAPIError
+
+from dbos import (
+    DBOS,
+    DBOSClient,
+    DBOSConfiguredInstance,
+    DurableObject,
+    SetEnqueueOptions,
+    SetWorkflowID,
+    WorkflowHandle,
+    WorkflowSerializationFormat,
+)
+from dbos._error import DBOSException
+from dbos._schemas.system_database import SystemSchema
+from tests.conftest import (
+    reexecute_workflow_by_id,
+    retry_until_success,
+    using_sharding,
+    using_sqlite,
+)
+
+# Durable objects are refused on sharded system databases; the enterprise sharding tests cover that.
+pytestmark = pytest.mark.skipif(
+    using_sharding(), reason="durable objects are refused on sharded system databases"
+)
+
+
+def test_object_workflow_runs_on_its_object(dbos: DBOS) -> None:
+    built: List[str] = []
+
+    @DBOS.durable_object("Counter")
+    class CounterImpl(DurableObject):
+        def __init__(self) -> None:
+            built.append(self.object_id)
+
+        @DBOS.workflow()
+        def increment(self, by: int) -> int:
+            value: int = self.state.get("count", default=0) + by
+            self.state.set("count", value)
+            return value
+
+        @DBOS.workflow(name="counter-read")
+        def read(self) -> int:
+            return int(self.state.get("count", default=0))
+
+    a = CounterImpl.ref("a")
+    assert (a.object_name, a.object_id) == ("Counter", "a")
+    assert built == ["a"]
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert a.increment(2) == 2
+    assert a.increment(3) == 5
+    assert CounterImpl.ref("b").increment(7) == 7
+    assert a.read() == 5
+    assert a.state.get("count") == 5
+
+    status = DBOS.retrieve_workflow(wfid).get_status()
+    assert status.name == "Counter.increment"
+    assert (status.object_name, status.object_id) == ("Counter", "a")
+    assert status.class_name is None and status.config_name is None
+    # self is rebuilt from the row, never serialized into the inputs.
+    assert status.input is not None and status.input["args"] == (2,)
+    assert DBOS.retrieve_workflow(wfid).get_result() == 2
+
+    names = dbos._registry.workflow_info_map
+    assert "Counter.increment" in names and "counter-read" in names
+    assert (
+        "test_object_workflow_runs_on_its_object.<locals>.CounterImpl.increment"
+        not in names
+    )
+
+
+def test_state_operations(dbos: DBOS) -> None:
+    @DBOS.durable_object("Store")
+    class Store(DurableObject):
+        @DBOS.workflow()
+        def write(self) -> Dict[str, Any]:
+            self.state.set_many({"a": 1, "b": [1, 2]})
+            self.state.set(
+                "p", {"x": 1}, serialization_type=WorkflowSerializationFormat.PORTABLE
+            )
+            self.state.clear("b")
+            self.save_from_step()
+            return self.state.get_many(["a", "b", "p", "s", "missing"])
+
+        @DBOS.step()
+        def save_from_step(self) -> None:
+            self.state.set("s", "from-step")
+
+        @DBOS.workflow()
+        def wipe(self) -> List[str]:
+            self.state.clear_all()
+            return self.state.keys()
+
+    store = Store.ref("one")
+    assert store.write() == {"a": 1, "p": {"x": 1}, "s": "from-step"}
+    assert store.state.keys() == ["a", "p", "s"]
+    assert store.state.get("missing", default="d") == "d"
+
+    # Outside any workflow, plain reads and writes.
+    store.state.set("outside", 3)
+    assert store.state.get("outside") == 3
+    assert Store.ref("two").state.keys() == []
+
+    with dbos._sys_db.engine.begin() as c:
+        row = c.execute(
+            sa.select(SystemSchema.durable_object_state.c.serialization).where(
+                SystemSchema.durable_object_state.c.key == "p"
+            )
+        ).one()
+    assert row[0] == "portable_json"
+
+    assert store.wipe() == []
+    assert store.state.get_many(["a", "outside"]) == {}
+
+    with pytest.raises(DBOSException):
+        store.state.set("", 1)
+
+
+def test_replay_returns_recorded_reads(dbos: DBOS) -> None:
+    @DBOS.durable_object("Replayed")
+    class Replayed(DurableObject):
+        @DBOS.workflow()
+        def bump(self) -> int:
+            value: int = self.state.get("n", default=0) + 1
+            self.state.set("n", value)
+            return value
+
+    obj = Replayed.ref("r")
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert obj.bump() == 1
+    obj.state.set("n", 100)
+
+    # A replay reads the recorded value and skips the recorded write.
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == 1
+    assert obj.state.get("n") == 100
+
+
+def test_enqueued_workflow_rebuilds_its_object(dbos: DBOS) -> None:
+    seen: List[str] = []
+
+    @DBOS.durable_object("Greeter")
+    class Greeter(DurableObject):
+        @DBOS.workflow()
+        def greet(self, name: str) -> str:
+            seen.append(self.object_id)
+            return f"{self.object_id} greets {name}"
+
+    queue = DBOS.register_queue("greeter_queue")
+    greeter = Greeter.ref("g1")
+    handle = queue.enqueue(greeter.greet, "ann")
+    assert handle.get_result() == "g1 greets ann"
+    handle = DBOS.enqueue_workflow("greeter_queue", greeter.greet, "bob")
+    assert handle.get_result() == "g1 greets bob"
+    assert DBOS.start_workflow(greeter.greet, "cy").get_result() == "g1 greets cy"
+    assert seen == ["g1", "g1", "g1"]
+
+
+@pytest.mark.asyncio
+async def test_async_object_workflow(dbos: DBOS) -> None:
+    @DBOS.durable_object("AsyncCounter")
+    class AsyncCounter(DurableObject):
+        @DBOS.workflow()
+        async def increment(self) -> int:
+            value: int = await self.state.get_async("n", default=0) + 1
+            await self.state.set_many_async({"n": value, "touched": True})
+            return value
+
+    obj = AsyncCounter.ref("x")
+    assert await obj.increment() == 1
+    assert await obj.increment() == 2
+    assert await obj.state.get_many_async(["n", "touched"]) == {
+        "n": 2,
+        "touched": True,
+    }
+    assert await obj.state.keys_async() == ["n", "touched"]
+    await obj.state.clear_all_async()
+    assert await obj.state.keys_async() == []
+
+
+def test_partitioned_queue_runs_one_workflow_per_object(dbos: DBOS) -> None:
+    started: Dict[str, threading.Event] = {
+        k: threading.Event() for k in ["a1", "a2", "b1"]
+    }
+    release = threading.Event()
+
+    @DBOS.durable_object("Agent")
+    class Agent(DurableObject):
+        @DBOS.workflow()
+        def on_message(self, tag: str) -> str:
+            started[tag].set()
+            release.wait()
+            return tag
+
+    mailbox = DBOS.register_queue("agent_mailbox", partition_concurrency=1)
+    a, b = Agent.ref("a"), Agent.ref("b")
+    handles = []
+    for obj, tag in [(a, "a1"), (a, "a2"), (b, "b1")]:
+        with SetEnqueueOptions(queue_partition_key=obj.object_id):
+            handles.append(mailbox.enqueue(obj.on_message, tag))
+
+    # The other object's workflow runs alongside, but a's second waits for its first.
+    assert started["a1"].wait(10) and started["b1"].wait(10)
+    assert handles[1].get_status().status == "ENQUEUED"
+    release.set()
+    assert [h.get_result() for h in handles] == ["a1", "a2", "b1"]
+
+
+def test_registration_rules(dbos: DBOS) -> None:
+    class Undecorated(DurableObject):
+        pass
+
+    with pytest.raises(DBOSException, match="must be decorated"):
+        Undecorated.ref("x")
+
+    @DBOS.durable_object("Rules")
+    class Rules(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> str:
+            return self.object_id
+
+    with pytest.raises(DBOSException, match="cannot be constructed directly"):
+        Rules()
+    with pytest.raises(DBOSException, match="non-empty string"):
+        Rules.ref("")
+    with pytest.raises(DBOSException, match="ref\\(object_id\\)"):
+        Rules.run(object())  # type: ignore[arg-type]
+
+    with pytest.raises(DBOSException, match="Duplicate registration"):
+
+        @DBOS.durable_object("Rules")
+        class RulesAgain(DurableObject):
+            pass
+
+    with pytest.raises(DBOSException, match="DurableObject subclass"):
+        DBOS.durable_object("NotAnObject")(object)
+
+    with pytest.raises(DBOSException, match="DBOSConfiguredInstance"):
+
+        @DBOS.durable_object("Configured")
+        class Configured(DurableObject, DBOSConfiguredInstance):
+            pass
+
+    with pytest.raises(DBOSException, match="dbos_class"):
+
+        @DBOS.durable_object("Both")
+        @DBOS.dbos_class()
+        class Both(DurableObject):
+            pass
+
+    with pytest.raises(DBOSException, match="instance method"):
+
+        @DBOS.durable_object("WithClassMethod")
+        class WithClassMethod(DurableObject):
+            @classmethod
+            @DBOS.workflow()
+            def shared(cls) -> None:
+                pass
+
+    # A durable object and a dbos_class may share a name: separate namespaces.
+    @DBOS.dbos_class("Rules")
+    class SameNameClass:
+        @staticmethod
+        @DBOS.workflow(name="same-name-class-static")
+        def run() -> None:
+            pass
+
+
+def test_workflow_id_reuse_on_another_object_conflicts(dbos: DBOS) -> None:
+    @DBOS.durable_object("Conflicting")
+    class Conflicting(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> str:
+            return self.object_id
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert Conflicting.ref("one").run() == "one"
+    with pytest.raises(Exception, match="different durable object"):
+        with SetWorkflowID(wfid):
+            Conflicting.ref("two").run()
+
+
+def test_client_enqueue_and_list_filters(dbos: DBOS, client: DBOSClient) -> None:
+    @DBOS.durable_object("Inbox")
+    class Inbox(DurableObject):
+        @DBOS.workflow()
+        def receive(self, text: str) -> str:
+            self.state.set("last", text)
+            return f"{self.object_id}:{text}"
+
+    DBOS.register_queue("inbox_queue")
+    handle: WorkflowHandle[str] = client.enqueue(
+        {
+            "queue_name": "inbox_queue",
+            "workflow_name": "Inbox.receive",
+            "object_name": "Inbox",
+            "object_id": "i1",
+        },
+        "hello",
+    )
+    assert handle.get_result() == "i1:hello"
+    assert Inbox.ref("i1").state.get("last") == "hello"
+    Inbox.ref("i2").receive("other")
+
+    for bad in [
+        {"object_name": "Inbox"},
+        {"object_name": "Inbox", "object_id": "i1", "class_name": "C"},
+        {"object_name": "Inbox", "object_id": ""},
+    ]:
+        with pytest.raises(DBOSException):
+            client.enqueue(
+                {"queue_name": "inbox_queue", "workflow_name": "Inbox.receive", **bad},  # type: ignore[typeddict-item]
+                "x",
+            )
+
+    one = DBOS.list_workflows(object_name="Inbox", object_id="i1")
+    assert [w.workflow_id for w in one] == [handle.workflow_id]
+    assert len(DBOS.list_workflows(object_name="Inbox")) == 2
+    assert len(client.list_workflows(object_name="Inbox", object_id="i2")) == 1
+    with pytest.raises(DBOSException, match="requires object_name"):
+        DBOS.list_workflows(object_id="i1")
+
+
+def test_fork_keeps_the_object(dbos: DBOS) -> None:
+    @DBOS.durable_object("Forked")
+    class Forked(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> str:
+            self.step()
+            return self.object_id
+
+        @DBOS.step()
+        def step(self) -> None:
+            pass
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        Forked.ref("f").run()
+    forked = DBOS.fork_workflow(wfid, 2)
+    assert forked.get_result() == "f"
+    status = forked.get_status()
+    assert (status.object_name, status.object_id) == ("Forked", "f")
+
+
+def test_schedule_targets_an_object(dbos: DBOS) -> None:
+    @DBOS.durable_object("Ticker")
+    class Ticker(DurableObject):
+        @DBOS.workflow()
+        def tick(self, scheduled_at: datetime, context: Any) -> None:
+            self.state.set("context", context)
+
+    DBOS.register_queue("ticker_queue", partition_concurrency=1)
+    ticker = Ticker.ref("t1")
+
+    with pytest.raises(DBOSException, match="must be scheduled on an object"):
+        DBOS.create_schedule(
+            schedule_name="unbound",
+            workflow_fn=Ticker.tick,  # type: ignore[arg-type]
+            schedule="* * * * * *",
+        )
+    with pytest.raises(DBOSException, match="needs a queue_partition_key"):
+        DBOS.create_schedule(
+            schedule_name="no-key",
+            workflow_fn=ticker.tick,
+            schedule="* * * * * *",
+            queue_name="ticker_queue",
+        )
+    with pytest.raises(DBOSException, match="requires a queue_name"):
+        DBOS.create_schedule(
+            schedule_name="no-queue",
+            workflow_fn=ticker.tick,
+            schedule="* * * * * *",
+            queue_partition_key="t1",
+        )
+
+    DBOS.create_schedule(
+        schedule_name="ticker-t1",
+        workflow_fn=ticker.tick,
+        schedule="* * * * * *",
+        context="ctx",
+        queue_name="ticker_queue",
+        queue_partition_key=ticker.object_id,
+    )
+    sched = DBOS.get_schedule("ticker-t1")
+    assert sched is not None
+    assert (sched["object_name"], sched["object_id"], sched["queue_partition_key"]) == (
+        "Ticker",
+        "t1",
+        "t1",
+    )
+
+    def fired() -> None:
+        assert ticker.state.get("context") == "ctx"
+
+    retry_until_success(fired)
+    runs = DBOS.list_workflows(object_name="Ticker", object_id="t1")
+    assert runs and all(w.queue_partition_key == "t1" for w in runs)
+    DBOS.delete_schedule("ticker-t1")
+
+
+def test_delete_pattern(dbos: DBOS) -> None:
+    @DBOS.durable_object("Deletable")
+    class Deletable(DurableObject):
+        @DBOS.workflow()
+        def remember(self, text: str) -> None:
+            self.state.set("text", text)
+
+        @DBOS.workflow()
+        def on_delete(self) -> None:
+            for wf in DBOS.list_workflows(
+                object_name=self.object_name,
+                object_id=self.object_id,
+                status=["ENQUEUED", "DELAYED"],
+            ):
+                DBOS.cancel_workflow(wf.workflow_id)
+            self.state.clear_all()
+
+    DBOS.register_queue("deletable_queue")
+    obj = Deletable.ref("d")
+    obj.remember("kept until deleted")
+    with SetEnqueueOptions(delay_seconds=3600):
+        later = DBOS.enqueue_workflow("deletable_queue", obj.remember, "too late")
+    obj.on_delete()
+    assert obj.state.keys() == []
+    assert later.get_status().status == "CANCELLED"
+
+
+def test_rename_application_moves_state(dbos: DBOS) -> None:
+    @DBOS.durable_object("Renamed")
+    class Renamed(DurableObject):
+        pass
+
+    Renamed.ref("r").state.set("k", "v")
+    old_name = dbos._sys_db.app_name
+    counts = dbos._sys_db.rename_application(
+        old_name, "renamed-app", adopt_unclaimed_rows=old_name is None
+    )
+    assert counts["object_state"] == 1
+    with dbos._sys_db.engine.begin() as c:
+        owner = c.execute(
+            sa.select(SystemSchema.durable_object_state.c.application_name)
+        ).scalar_one()
+    assert owner == "renamed-app"
+
+
+def test_sql_enqueue_function_takes_an_object(
+    dbos: DBOS, skip_with_sqlite: None
+) -> None:
+    @DBOS.durable_object("SqlEnqueued")
+    class SqlEnqueued(DurableObject):
+        @DBOS.workflow()
+        def run(self, value: str) -> str:
+            return f"{self.object_id}:{value}"
+
+    DBOS.register_queue("sql_queue")
+    schema = dbos._sys_db.schema
+    with dbos._sys_db.engine.begin() as c:
+        wfid = c.execute(
+            sa.text(
+                f"SELECT \"{schema}\".enqueue_workflow(workflow_name => 'SqlEnqueued.run', "
+                "queue_name => 'sql_queue', positional_args => ARRAY['\"v\"'::json], "
+                "object_name => 'SqlEnqueued', object_id => 's1')"
+            )
+        ).scalar_one()
+    with pytest.raises(DBAPIError, match="given together"):
+        with dbos._sys_db.engine.begin() as c:
+            c.execute(
+                sa.text(
+                    f"SELECT \"{schema}\".enqueue_workflow(workflow_name => 'SqlEnqueued.run', "
+                    "queue_name => 'sql_queue', object_name => 'SqlEnqueued')"
+                )
+            )
+    assert DBOS.retrieve_workflow(wfid).get_result() == "s1:v"

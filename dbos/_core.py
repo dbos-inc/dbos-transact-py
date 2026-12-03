@@ -99,6 +99,7 @@ from ._registrations import (
     get_dbos_class_name,
     get_dbos_func_name,
     get_func_info,
+    get_object_identity,
     get_or_create_func_info,
     set_dbos_func_name,
     set_func_info,
@@ -592,6 +593,8 @@ def _assemble_workflow_status(
     enqueue_options: Optional[EnqueueOptionsInternal],
     serialization_type: Optional[WorkflowSerializationFormat],
     child_workflow_id: Optional[str] = None,
+    object_name: Optional[str] = None,
+    object_id: Optional[str] = None,
 ) -> WorkflowStatusInternal:
     """Build (without persisting) the status row for a new workflow."""
     # If launching child, capture ID before to_thread dispatch, so a concurrent end_workflow() on shutdown can't blank the id read here.
@@ -612,8 +615,8 @@ def _assemble_workflow_status(
             "shutdown) while the workflow was being recorded."
         )
 
-    # If we have a class name, the first arg is the instance and do not serialize
-    if class_name is not None and class_name != "":
+    # With a class name or a durable object, the first arg is the instance: do not serialize it
+    if (class_name is not None and class_name != "") or object_name is not None:
         inputs = {"args": inputs["args"][1:], "kwargs": inputs["kwargs"]}
 
     sertype: WorkflowSerializationFormat | None = serialization_type
@@ -647,6 +650,8 @@ def _assemble_workflow_status(
         "name": wf_name,
         "class_name": class_name,
         "config_name": config_name,
+        "object_name": object_name,
+        "object_id": object_id,
         "app_id": ctx.app_id,
         "app_version": (
             enqueue_options["app_version"]
@@ -735,6 +740,8 @@ def _init_workflow(
     workflow_id_reuse_policy: Optional[WorkflowIDReusePolicy] = None,
     parent_owner_xid: Optional[str] = None,
     parent_shard_key: Optional[str] = None,
+    object_name: Optional[str] = None,
+    object_id: Optional[str] = None,
 ) -> tuple[WorkflowStatusInternal, bool, Optional[str]]:
     """Persist this workflow's initial status row, and for a child its parent's step, in one transaction.
 
@@ -756,6 +763,8 @@ def _init_workflow(
         enqueue_options=enqueue_options,
         serialization_type=serialization_type,
         child_workflow_id=child_workflow_id,
+        object_name=object_name,
+        object_id=object_id,
     )
     wfid = status["workflow_uuid"]
     started_at_epoch_ms = (
@@ -882,6 +891,7 @@ def prepare_enqueued_workflow(
         is_debounced=False,
         application_name=None,
     )
+    object_name, object_id = get_object_identity(fi, args)
     return _assemble_workflow_status(
         dbos,
         DBOSContext(),  # fresh context: no parent, auth, or attributes
@@ -889,6 +899,8 @@ def prepare_enqueued_workflow(
         wf_name=get_dbos_func_name(func),
         class_name=get_dbos_class_name(fi, func, args),
         config_name=get_config_name(fi, func, args),
+        object_name=object_name,
+        object_id=object_id,
         queue=queue_name,
         workflow_timeout_ms=None,
         workflow_deadline_epoch_ms=None,
@@ -1469,8 +1481,19 @@ def execute_dequeued_workflow(
     recovered_roles = json.loads(recovered_roles_str) if recovered_roles_str else None
 
     with DBOSContextSetAuth(recovered_user, recovered_roles):
+        # A durable object method runs on the object its row names, rebuilt from the object's ID
+        if status["object_name"] is not None:
+            object_name = status["object_name"]
+            object_cls = dbos._registry.durable_object_map.get(object_name)
+            if object_cls is None or status["object_id"] is None:
+                raise DBOSWorkflowFunctionNotFoundError(
+                    workflow_id,
+                    f"durable object '{object_name}' is not registered",
+                )
+            object_ref = cast(Any, object_cls).ref(status["object_id"])
+            inputs["args"] = (object_ref,) + inputs["args"]
         # If this function belongs to a configured class, add that class instance as its first argument
-        if status["config_name"] is not None:
+        elif status["config_name"] is not None:
             config_name = status["config_name"]
             class_name = status["class_name"]
             iname = f"{class_name}/{config_name}"
@@ -1605,6 +1628,7 @@ def start_workflow(
     enqueue_options = _enqueue_options_internal(new_wf_ctx.start_options)
     new_child_workflow_id = new_wf_ctx.id_assigned_for_next_workflow
 
+    object_name, object_id = get_object_identity(fi, args)
     child_start_time = int(time.time() * 1000)
     if new_wf_ctx.has_parent():
         recorded_result = dbos._sys_db.check_operation_execution(
@@ -1633,6 +1657,8 @@ def start_workflow(
         wf_name=get_dbos_func_name(func),
         class_name=get_dbos_class_name(fi, func, args),
         config_name=get_config_name(fi, func, args),
+        object_name=object_name,
+        object_id=object_id,
         queue=queue_name,
         workflow_timeout_ms=workflow_timeout_ms,
         workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
@@ -1722,6 +1748,7 @@ async def start_workflow_async(
     enqueue_options = _enqueue_options_internal(new_wf_ctx.start_options)
     new_child_workflow_id = new_wf_ctx.id_assigned_for_next_workflow
 
+    object_name, object_id = get_object_identity(fi, args)
     child_start_time = int(time.time() * 1000)
     if new_wf_ctx.has_parent():
         recorded_result = await asyncio.to_thread(
@@ -1752,6 +1779,8 @@ async def start_workflow_async(
         wf_name=get_dbos_func_name(func),
         class_name=get_dbos_class_name(fi, func, args),
         config_name=get_config_name(fi, func, args),
+        object_name=object_name,
+        object_id=object_id,
         queue=queue_name,
         workflow_timeout_ms=workflow_timeout_ms,
         workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
@@ -2192,6 +2221,7 @@ def workflow_wrapper(
                         shard_key=r["child_shard_key"] or newwfctx.shard_key,
                     )
 
+            object_name, object_id = get_object_identity(fi, args)
             status, should_execute, _ = _init_workflow(
                 dbos,
                 newwfctx,
@@ -2199,6 +2229,8 @@ def workflow_wrapper(
                 wf_name=get_dbos_func_name(func),
                 class_name=get_dbos_class_name(fi, func, args),
                 config_name=get_config_name(fi, func, args),
+                object_name=object_name,
+                object_id=object_id,
                 queue=None,
                 workflow_timeout_ms=workflow_timeout_ms,
                 workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
@@ -2359,6 +2391,7 @@ def decorate_workflow(
             auto_upgrade=auto_upgrade,
         )
         func_name = name if name is not None else func.__qualname__
+        get_or_create_func_info(func).explicit_name = name is not None
         set_dbos_func_name(func, func_name)
         set_dbos_func_name(wrapped_func, func_name)
         reg.register_wf_function(func_name, wrapped_func)

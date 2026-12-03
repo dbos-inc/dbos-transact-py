@@ -92,6 +92,9 @@ class SystemSchema:
         ),
         # TRUE from a terminal transition until the archiver has written it; else NULL.
         Column("archive_pending", Boolean, nullable=True),
+        # Durable object a workflow method runs on; both NULL for every other workflow.
+        Column("object_name", Text, nullable=True),
+        Column("object_id", Text, nullable=True),
     )
 
     workflow_input = Table(
@@ -210,6 +213,21 @@ class SystemSchema:
         PrimaryKeyConstraint("store_id", "object_key"),
     )
 
+    # Key/value state of durable objects. Not workflow-scoped, so deleting workflows never touches it.
+    durable_object_state = Table(
+        "durable_object_state",
+        metadata_obj,
+        # Owning application; empty when the application has no name.
+        Column("application_name", Text, nullable=False),
+        Column("object_name", Text, nullable=False),
+        Column("object_id", Text, nullable=False),
+        Column("key", Text, nullable=False),
+        Column("value", Text, nullable=False),
+        Column("serialization", Text()),
+        Column("updated_at", BigInteger, nullable=False),
+        PrimaryKeyConstraint("application_name", "object_name", "object_id", "key"),
+    )
+
     streams = Table(
         "streams",
         metadata_obj,
@@ -245,6 +263,10 @@ class SystemSchema:
         Column("queue_name", Text, nullable=True),
         # Owning application. NULL means unclaimed; schedule_name stays globally unique.
         Column("application_name", Text, nullable=True),
+        # Durable object the scheduled method runs on, and the partition its runs are enqueued under.
+        Column("object_name", Text, nullable=True),
+        Column("object_id", Text, nullable=True),
+        Column("queue_partition_key", Text, nullable=True),
     )
 
     application_versions = Table(

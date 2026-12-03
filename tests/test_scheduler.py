@@ -524,6 +524,9 @@ def test_schedule_entry_signature() -> None:
         "queue_name": None,
         "application_name": "app-a",
         "shard_key": None,
+        "object_name": None,
+        "object_id": None,
+        "queue_partition_key": None,
     }
     sig = _ScheduleEntry.compute_signature(base)
 
@@ -547,6 +550,9 @@ def test_schedule_entry_signature() -> None:
         ("cron_timezone", "America/Los_Angeles"),
         ("queue_name", "q"),
         ("shard_key", "tenant-a"),
+        ("object_name", "Agent"),
+        ("object_id", "agent-1"),
+        ("queue_partition_key", "agent-1"),
     ]:
         assert _ScheduleEntry.compute_signature({**base, field: value}) != sig  # type: ignore[misc]
 
