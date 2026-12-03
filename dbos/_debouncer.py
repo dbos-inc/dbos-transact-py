@@ -86,8 +86,7 @@ def _reject_conflicting_options(
     """A debounce owns the workflow's deduplication ID (the debounce key) and its
     delay (the debounce period), so a caller must not also set them, nor a
     duplication policy over the key the debounce owns. Priority and partition keys
-    are rejected because they cannot apply to a debounced enqueue (partitioned
-    queues do not support the deduplication a debounce requires)."""
+    are not supported for debounced workflows."""
     if has_deduplication_id:
         raise DBOSException(
             "Cannot debounce a workflow with a deduplication_id set: the debounce "
@@ -105,8 +104,8 @@ def _reject_conflicting_options(
         )
     if has_partition_key:
         raise DBOSException(
-            "Cannot debounce a workflow with a queue partition key set: partitioned "
-            "queues do not support deduplication, which debouncing requires."
+            "Cannot debounce a workflow with a queue partition key set: partition keys "
+            "are not supported for debounced workflows."
         )
     if has_return_existing:
         raise DBOSException(

@@ -50,8 +50,9 @@ class EnqueueOptions(_EnqueueOptionsRequired, total=False):
     app_version: str
     workflow_timeout: float
     delay_seconds: float
+    # Unique across the whole queue, including all of its partitions.
     deduplication_id: str
-    # How to react to a collision on deduplication_id. "reject" (the default) raises
+    # How to react to a collision on deduplication_id, in any partition. "reject" (the default) raises
     # DBOSQueueDeduplicatedError; "return-existing" returns a handle to the workflow
     # already holding the ID, discarding these arguments. Requires deduplication_id.
     duplication_policy: DuplicationPolicy

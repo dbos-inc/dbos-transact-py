@@ -644,9 +644,6 @@ class Queue:
 
     def _validate_enqueue(self, options: WorkflowStartOptions) -> None:
         self._require_dbos_bound()
-        # Only checks needing no queue configuration: reading it would cost a round trip per enqueue.
-        if options.queue_partition_key and options.deduplication_id:
-            raise Exception("Deduplication is not supported for partitioned queues")
 
     def enqueue(
         self, func: "Callable[P, R]", *args: P.args, **kwargs: P.kwargs

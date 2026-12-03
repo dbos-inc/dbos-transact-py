@@ -1899,12 +1899,6 @@ def _build_enqueue_with_options(
         and new_wf_ctx.authenticated_roles is not None
     ):
         resolved["authenticated_roles"] = new_wf_ctx.authenticated_roles
-    if (
-        resolved.get("queue_partition_key") is not None
-        and resolved.get("deduplication_id") is not None
-    ):
-        raise DBOSException("Deduplication is not supported for partitioned queues")
-
     _, status = build_enqueue_status(resolved, dbos._serializer, args, kwargs)
 
     if status["application_name"] is None:
