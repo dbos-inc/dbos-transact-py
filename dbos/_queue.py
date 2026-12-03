@@ -19,12 +19,7 @@ QueueConflictResolution = Literal[
 
 from sqlalchemy.exc import DBAPIError, OperationalError
 
-from dbos._context import (
-    DBOSContext,
-    WorkflowStartOptions,
-    get_local_dbos_context,
-    get_workflow_start_options,
-)
+from dbos._context import DBOSContext, get_local_dbos_context
 from dbos._error import DBOSException, DBOSRecoveryError
 from dbos._logger import dbos_logger
 from dbos._shard_keys import shard_key_scope
@@ -642,15 +637,12 @@ class Queue:
                 "object. Use DBOSClient.enqueue instead."
             )
 
-    def _validate_enqueue(self, options: WorkflowStartOptions) -> None:
-        self._require_dbos_bound()
-
     def enqueue(
         self, func: "Callable[P, R]", *args: P.args, **kwargs: P.kwargs
     ) -> "WorkflowHandle[R]":
         from ._dbos import _get_dbos_instance
 
-        self._validate_enqueue(get_workflow_start_options())
+        self._require_dbos_bound()
         dbos = _get_dbos_instance()
         return start_workflow(
             dbos, func, args, kwargs, queue_name=self.name, execute_workflow=False
@@ -667,7 +659,7 @@ class Queue:
         # To allow safe concurrent async operations, all context management
         # must run synchronously before the first `await`.
         child_ctx = DBOSContext.create_start_workflow_child(get_local_dbos_context())
-        self._validate_enqueue(child_ctx.start_options)
+        self._require_dbos_bound()
         dbos = _get_dbos_instance()
         await self._configure_thread_pool()
         return await start_workflow_async(
