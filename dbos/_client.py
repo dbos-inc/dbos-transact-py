@@ -50,7 +50,7 @@ from dbos._queue import (
     log_queue,
 )
 from dbos._shard_keys import bind_shard_keys
-from dbos._sys_db import SystemDatabase
+from dbos._sys_db import SystemDatabase, WorkflowStatusString
 from dbos._utils import check_async, generate_uuid
 
 if TYPE_CHECKING:
@@ -675,6 +675,7 @@ class DBOSClient:
     def _enqueue_debounced(
         self,
         options: EnqueueOptions,
+        delay_until_epoch_ms: int,
         debounce_deadline_epoch_ms: Optional[int],
         *args: Any,
         **kwargs: Any,
@@ -685,6 +686,8 @@ class DBOSClient:
         they are stamped onto the built status here rather than passed in options.
         """
         workflow_id, status = self._build_enqueue_status(options, *args, **kwargs)
+        status["status"] = WorkflowStatusString.DELAYED.value
+        status["delay_until_epoch_ms"] = delay_until_epoch_ms
         status["debounce_deadline_epoch_ms"] = debounce_deadline_epoch_ms
         status["is_debounced"] = True
         self._sys_db.init_workflow(

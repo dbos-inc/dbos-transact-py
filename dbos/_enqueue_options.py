@@ -24,11 +24,12 @@ from dbos._error import DBOSException, DBOSQueueDeduplicatedError
 from dbos._serialization import Serializer, WorkflowSerializationFormat, serialize_args
 from dbos._shard_keys import validate_shard_key
 from dbos._sys_db import WorkflowStatusInternal, WorkflowStatusString
-from dbos._utils import generate_uuid
+from dbos._utils import ceil_milliseconds, generate_uuid
 
 if TYPE_CHECKING:
-    from dbos._sys_db import SystemDatabase
     from opentelemetry.context import Context as OtelContext
+
+    from dbos._sys_db import SystemDatabase
 else:
     # EnqueueOptions is public, so its annotations must stay resolvable at runtime for
     # get_type_hints()/pydantic without importing the optional opentelemetry package.
@@ -153,7 +154,9 @@ def build_enqueue_status(
     workflow_timeout = options.get("workflow_timeout", None)
     delay_seconds = options.get("delay_seconds", None)
     delay_until_epoch_ms: Optional[int] = (
-        int((time.time() + delay_seconds) * 1000) if delay_seconds is not None else None
+        ceil_milliseconds(delay_seconds, origin=time.time())
+        if delay_seconds is not None
+        else None
     )
 
     authenticated_user = options.get("authenticated_user")
@@ -195,7 +198,9 @@ def build_enqueue_status(
         "recovery_attempts": None,
         "app_id": None,
         "workflow_timeout_ms": (
-            int(workflow_timeout * 1000) if workflow_timeout is not None else None
+            ceil_milliseconds(workflow_timeout)
+            if workflow_timeout is not None
+            else None
         ),
         "workflow_deadline_epoch_ms": None,
         "deduplication_id": options.get("deduplication_id", None),
