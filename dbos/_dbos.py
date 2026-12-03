@@ -408,6 +408,13 @@ class DBOSRegistry:
             )
         if name in self.durable_object_map:
             raise DBOSException(f"Duplicate registration of durable object '{name}'")
+
+        def is_static_workflow(attribute: Any) -> bool:
+            return isinstance(
+                attribute, (staticmethod, classmethod)
+            ) and self._is_workflow(attribute.__func__)
+
+        # Every check runs before any tagging, so a refused class leaves no method marked as an object method.
         # An undecorated base's workflows would run without their object; steps need none.
         for base in cls.__mro__[1:]:
             if base is DurableObject or _durable_object_info(base) is not None:
@@ -419,19 +426,23 @@ class DBOSRegistry:
                         f"from a class that is not a durable object: decorate {base.__qualname__} "
                         "with @DBOS.durable_object(...) too"
                     )
+                if is_static_workflow(attribute):
+                    raise DBOSException(
+                        f"Durable object {name} inherits workflow {base.__qualname__}.{attr_name}, "
+                        "which must be an instance method to be a workflow"
+                    )
+        # Static and class-method steps need no object; such workflows would run without theirs.
+        for attr_name, attribute in cls.__dict__.items():
+            if is_static_workflow(attribute):
+                raise DBOSException(
+                    f"Durable object {name} method {attr_name} must be an instance "
+                    "method to be a workflow"
+                )
         if self.dbos is not None and self.dbos._launched:
             _refuse_durable_objects_if_sharded(self.dbos)
 
         info = DurableObjectInfo(object_name=name)
-        for attr_name, attribute in cls.__dict__.items():
-            # Static and class-method steps need no object; such workflows would run without theirs.
-            if isinstance(attribute, (staticmethod, classmethod)):
-                if self._is_workflow(attribute.__func__):
-                    raise DBOSException(
-                        f"Durable object {name} method {attr_name} must be an instance "
-                        "method to be a workflow"
-                    )
-                continue
+        for attribute in cls.__dict__.values():
             if not isinstance(attribute, FunctionType):
                 continue
             fi = get_func_info(attribute)

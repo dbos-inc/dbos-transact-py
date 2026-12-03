@@ -21,6 +21,7 @@ from dbos import (
     WorkflowSerializationFormat,
 )
 from dbos._error import DBOSException
+from dbos._registrations import get_func_info
 from dbos._schemas.system_database import SystemSchema
 from tests.conftest import (
     reexecute_workflow_by_id,
@@ -435,6 +436,35 @@ def test_inherited_workflows_need_a_decorated_base(dbos: DBOS) -> None:
         @DBOS.durable_object("FromUndecorated")
         class FromUndecorated(UndecoratedBase):
             pass
+
+    # A static or class-method workflow on an undecorated base is refused like one on the class itself.
+    class StaticBase(DurableObject):
+        @staticmethod
+        @DBOS.workflow()
+        def shared() -> None:
+            pass
+
+    with pytest.raises(DBOSException, match="StaticBase.shared, which must be"):
+
+        @DBOS.durable_object("FromStaticBase")
+        class FromStaticBase(StaticBase):
+            pass
+
+    # A refused class leaves none of its methods marked as object methods.
+    class Refused(DurableObject):
+        @DBOS.workflow()
+        def run(self) -> None:
+            pass
+
+        @staticmethod
+        @DBOS.workflow()
+        def shared() -> None:
+            pass
+
+    with pytest.raises(DBOSException, match="instance method to be a workflow"):
+        DBOS.durable_object("Refused")(Refused)
+    run_info = get_func_info(Refused.run)
+    assert run_info is not None and run_info.durable_object is None
 
     # Steps need no object, so an undecorated base may define them.
     class StepsOnly(DurableObject):
