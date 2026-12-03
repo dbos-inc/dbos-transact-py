@@ -75,7 +75,12 @@ from dbos._external_storage import (
     ExternalStore,
     check_external_stores,
 )
-from dbos._scheduler import backfill_schedule, schedule_shard_key, trigger_schedule
+from dbos._scheduler import (
+    backfill_schedule,
+    check_schedule_partition,
+    schedule_shard_key,
+    trigger_schedule,
+)
 from dbos._serialization import (
     DefaultSerializer,
     Serializer,
@@ -2529,7 +2534,20 @@ class DBOSClient:
             object_id=object_id,
             queue_partition_key=queue_partition_key,
         )
-        _retried_in_workflow(self._sys_db, lambda: self._sys_db.create_schedule(sched))
+
+        def create() -> None:
+            with self._sys_db.engine.begin() as c:
+                self._check_schedule_queue(c, sched)
+                self._sys_db.create_schedule(sched, conn=c)
+
+        _retried_in_workflow(self._sys_db, create)
+
+    def _check_schedule_queue(self, c: sa.Connection, sched: WorkflowSchedule) -> None:
+        # Only a queue in the queues table can be checked; the client cannot see in-memory queues.
+        queue_name = sched["queue_name"]
+        if queue_name is not None:
+            queue = self._sys_db.get_queue(queue_name, conn=c)
+            check_schedule_partition(queue, queue_name, sched["queue_partition_key"])
 
     @_client_step("DBOSClient.listSchedules")
     def list_schedules(
@@ -2741,6 +2759,7 @@ class DBOSClient:
             with self._sys_db.engine.begin() as c:
                 # Sorted, so concurrent writers lock schedule rows in one order.
                 for sched in sorted(to_apply, key=lambda s: s["schedule_name"]):
+                    self._check_schedule_queue(c, sched)
                     self._sys_db.upsert_schedule(sched, conn=c)
 
         _retried_in_workflow(self._sys_db, apply)

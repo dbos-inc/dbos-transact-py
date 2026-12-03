@@ -119,6 +119,7 @@ from ._roles import default_required_roles, required_roles
 from ._scheduler import (
     ScheduledWorkflow,
     backfill_schedule,
+    check_schedule_partition,
     dynamic_scheduler_loop,
     schedule_shard_key,
     trigger_schedule,
@@ -569,24 +570,6 @@ def _schedule_target(
         else None
     )
     return workflow_name, workflow_class_name, None, None
-
-
-def _check_schedule_partition(
-    queue: Optional[Queue],
-    queue_name: Optional[str],
-    queue_partition_key: Optional[str],
-) -> None:
-    """A partitioned queue never dequeues a run without a partition key, so require one, and only with a queue."""
-    if queue_partition_key is not None and queue_name is None:
-        raise DBOSException("A schedule's queue_partition_key requires a queue_name")
-    if (
-        queue is not None
-        and queue_partition_key is None
-        and queue._has_partition_limits()
-    ):
-        raise DBOSException(
-            f"Queue '{queue_name}' is partitioned, so a schedule on it needs a queue_partition_key"
-        )
 
 
 def _reserved_step_ids(dbos_step_options: Optional[StepOptions]) -> int:
@@ -4152,7 +4135,7 @@ class DBOS:
         workflow_name, workflow_class_name, object_name, object_id = _schedule_target(
             dbos, workflow_fn
         )
-        _check_schedule_partition(None, queue_name, queue_partition_key)
+        check_schedule_partition(None, queue_name, queue_partition_key)
         if cron_timezone is not None:
             try:
                 ZoneInfo(cron_timezone)
@@ -4199,7 +4182,7 @@ class DBOS:
                 raise DBOSException(
                     f"Queue '{queue_name}' is not declared. Please create the queue before using it in a schedule."
                 )
-            _check_schedule_partition(
+            check_schedule_partition(
                 queue, queue_name, sched.get("queue_partition_key")
             )
             dbos._sys_db.create_schedule(sched, conn=c)
@@ -4509,9 +4492,7 @@ class DBOS:
                 raise DBOSException(
                     f"Queue '{entry_queue_name}' is not declared. Please create the queue before using it in a schedule."
                 )
-            _check_schedule_partition(
-                entry_queue, entry_queue_name, entry_partition_key
-            )
+            check_schedule_partition(entry_queue, entry_queue_name, entry_partition_key)
             to_apply.append(
                 WorkflowSchedule(
                     schedule_id=generate_uuid(),
