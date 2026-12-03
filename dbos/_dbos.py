@@ -406,8 +406,7 @@ class DBOSRegistry:
             raise DBOSException(
                 f"Class {cls.__qualname__} is already registered as a durable object"
             )
-        existing = self.durable_object_map.get(name)
-        if existing is not None and existing is not cls:
+        if name in self.durable_object_map:
             raise DBOSException(f"Duplicate registration of durable object '{name}'")
         # An undecorated base's workflows would run without their object; steps need none.
         for base in cls.__mro__[1:]:
@@ -425,11 +424,12 @@ class DBOSRegistry:
 
         info = DurableObjectInfo(object_name=name)
         for attr_name, attribute in cls.__dict__.items():
+            # Static and class-method steps need no object; such workflows would run without theirs.
             if isinstance(attribute, (staticmethod, classmethod)):
-                if get_func_info(attribute.__func__) is not None:
+                if self._is_workflow(attribute.__func__):
                     raise DBOSException(
                         f"Durable object {name} method {attr_name} must be an instance "
-                        "method to be a DBOS function"
+                        "method to be a workflow"
                     )
                 continue
             if not isinstance(attribute, FunctionType):

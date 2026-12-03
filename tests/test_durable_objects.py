@@ -374,7 +374,8 @@ def test_registration_rules(dbos: DBOS) -> None:
         def run(self) -> None:
             pass
 
-    with pytest.raises(DBOSException, match="instance method"):
+    # Static and class-method workflows are refused; such steps need no object and are allowed.
+    with pytest.raises(DBOSException, match="instance method to be a workflow"):
 
         @DBOS.durable_object("WithClassMethod")
         class WithClassMethod(DurableObject):
@@ -382,6 +383,36 @@ def test_registration_rules(dbos: DBOS) -> None:
             @DBOS.workflow()
             def shared(cls) -> None:
                 pass
+
+    with pytest.raises(DBOSException, match="instance method to be a workflow"):
+
+        @DBOS.durable_object("WithStaticMethod")
+        class WithStaticMethod(DurableObject):
+            @staticmethod
+            @DBOS.workflow()
+            def shared() -> None:
+                pass
+
+    @DBOS.durable_object("WithHelperSteps")
+    class WithHelperSteps(DurableObject):
+        @staticmethod
+        @DBOS.step()
+        def double(x: int) -> int:
+            return 2 * x
+
+        @classmethod
+        @DBOS.step()
+        def label(cls, x: int) -> str:
+            return f"{cls.__name__}:{x}"
+
+        @DBOS.workflow()
+        def run(self, x: int) -> str:
+            return f"{self.label(self.double(x))}@{self.object_id}"
+
+    handle = DBOS.start_workflow(WithHelperSteps.ref("h").run, 3)
+    assert handle.get_result() == "WithHelperSteps:6@h"
+    # Both ran as recorded steps of the object's workflow.
+    assert len(DBOS.list_workflow_steps(handle.workflow_id)) == 2
 
     # A durable object and a dbos_class may share a name: separate namespaces.
     @DBOS.dbos_class("Rules")
