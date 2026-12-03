@@ -68,6 +68,7 @@ from ._error import (
     DBOSException,
     DBOSInitializationError,
     DBOSNonExistentWorkflowError,
+    DBOSNonExistentWorkflowsError,
     DBOSQueryTimeoutError,
     DBOSQueueDeduplicatedError,
     DBOSStepNondeterminismError,
@@ -2336,6 +2337,77 @@ class SystemDatabase(ABC):
                     updated_at=self._now_ms_sql(),
                 )
             )
+
+    @db_retry()
+    def apply_attribute_update(
+        self,
+        workflow_ids: Sequence[str],
+        set_attributes: Dict[str, Any],
+        remove_keys: Sequence[str],
+    ) -> None:
+        """Write the set keys and delete the remove keys of each workflow's attributes,
+        keeping every other key. All or nothing: a missing workflow refuses the batch.
+        Internal: called by dbos-enterprise."""
+        validate_workflow_attributes(set_attributes)
+        conflicting = [key for key in remove_keys if key in set_attributes]
+        if conflicting:
+            raise ValueError(f"Attribute keys both set and removed: {conflicting}")
+
+        ws = self.tables.workflow_status
+        ids = list(dict.fromkeys(workflow_ids))
+        if not ids:
+            return
+        value = self._attribute_update_value(set_attributes, remove_keys)
+        with self.engine.begin() as c:
+            updated = set(
+                c.execute(
+                    sa.update(ws)
+                    .where(*self._wf_in(ws, ids))
+                    .values(attributes=value, updated_at=self._now_ms_sql())
+                    .returning(ws.c.workflow_uuid)
+                ).scalars()
+            )
+            missing = [workflow_id for workflow_id in ids if workflow_id not in updated]
+            if missing:
+                # Rolls back the update of the others.
+                raise DBOSNonExistentWorkflowsError(missing)
+
+    def _attribute_update_value(
+        self, set_attributes: Dict[str, Any], remove_keys: Sequence[str]
+    ) -> Any:
+        """A row's attributes with the set keys written and the remove keys deleted.
+        Attributes that are NULL or not an object count as empty."""
+        ws = self.tables.workflow_status
+        if self._is_sqlite:
+            # JSON paths can't name every key, and rebuilding with json_each alters integers
+            # beyond 64 bits. So patch the named keys away and append the set ones as text.
+            # Known limit: json_patch ends a key at NUL, so "a" also names "a\0b".
+            return sa.text(
+                """(
+                SELECT CASE
+                    WHEN :set_text = '{}' THEN kept
+                    WHEN kept = '{}' THEN :set_text
+                    ELSE substr(kept, 1, length(kept) - 1) || ',' || substr(:set_text, 2)
+                END
+                FROM (
+                    SELECT json_patch(
+                        CASE WHEN json_type(workflow_status.attributes) = 'object'
+                        THEN workflow_status.attributes ELSE '{}' END,
+                        :named_keys
+                    ) AS kept
+                )
+            )"""
+            ).bindparams(
+                set_text=json.dumps(set_attributes, allow_nan=False),
+                named_keys=json.dumps(dict.fromkeys([*set_attributes, *remove_keys])),
+            )
+        json_type = ws.c.attributes.type
+        existing = sa.case(
+            (sa.func.jsonb_typeof(ws.c.attributes) == "object", ws.c.attributes),
+            else_=sa.literal({}, type_=json_type),
+        )
+        merged = existing.op("||")(sa.literal(set_attributes, type_=json_type))
+        return merged.op("-")(sa.cast(list(remove_keys), sa.ARRAY(sa.Text)))
 
     def delete_workflows(
         self, workflow_ids: list[str], *, delete_children: bool = False
