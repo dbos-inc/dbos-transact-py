@@ -1414,7 +1414,8 @@ class DBOSClient:
         shard_key: Optional[str] = None,
     ) -> None:
         """Replace the custom attributes attached to a workflow by ID. Pass None to clear all attributes.
-        With merge=True, atomically merge top-level keys instead (requires a dict)."""
+        With merge=True, atomically merge top-level keys instead (requires a dict).
+        Raises DBOSNonExistentWorkflowError if the workflow does not exist."""
         check_async("DBOSClient.update_workflow_attributes", warn=True)
         if self._conductor is not None:
             return self._conductor.update_workflow_attributes(
@@ -1435,7 +1436,8 @@ class DBOSClient:
         shard_key: Optional[str] = None,
     ) -> None:
         """Replace the custom attributes attached to a workflow by ID. Pass None to clear all attributes.
-        With merge=True, atomically merge top-level keys instead (requires a dict)."""
+        With merge=True, atomically merge top-level keys instead (requires a dict).
+        Raises DBOSNonExistentWorkflowError if the workflow does not exist."""
         with bind_shard_keys({workflow_id: shard_key}):
             await asyncio.to_thread(
                 self.update_workflow_attributes,

@@ -714,9 +714,6 @@ DEFAULT_OBSERVABILITY_QUERY_TIMEOUT_SEC = 30.0
 # Bounds how long a frozen or unreachable client can hold system database locks.
 DEFAULT_IDLE_TRANSACTION_TIMEOUT_SEC = 60.0
 
-# Key/value pairs per SQLite json_set call; SQLite caps function arguments at 127 by default.
-SQLITE_JSON_SET_MAX_PAIRS = 50
-
 
 # Statuses at which a workflow is not yet complete; any other status has a result.
 _NOT_COMPLETE_STATUSES = frozenset(
@@ -2290,74 +2287,38 @@ class SystemDatabase(ABC):
     @db_retry()
     def update_workflow_attributes(
         self,
-        workflow_id: str,
+        workflow_ids: Union[str, Sequence[str]],
         attributes: Optional[Dict[str, Any]],
         *,
         merge: bool = False,
+        remove: Sequence[str] = (),
     ) -> None:
-        """Replace the custom attributes attached to a workflow. Pass None to clear all attributes.
-        With merge=True, atomically merge top-level keys instead."""
+        """Replace the custom attributes of one or many workflows. Pass None to clear them.
+        With merge=True, atomically write the given top-level keys and delete the remove
+        keys instead, keeping every other key.
+        All or nothing: if any workflow is missing, raise DBOSNonExistentWorkflowsError
+        naming every missing ID and change nothing."""
         validate_workflow_attributes(attributes)
         if merge and attributes is None:
             raise DBOSException("Cannot merge None into workflow attributes")
-
-        ws = self.tables.workflow_status
-        value: Any = attributes
-        if merge:
-            assert attributes is not None
-            if self._is_sqlite:
-                value = sa.case(
-                    (sa.func.json_type(ws.c.attributes) == "object", ws.c.attributes),
-                    else_=sa.literal("{}"),
-                )
-                # Nesting one json_set per key overflows the SQLAlchemy compiler's recursion limit.
-                pairs = list(json.loads(json.dumps(attributes)).items())
-                for i in range(0, len(pairs), SQLITE_JSON_SET_MAX_PAIRS):
-                    args: list[Any] = []
-                    for key, item in pairs[i : i + SQLITE_JSON_SET_MAX_PAIRS]:
-                        args += [f"$.{json.dumps(key)}", sa.func.json(json.dumps(item))]
-                    value = sa.func.json_set(value, *args)
-            else:
-                existing = sa.case(
-                    (
-                        sa.func.jsonb_typeof(ws.c.attributes) == "object",
-                        ws.c.attributes,
-                    ),
-                    else_=sa.literal({}, type_=ws.c.attributes.type),
-                )
-                value = existing.op("||")(
-                    sa.literal(attributes, type_=ws.c.attributes.type)
-                )
-        with self.engine.begin() as c:
-            c.execute(
-                sa.update(ws)
-                .where(*self._wf(ws, workflow_id))
-                .values(
-                    attributes=value,
-                    updated_at=self._now_ms_sql(),
-                )
-            )
-
-    @db_retry()
-    def apply_attribute_update(
-        self,
-        workflow_ids: Sequence[str],
-        set_attributes: Dict[str, Any],
-        remove_keys: Sequence[str],
-    ) -> None:
-        """Write the set keys and delete the remove keys of each workflow's attributes,
-        keeping every other key. All or nothing: a missing workflow refuses the batch.
-        Internal: called by dbos-enterprise."""
-        validate_workflow_attributes(set_attributes)
-        conflicting = [key for key in remove_keys if key in set_attributes]
+        if remove and not merge:
+            raise ValueError("Removing attribute keys requires merge=True")
+        conflicting = [key for key in remove if key in (attributes or {})]
         if conflicting:
             raise ValueError(f"Attribute keys both set and removed: {conflicting}")
 
         ws = self.tables.workflow_status
-        ids = list(dict.fromkeys(workflow_ids))
+        ids = list(
+            dict.fromkeys(
+                [workflow_ids] if isinstance(workflow_ids, str) else workflow_ids
+            )
+        )
         if not ids:
             return
-        value = self._attribute_update_value(set_attributes, remove_keys)
+        value: Any = attributes
+        if merge:
+            assert attributes is not None
+            value = self._attribute_update_value(attributes, remove)
         with self.engine.begin() as c:
             updated = set(
                 c.execute(
