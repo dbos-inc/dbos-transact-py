@@ -497,9 +497,8 @@ def test_rename_application_moves_state(dbos: DBOS) -> None:
 
     Renamed.ref("r").state.set("k", "v")
     old_name = dbos._sys_db.app_name
-    counts = dbos._sys_db.rename_application(
-        old_name, "renamed-app", adopt_unclaimed_rows=old_name is None
-    )
+    assert old_name is not None
+    counts = dbos._sys_db.rename_application(old_name, "renamed-app")
     assert counts["object_state"] == 1
     with dbos._sys_db.engine.begin() as c:
         owner = c.execute(

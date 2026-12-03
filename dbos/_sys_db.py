@@ -5261,13 +5261,18 @@ class SystemDatabase(ABC):
             _dbos_workflow_events_channel, f"{workflow_uuid}::{key}"
         )
 
+    def _object_state_owner(self) -> str:
+        # Only a launched DBOS touches object state, and every DBOS application has a name.
+        assert self.app_name is not None
+        return self.app_name
+
     def _object_state_where(
         self, object_name: str, object_id: str
     ) -> List[sa.ColumnElement[bool]]:
         """One durable object's state rows, scoped to this application."""
         t = self.tables.durable_object_state
         return [
-            t.c.application_name == (self.app_name or ""),
+            t.c.application_name == self._object_state_owner(),
             t.c.object_name == object_name,
             t.c.object_id == object_id,
         ]
@@ -5367,7 +5372,7 @@ class SystemDatabase(ABC):
             stmt = self.dialect.insert(t).values(
                 [
                     {
-                        "application_name": self.app_name or "",
+                        "application_name": self._object_state_owner(),
                         "object_name": object_name,
                         "object_id": object_id,
                         "key": key,
@@ -8285,18 +8290,17 @@ class SystemDatabase(ABC):
                 *self._global(self.tables.application_versions),
             )
             in_flight = move(ws, ws.c.status.in_(self._RENAME_ATOMIC_STATUSES))
-            # Durable object state keys an application without a name as "", not NULL: it is part of the primary key.
+            # Object state is never unclaimed: every application that writes it has a name.
             dos = self.tables.durable_object_state
-            object_state = c.execute(
-                sa.update(dos)
-                .where(
-                    dos.c.application_name.in_(
-                        ([old_name] if old_name is not None else [])
-                        + ([""] if adopt_unclaimed_rows else [])
-                    )
-                )
-                .values(application_name=new_name)
-            ).rowcount
+            object_state = (
+                c.execute(
+                    sa.update(dos)
+                    .where(dos.c.application_name == old_name)
+                    .values(application_name=new_name)
+                ).rowcount
+                if old_name is not None
+                else 0
+            )
 
         # Only terminal rows are left to match, and they scope observability and GC alone, so they may lag behind the commit above.
         terminal = self._rename_rows_in_batches(

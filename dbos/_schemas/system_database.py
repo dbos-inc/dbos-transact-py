@@ -217,7 +217,7 @@ class SystemSchema:
     durable_object_state = Table(
         "durable_object_state",
         metadata_obj,
-        # Owning application; empty when the application has no name.
+        # Owning application, which always has a name.
         Column("application_name", Text, nullable=False),
         Column("object_name", Text, nullable=False),
         Column("object_id", Text, nullable=False),
