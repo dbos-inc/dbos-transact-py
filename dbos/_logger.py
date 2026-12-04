@@ -58,6 +58,11 @@ def init_logger() -> None:
         dbos_logger.addHandler(console_handler)
 
 
+def _is_proxy_logger_provider(provider: object) -> bool:
+    # Matched by name: OpenTelemetry 1.46+ defines it in opentelemetry.logs._internal, older versions in opentelemetry._logs._internal.
+    return type(provider).__name__ == "ProxyLoggerProvider"
+
+
 def config_logger(config: "ConfigFile") -> None:
     # Configure the log level
     log_level = config.get("telemetry", {}).get("logs", {}).get("logLevel")  # type: ignore
@@ -80,7 +85,6 @@ def config_logger(config: "ConfigFile") -> None:
     if not disable_otlp:
 
         from opentelemetry._logs import get_logger_provider, set_logger_provider
-        from opentelemetry._logs._internal import ProxyLoggerProvider
         from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
         from opentelemetry.sdk._logs import LoggerProvider
         from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
@@ -90,7 +94,7 @@ def config_logger(config: "ConfigFile") -> None:
         # Only set up OTLP provider and exporter if endpoints are provided
         log_provider = get_logger_provider()
         if otlp_logs_endpoints is not None and len(otlp_logs_endpoints) > 0:
-            if isinstance(log_provider, ProxyLoggerProvider):
+            if _is_proxy_logger_provider(log_provider):
                 # Set a real LoggerProvider if it was previously a ProxyLoggerProvider
                 log_provider = LoggerProvider(
                     Resource.create(
@@ -112,7 +116,7 @@ def config_logger(config: "ConfigFile") -> None:
         # Even if no endpoints are provided, we still need a LoggerProvider to create the LoggingHandler
         global _otlp_handler
         if _otlp_handler is None:
-            if isinstance(log_provider, ProxyLoggerProvider):
+            if _is_proxy_logger_provider(log_provider):
                 dbos_logger.warning(
                     "OTLP is enabled but logger provider not set, skipping log exporter setup."
                 )
