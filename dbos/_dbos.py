@@ -3090,6 +3090,8 @@ class DBOS:
         attributes instead: other keys are kept, matching keys (including nested dicts)
         are overwritten, and None values are stored as JSON null. merge=True requires a dict.
 
+        Raises DBOSNonExistentWorkflowError if the workflow does not exist.
+
         Safe to call from within a workflow: the update is recorded as a step so
         it runs exactly once even if the workflow is recovered.
         """
@@ -3122,6 +3124,8 @@ class DBOS:
         With merge=True, atomically merge the given top-level keys into the existing
         attributes instead: other keys are kept, matching keys (including nested dicts)
         are overwritten, and None values are stored as JSON null. merge=True requires a dict.
+
+        Raises DBOSNonExistentWorkflowError if the workflow does not exist.
 
         Safe to call from within a workflow: the update is recorded as a step so
         it runs exactly once even if the workflow is recovered.
