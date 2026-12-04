@@ -41,6 +41,7 @@ from dbos._queue import _INTERNAL_QUEUE_CONSTRUCTION, Queue
 from dbos._registrations import get_dbos_func_name, get_func_info
 from dbos._serialization import PortableWorkflowError, serialize_args
 from dbos._sys_db import DebounceResult
+from dbos._utils import ceil_milliseconds
 
 if TYPE_CHECKING:
     from dbos._dbos import WorkflowHandle, WorkflowHandleAsync
@@ -55,6 +56,15 @@ def _resolve_queue_name(queue: Optional[Union[Queue, str]]) -> Optional[str]:
     if isinstance(queue, Queue):
         return queue.name
     return queue
+
+
+def _debounce_deadlines(
+    period: float, timeout: Optional[float]
+) -> tuple[int, Optional[int]]:
+    now = time.time()
+    delay_until = ceil_milliseconds(period, origin=now)
+    deadline = ceil_milliseconds(timeout, origin=now) if timeout else None
+    return min(delay_until, deadline) if deadline is not None else delay_until, deadline
 
 
 def _is_queue_deduplicated_error(e: BaseException) -> bool:
@@ -244,7 +254,9 @@ class Debouncer(Generic[P, R]):
         inputs, serialization = serialize_args(
             args, kwargs, serialization_type, dbos._serializer
         )
-        delay_until_epoch_ms = int(time.time() * 1000 + debounce_period_sec * 1000)
+        delay_until_epoch_ms = ceil_milliseconds(
+            debounce_period_sec, origin=time.time()
+        )
         result: DebounceResult = dbos._sys_db.debounce_delayed_workflow(
             workflow_name=self.options["workflow_name"],
             queue_name=queue_name,
@@ -364,11 +376,9 @@ class Debouncer(Generic[P, R]):
                 continue
 
             # action == "enqueue": key is free, create a fresh debounced workflow (these times are observed only on fresh creation; replay short-circuits through the checkpoint).
-            now_ms = int(time.time() * 1000)
-            deadline_ms = int(now_ms + timeout_sec * 1000) if timeout_sec else None
-            delay_until_ms = now_ms + int(debounce_period_sec * 1000)
-            if deadline_ms is not None:
-                delay_until_ms = min(delay_until_ms, deadline_ms)
+            delay_until_ms, deadline_ms = _debounce_deadlines(
+                debounce_period_sec, timeout_sec
+            )
             try:
                 with (
                     # Re-apply the pinned ID for this attempt; queue.enqueue consumes it.
@@ -466,7 +476,7 @@ class DebouncerClient:
             inputs, serialization = serialize_args(
                 args, kwargs, serialization_type, self.client._serializer
             )
-            bounce_delay_ms = int(time.time() * 1000 + debounce_period_sec * 1000)
+            bounce_delay_ms = ceil_milliseconds(debounce_period_sec, origin=time.time())
             result = self.client._sys_db.debounce_delayed_workflow(
                 workflow_name=self.debouncer_options["workflow_name"],
                 queue_name=queue_name,
@@ -494,25 +504,22 @@ class DebouncerClient:
                 continue
 
             # action == "enqueue": the key is free, so create a fresh debounced workflow.
-            now_ms = int(time.time() * 1000)
-            deadline_ms = int(now_ms + timeout_sec * 1000) if timeout_sec else None
-            delay_sec = debounce_period_sec
-            if deadline_ms is not None:
-                delay_sec = min(delay_sec, max((deadline_ms - now_ms) / 1000.0, 0.0))
+            delay_until_ms, deadline_ms = _debounce_deadlines(
+                debounce_period_sec, timeout_sec
+            )
             options = cast(
                 EnqueueOptions,
                 {
                     **self.workflow_options,
                     "queue_name": queue_name,
                     "deduplication_id": deduplication_id,
-                    "delay_seconds": delay_sec,
                     "application_name": target_app,
                 },
             )
             try:
                 # The debounce fields are not part of the public EnqueueOptions API, so pass them through the internal debounced-enqueue path.
                 workflow_id = self.client._enqueue_debounced(
-                    options, deadline_ms, *args, **kwargs
+                    options, delay_until_ms, deadline_ms, *args, **kwargs
                 )
                 return WorkflowHandleClientPolling[R](workflow_id, self.client._sys_db)
             except DBOSQueueDeduplicatedError:

@@ -1,9 +1,11 @@
 import asyncio
 import importlib.metadata
+import math
 import os
 import sys
 import threading
 import uuid
+from fractions import Fraction
 from types import TracebackType
 from typing import Optional, Set, Tuple, Type
 
@@ -12,6 +14,19 @@ from sqlalchemy.dialects.postgresql.base import PGDialect
 from sqlalchemy.exc import DBAPIError
 
 INTERNAL_QUEUE_NAME = "_dbos_internal_queue"
+
+
+def ceil_milliseconds(seconds: float, *, origin: float = 0) -> int:
+    """Round a duration or absolute deadline up to the database's resolution.
+
+    Add the decimal forms before rounding so a large epoch cannot swallow
+    a duration's fractional milliseconds, and 1.1 seconds stays 1100 ms.
+    Current-time comparisons and informational timestamps still round down.
+    """
+    deadline = Fraction(str(seconds))
+    if origin:
+        deadline += Fraction(str(origin))
+    return math.ceil(deadline * 1000)
 
 
 def sqlite_has_subsec() -> bool:

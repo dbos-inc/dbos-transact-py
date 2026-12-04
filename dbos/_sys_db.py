@@ -42,6 +42,7 @@ from dbos._utils import (
     INTERNAL_QUEUE_NAME,
     LoopAwareEvent,
     PollingLimiter,
+    ceil_milliseconds,
     generate_uuid,
     retriable_postgres_exception,
     retriable_sqlite_exception,
@@ -2131,7 +2132,7 @@ class SystemDatabase(ABC):
         elif delay_seconds is not None:
             if delay_seconds < 0:
                 raise DBOSException("delay_seconds must be >= 0")
-            resolved = int((time.time() + delay_seconds) * 1000)
+            resolved = ceil_milliseconds(delay_seconds, origin=time.time())
         else:
             raise DBOSException(
                 "Must specify either delay_seconds or delay_until_epoch_ms"
@@ -5719,7 +5720,7 @@ class SystemDatabase(ABC):
     ) -> Tuple[List[str], Optional[DequeueStopReason]]:
         """Claim this queue's next workflows, plus the limit that left no room to claim any
         (None if every limit had room)."""
-        start_time_ms = int(time.time() * 1000)
+        dequeue_started_at = time.time()
         ws = self.tables.workflow_status
         # Read the queue's cached private fields, not its accessors, which would re-fetch a database-backed queue. _concurrency is the queue-wide (global) limit.
         # Shares a concurrency or limiter budget with other executors
@@ -5931,10 +5932,10 @@ class SystemDatabase(ABC):
 
             # Get the workflow IDs
             dequeued_ids: List[str] = [row[0] for row in rows]
-            if len(dequeued_ids) > 0:
-                dbos_logger.debug(
-                    f"[{queue.name}] dequeueing {len(dequeued_ids)} task(s)"
-                )
+            if not dequeued_ids:
+                return [], None
+            dbos_logger.debug(f"[{queue.name}] dequeueing {len(dequeued_ids)} task(s)")
+            deadline_start_ms = ceil_milliseconds(dequeue_started_at)
             claimed: Set[str] = set()
             # Chunk dequeues to stay under bind-parameter limits (SQLite caps at 32766, libpq at 65535).
             chunk_size = 4096
@@ -5988,10 +5989,10 @@ class SystemDatabase(ABC):
                                 sa.case(
                                     (
                                         self.tables.workflow_status.c.workflow_timeout_ms
-                                        > _MAX_BIGINT - start_time_ms,
+                                        > _MAX_BIGINT - deadline_start_ms,
                                         _MAX_BIGINT,
                                     ),
-                                    else_=start_time_ms
+                                    else_=deadline_start_ms
                                     + self.tables.workflow_status.c.workflow_timeout_ms,
                                 ),
                             ),
@@ -6030,7 +6031,7 @@ class SystemDatabase(ABC):
         assert queue._concurrency is None
         assert queue._limiter is None
         assert queue._partition_limiter is None
-        start_time_ms = int(time.time() * 1000)
+        dequeue_started_at = time.time()
         ws = self.tables.workflow_status
         # CockroachDB runs under its own dialect and takes the Postgres path.
         is_postgres = self.engine.dialect.name != "sqlite"
@@ -6155,6 +6156,9 @@ class SystemDatabase(ABC):
                 partition_keys: List[str] = [
                     row[1] for row in c.execute(heads(chosen, chosen.c.pk)).fetchall()
                 ]
+            if not partition_keys:
+                return []
+            deadline_start_ms = ceil_milliseconds(dequeue_started_at)
 
             # Re-check queue/partition/version alongside status so a row resume_workflows moved to another queue mid-sweep is dropped, not hijacked.
             claim_guard = sa.and_(
@@ -6245,10 +6249,10 @@ class SystemDatabase(ABC):
                                 sa.case(
                                     (
                                         ws.c.workflow_timeout_ms
-                                        > _MAX_BIGINT - start_time_ms,
+                                        > _MAX_BIGINT - deadline_start_ms,
                                         _MAX_BIGINT,
                                     ),
-                                    else_=start_time_ms + ws.c.workflow_timeout_ms,
+                                    else_=deadline_start_ms + ws.c.workflow_timeout_ms,
                                 ),
                             ),
                             else_=ws.c.workflow_deadline_epoch_ms,

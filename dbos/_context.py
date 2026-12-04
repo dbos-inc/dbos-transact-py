@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from dbos._utils import GlobalParams, generate_uuid
+from dbos._utils import GlobalParams, ceil_milliseconds, generate_uuid
 
 from ._error import DBOSException, DBOSWorkflowSuspendedError
 from ._logger import dbos_logger
@@ -726,7 +726,7 @@ class SetWorkflowTimeout(_WorkflowStartOptionsBlock):
             )
         super().__init__()
         self.workflow_timeout_ms = (
-            int(workflow_timeout_sec * 1000)
+            ceil_milliseconds(workflow_timeout_sec)
             if workflow_timeout_sec is not None
             else None
         )
@@ -915,7 +915,7 @@ class SetEnqueueOptions(_WorkflowStartOptionsBlock):
         self.app_version: Optional[str] = app_version
         self.queue_partition_key = queue_partition_key
         self.delay_until_epoch_ms: Optional[int] = (
-            int((time.time() + delay_seconds) * 1000)
+            ceil_milliseconds(delay_seconds, origin=time.time())
             if delay_seconds is not None
             else None
         )

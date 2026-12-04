@@ -38,7 +38,7 @@ from typing import (
 )
 
 from dbos._outcome import DeferredResult, Immediate, NoResult, Outcome, Pending
-from dbos._utils import GlobalParams
+from dbos._utils import GlobalParams, ceil_milliseconds
 
 from ._context import (
     OTEL_CARRIER_ATTRIBUTE,
@@ -3979,7 +3979,7 @@ def _get_timeout_deadline(
             # Otherwise, compute the deadline immediately
             return (
                 options.workflow_timeout_ms,
-                int(time.time() * 1000) + options.workflow_timeout_ms,
+                ceil_milliseconds(time.time()) + options.workflow_timeout_ms,
             )
     if options.ignore_propagated_deadline:
         return None, None
