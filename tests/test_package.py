@@ -87,9 +87,11 @@ def test_package(
             # Next, verify a simple DBOS-only script runs
             subprocess.check_call(["python3", "tests/script_dbos_only.py"], env=venv)
 
-            # Install FastAPI into the virtual environment
+            # Install FastAPI into the virtual environment; FastAPI 0.165.1 fails every request under OpenTelemetry 1.46.
             subprocess.check_call(
-                ["pip", "install", "fastapi[standard]"], cwd=temp_path, env=venv
+                ["pip", "install", "fastapi[standard]", "opentelemetry-api<1.46"],
+                cwd=temp_path,
+                env=venv,
             )
 
             # initalize the app with dbos scaffolding
