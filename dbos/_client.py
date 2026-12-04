@@ -41,7 +41,11 @@ from dbos._core import (
     read_stream_offset_async,
 )
 from dbos._enqueue_options import EnqueueOptions as EnqueueOptions
-from dbos._enqueue_options import build_enqueue_status, insert_enqueue_status
+from dbos._enqueue_options import (
+    build_enqueue_status,
+    insert_enqueue_status,
+    validate_object_options,
+)
 from dbos._logger import dbos_logger
 from dbos._queue import (
     Queue,
@@ -71,7 +75,12 @@ from dbos._external_storage import (
     ExternalStore,
     check_external_stores,
 )
-from dbos._scheduler import backfill_schedule, schedule_shard_key, trigger_schedule
+from dbos._scheduler import (
+    backfill_schedule,
+    check_schedule_partition,
+    schedule_shard_key,
+    trigger_schedule,
+)
 from dbos._serialization import (
     DefaultSerializer,
     Serializer,
@@ -344,6 +353,18 @@ class WorkflowHandleClientAsyncPolling(Generic[R]):
 
 # Client system DB pool size; polling reads default to half of it (see PollingLimiter).
 DEFAULT_CLIENT_POOL_SIZE = 5
+
+
+def _validate_schedule_target(
+    object_name: Optional[str],
+    object_id: Optional[str],
+    workflow_class_name: Optional[str],
+    queue_name: Optional[str],
+    queue_partition_key: Optional[str],
+) -> None:
+    validate_object_options(object_name, object_id, workflow_class_name, None)
+    if queue_partition_key is not None and queue_name is None:
+        raise DBOSException("A schedule's queue_partition_key requires a queue_name")
 
 
 class DBOSClient:
@@ -807,8 +828,8 @@ class DBOSClient:
             Setting any ``partition_*`` limit makes the queue partitioned, so every
             enqueue must specify a ``queue_partition_key``, while
             ``global_concurrency``, ``worker_concurrency``, and ``limiter`` continue
-            to apply to the queue as a whole. Deduplication is not supported on
-            partitioned queues.
+            to apply to the queue as a whole. Deduplication IDs are unique across
+            the whole queue, including all of its partitions.
         :param limiter: Rate limit configuration of the form
             ``{"limit": int, "period": float}``. At most ``limit`` workflows
             from the queue will start within any rolling window of ``period``
@@ -1804,6 +1825,8 @@ class DBOSClient:
         application_name: Optional[str | list[str]] = None,
         shard_key: Optional[str | list[str]] = None,
         parent_shard_key: Optional[str | list[str]] = None,
+        object_name: Optional[str | list[str]] = None,
+        object_id: Optional[str | list[str]] = None,
     ) -> List[WorkflowStatus]:
         check_async("DBOSClient.list_workflows", warn=True)
         filters: Dict[str, Any] = dict(
@@ -1837,6 +1860,8 @@ class DBOSClient:
             application_name=application_name,
             shard_key=shard_key,
             parent_shard_key=parent_shard_key,
+            object_name=object_name,
+            object_id=object_id,
         )
         if self._conductor is not None:
             return self._conductor.list_workflows(filters)
@@ -1876,6 +1901,8 @@ class DBOSClient:
         application_name: Optional[str | list[str]] = None,
         shard_key: Optional[str | list[str]] = None,
         parent_shard_key: Optional[str | list[str]] = None,
+        object_name: Optional[str | list[str]] = None,
+        object_id: Optional[str | list[str]] = None,
     ) -> List[WorkflowStatus]:
         return await asyncio.to_thread(
             self.list_workflows,
@@ -1909,6 +1936,8 @@ class DBOSClient:
             application_name=application_name,
             shard_key=shard_key,
             parent_shard_key=parent_shard_key,
+            object_name=object_name,
+            object_id=object_id,
         )
 
     @_client_step("DBOSClient.listQueuedWorkflows")
@@ -1942,6 +1971,8 @@ class DBOSClient:
         application_name: Optional[str | list[str]] = None,
         shard_key: Optional[str | list[str]] = None,
         parent_shard_key: Optional[str | list[str]] = None,
+        object_name: Optional[str | list[str]] = None,
+        object_id: Optional[str | list[str]] = None,
     ) -> List[WorkflowStatus]:
         check_async("DBOSClient.list_queued_workflows", warn=True)
         filters: Dict[str, Any] = dict(
@@ -1973,6 +2004,8 @@ class DBOSClient:
             application_name=application_name,
             shard_key=shard_key,
             parent_shard_key=parent_shard_key,
+            object_name=object_name,
+            object_id=object_id,
         )
         if self._conductor is not None:
             return self._conductor.list_workflows(filters)
@@ -2009,6 +2042,8 @@ class DBOSClient:
         application_name: Optional[str | list[str]] = None,
         shard_key: Optional[str | list[str]] = None,
         parent_shard_key: Optional[str | list[str]] = None,
+        object_name: Optional[str | list[str]] = None,
+        object_id: Optional[str | list[str]] = None,
     ) -> List[WorkflowStatus]:
         return await asyncio.to_thread(
             self.list_queued_workflows,
@@ -2039,6 +2074,8 @@ class DBOSClient:
             application_name=application_name,
             shard_key=shard_key,
             parent_shard_key=parent_shard_key,
+            object_name=object_name,
+            object_id=object_id,
         )
 
     @_client_step("DBOSClient.listWorkflowSteps")
@@ -2442,6 +2479,9 @@ class DBOSClient:
         queue_name: Optional[str] = None,
         application_name: Optional[str] = None,
         shard_key: Optional[str] = None,
+        object_name: Optional[str] = None,
+        object_id: Optional[str] = None,
+        queue_partition_key: Optional[str] = None,
     ) -> None:
         """
         Create a cron schedule that periodically invokes a workflow.
@@ -2456,6 +2496,9 @@ class DBOSClient:
             cron_timezone: IANA timezone name (e.g. ``"America/New_York"``) in which to evaluate the cron expression. Defaults to ``None`` (UTC).
             queue_name: Optional name of a queue to enqueue scheduled workflows to. If ``None``, uses the internal queue. Defaults to ``None``.
             application_name: The application that owns this schedule and runs its workflows. Defaults to the client's own application. Leaving both unset creates an unclaimed schedule, which every application sharing the system database will run.
+            object_name: The durable object whose method ``workflow_name`` is; given with ``object_id``.
+            object_id: The ID of the durable object the scheduled method runs on.
+            queue_partition_key: Partition key to enqueue scheduled workflows under; requires ``queue_name``.
 
         Raises:
             DBOSException: If the cron expression is invalid, a schedule with the same name already exists, or the existing schedule belongs to another application.
@@ -2463,6 +2506,9 @@ class DBOSClient:
         check_async("DBOSClient.create_schedule", warn=True)
         if not croniter.is_valid(schedule, second_at_beginning=True):
             raise DBOSException(f"Invalid cron schedule: '{schedule}'")
+        _validate_schedule_target(
+            object_name, object_id, workflow_class_name, queue_name, queue_partition_key
+        )
         if cron_timezone is not None:
             try:
                 ZoneInfo(cron_timezone)
@@ -2486,8 +2532,24 @@ class DBOSClient:
                 else self._sys_db.app_name
             ),
             shard_key=shard_key,
+            object_name=object_name,
+            object_id=object_id,
+            queue_partition_key=queue_partition_key,
         )
-        _retried_in_workflow(self._sys_db, lambda: self._sys_db.create_schedule(sched))
+
+        def create() -> None:
+            with self._sys_db.engine.begin() as c:
+                self._check_schedule_queue(c, sched)
+                self._sys_db.create_schedule(sched, conn=c)
+
+        _retried_in_workflow(self._sys_db, create)
+
+    def _check_schedule_queue(self, c: sa.Connection, sched: WorkflowSchedule) -> None:
+        # Only a queue in the queues table can be checked; the client cannot see in-memory queues.
+        queue_name = sched["queue_name"]
+        if queue_name is not None:
+            queue = self._sys_db.get_queue(queue_name, conn=c)
+            check_schedule_partition(queue, queue_name, sched["queue_partition_key"])
 
     @_client_step("DBOSClient.listSchedules")
     def list_schedules(
@@ -2665,6 +2727,13 @@ class DBOSClient:
                     ZoneInfo(cron_timezone)
                 except Exception:
                     raise DBOSException(f"Invalid timezone: '{cron_timezone}'")
+            _validate_schedule_target(
+                entry.get("object_name"),
+                entry.get("object_id"),
+                entry.get("workflow_class_name"),
+                entry.get("queue_name"),
+                entry.get("queue_partition_key"),
+            )
             to_apply.append(
                 WorkflowSchedule(
                     schedule_id=generate_uuid(),
@@ -2682,6 +2751,9 @@ class DBOSClient:
                         "application_name", self._sys_db.app_name
                     ),
                     shard_key=entry.get("shard_key"),
+                    object_name=entry.get("object_name"),
+                    object_id=entry.get("object_id"),
+                    queue_partition_key=entry.get("queue_partition_key"),
                 )
             )
 
@@ -2689,6 +2761,7 @@ class DBOSClient:
             with self._sys_db.engine.begin() as c:
                 # Sorted, so concurrent writers lock schedule rows in one order.
                 for sched in sorted(to_apply, key=lambda s: s["schedule_name"]):
+                    self._check_schedule_queue(c, sched)
                     self._sys_db.upsert_schedule(sched, conn=c)
 
         _retried_in_workflow(self._sys_db, apply)

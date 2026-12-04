@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import types
 from contextlib import nullcontext
@@ -36,11 +37,18 @@ from dbos._context import (
     take_assigned_workflow_id,
 )
 from dbos._core import WorkflowHandleAsyncPolling, WorkflowHandlePolling
+from dbos._enqueue_options import validate_object_options
 from dbos._error import DBOSException, DBOSQueueDeduplicatedError
 from dbos._queue import _INTERNAL_QUEUE_CONSTRUCTION, Queue
-from dbos._registrations import get_dbos_func_name, get_func_info
+from dbos._registrations import (
+    get_config_name,
+    get_dbos_class_name,
+    get_dbos_func_name,
+    get_func_info,
+    get_object_identity,
+)
 from dbos._serialization import PortableWorkflowError, serialize_args
-from dbos._sys_db import DebounceResult
+from dbos._sys_db import DebounceIdentity, DebounceResult
 
 if TYPE_CHECKING:
     from dbos._dbos import WorkflowHandle, WorkflowHandleAsync
@@ -55,6 +63,39 @@ def _resolve_queue_name(queue: Optional[Union[Queue, str]]) -> Optional[str]:
     if isinstance(queue, Queue):
         return queue.name
     return queue
+
+
+def debounce_deduplication_id(
+    workflow_name: str, debounce_key: str, identity: DebounceIdentity
+) -> str:
+    """Shared across SDKs, so fixed: "<workflow>-<key>" with no identity, else "<workflow>-" and
+    JSON.stringify([queue_partition_key, config_name, object_name, object_id, key])."""
+    fields = [
+        identity["queue_partition_key"],
+        identity["config_name"],
+        identity["object_name"],
+        identity["object_id"],
+    ]
+    if all(f is None for f in fields):
+        return f"{workflow_name}-{debounce_key}"
+    encoded = json.dumps(
+        fields + [debounce_key], separators=(",", ":"), ensure_ascii=False
+    )
+    return f"{workflow_name}-{encoded}"
+
+
+def _refuse_partitioned_queue_without_key(
+    queue: Optional[Queue], identity: DebounceIdentity
+) -> None:
+    if (
+        queue is not None
+        and identity["queue_partition_key"] is None
+        and queue._has_partition_limits()
+    ):
+        raise DBOSException(
+            f"Queue '{queue.name}' is partitioned, so a debounced workflow on it needs a "
+            "queue_partition_key"
+        )
 
 
 def _is_queue_deduplicated_error(e: BaseException) -> bool:
@@ -79,15 +120,13 @@ def _reject_conflicting_options(
     has_deduplication_id: bool,
     has_delay: bool,
     has_priority: bool,
-    has_partition_key: bool,
     has_return_existing: bool = False,
     has_reject_reuse_policy: bool = False,
 ) -> None:
     """A debounce owns the workflow's deduplication ID (the debounce key) and its
     delay (the debounce period), so a caller must not also set them, nor a
-    duplication policy over the key the debounce owns. Priority and partition keys
-    are rejected because they cannot apply to a debounced enqueue (partitioned
-    queues do not support the deduplication a debounce requires)."""
+    duplication policy over the key the debounce owns. Priority is not supported
+    for debounced workflows."""
     if has_deduplication_id:
         raise DBOSException(
             "Cannot debounce a workflow with a deduplication_id set: the debounce "
@@ -102,11 +141,6 @@ def _reject_conflicting_options(
         raise DBOSException(
             "Cannot debounce a workflow with a priority set: priority is not "
             "supported for debounced workflows."
-        )
-    if has_partition_key:
-        raise DBOSException(
-            "Cannot debounce a workflow with a queue partition key set: partitioned "
-            "queues do not support deduplication, which debouncing requires."
         )
     if has_return_existing:
         raise DBOSException(
@@ -133,8 +167,8 @@ def _classify_bounce(
       ``result["bounced_workflow_id"]``.
     - "enqueue": the key is unheld; enqueue a fresh debounced workflow.
     - "raise": the key is held by a non-debounced workflow, by a different
-      workflow whose debounce key collides, or by an application other than the
-      target; surface the deduplication conflict.
+      workflow (or another partition, instance or object) whose debounce key
+      collides, or by an application other than the target; surface the conflict.
     - "retry": a same-name debounced holder flipped out of DELAYED mid-bounce
       (a rare race); retry the bounce.
     """
@@ -145,6 +179,9 @@ def _classify_bounce(
     if not result["holder_is_debounced"]:
         return "raise"
     if result["holder_workflow_name"] != workflow_name:
+        return "raise"
+    # Results recorded before the field existed matched on name alone.
+    if not result.get("holder_identity_matches", True):
         return "raise"
     # A foreign holder never leaves DELAYED on the target's account, so retrying would spin.
     holder_app = result.get("holder_application_name")
@@ -226,23 +263,28 @@ class Debouncer(Generic[P, R]):
         debounce_period_sec: float,
         args: Tuple[Any, ...],
         kwargs: Dict[str, Any],
+        identity: DebounceIdentity,
         *,
+        stored_args_skip_target: bool,
         application_name: Optional[str],
         conn: Optional[sa.Connection] = None,
     ) -> DebounceResult:
-        # The queue check reads the database, so it runs here: in a workflow this is inside
+        # The queue checks read the database, so they run here: in a workflow this is inside
         # the bounce's step, and a replay returns the recorded outcome even if the queue was
-        # since deleted.
-        if (
-            queue_name not in dbos._registry.internal_queue_map
-            and dbos._sys_db.get_queue(queue_name, conn=conn) is None
-        ):
+        # since changed or deleted.
+        queue = dbos._registry.internal_queue_map.get(queue_name)
+        if queue is None:
+            queue = dbos._sys_db.get_queue(queue_name, conn=conn)
+        if queue is None:
             raise Exception(f"Invalid queue name provided to debouncer: {queue_name}")
+        _refuse_partitioned_queue_without_key(queue, identity)
         # Serialize new inputs with the workflow's format so a bounce stays consistent with the initial enqueue.
         fi = get_func_info(func)
         serialization_type = fi.serialization_type if fi is not None else None
+        # Like the initial enqueue, never store the instance or object a method runs on.
+        stored_args = args[1:] if stored_args_skip_target else args
         inputs, serialization = serialize_args(
-            args, kwargs, serialization_type, dbos._serializer
+            stored_args, kwargs, serialization_type, dbos._serializer
         )
         delay_until_epoch_ms = int(time.time() * 1000 + debounce_period_sec * 1000)
         result: DebounceResult = dbos._sys_db.debounce_delayed_workflow(
@@ -253,6 +295,7 @@ class Debouncer(Generic[P, R]):
             inputs=inputs,
             serialization=serialization,
             application_name=application_name,
+            identity=identity,
             conn=conn,
         )
         return result
@@ -275,12 +318,11 @@ class Debouncer(Generic[P, R]):
         pinned_workflow_id = pinned.workflow_id if pinned is not None else None
         pinned_reuse_policy = pinned.reuse_policy if pinned is not None else None
 
-        # The caller must not set a deduplication_id, duplication policy, reject reuse policy, delay, priority, or partition key.
+        # The caller must not set a deduplication_id, duplication policy, reject reuse policy, delay, or priority.
         _reject_conflicting_options(
             has_deduplication_id=start_options.deduplication_id is not None,
             has_delay=start_options.delay_until_epoch_ms is not None,
             has_priority=start_options.priority is not None,
-            has_partition_key=start_options.queue_partition_key is not None,
             has_return_existing=start_options.duplication_policy == "return-existing",
             has_reject_reuse_policy=pinned_reuse_policy == "reject",
         )
@@ -305,7 +347,23 @@ class Debouncer(Generic[P, R]):
                 f"Invalid workflow name provided to debouncer: {self.options['workflow_name']}"
             )
 
-        deduplication_id = f"{self.options['workflow_name']}-{debounce_key}"
+        # Where the workflow runs: the ambient partition key, and the instance or object passed first.
+        fi = get_func_info(func)
+        object_name, object_id = get_object_identity(fi, args)
+        class_name = get_dbos_class_name(fi, func, args)
+        identity: DebounceIdentity = {
+            "queue_partition_key": start_options.queue_partition_key,
+            "config_name": get_config_name(fi, func, args),
+            "object_name": object_name,
+            "object_id": object_id,
+        }
+        # Mirrors which workflows the initial enqueue stores without their first argument.
+        skip_target = (class_name is not None and class_name != "") or (
+            object_name is not None
+        )
+        deduplication_id = debounce_deduplication_id(
+            self.options["workflow_name"], debounce_key, identity
+        )
         timeout_sec = self.options["debounce_timeout_sec"]
         # One owner for the whole operation: the bounce scope, the conflict check, and the fresh enqueue must agree.
         target_app = (
@@ -335,6 +393,8 @@ class Debouncer(Generic[P, R]):
                             debounce_period_sec,
                             args,
                             kwargs,
+                            identity,
+                            stored_args_skip_target=skip_target,
                             application_name=target_app,
                             conn=c,
                         ),
@@ -348,6 +408,8 @@ class Debouncer(Generic[P, R]):
                     debounce_period_sec,
                     args,
                     kwargs,
+                    identity,
+                    stored_args_skip_target=skip_target,
                     application_name=target_app,
                 )
             action = _classify_bounce(result, self.options["workflow_name"], target_app)
@@ -431,14 +493,12 @@ class DebouncerClient:
     def debounce(
         self, debounce_key: str, debounce_period_sec: float, *args: Any, **kwargs: Any
     ) -> "WorkflowHandle[R]":
-        # The workflow options must not set a deduplication_id, duplication policy, reject reuse policy, delay, priority, or partition key.
+        # The workflow options must not set a deduplication_id, duplication policy, reject reuse policy, delay, or priority.
         _reject_conflicting_options(
             has_deduplication_id=self.workflow_options.get("deduplication_id")
             is not None,
             has_delay=self.workflow_options.get("delay_seconds") is not None,
             has_priority=self.workflow_options.get("priority") is not None,
-            has_partition_key=self.workflow_options.get("queue_partition_key")
-            is not None,
             has_return_existing=self.workflow_options.get("duplication_policy")
             == "return-existing",
             has_reject_reuse_policy=self.workflow_options.get(
@@ -451,7 +511,25 @@ class DebouncerClient:
         queue_name = (
             self.debouncer_options["queue_name"] or self.workflow_options["queue_name"]
         )
-        deduplication_id = f"{self.debouncer_options['workflow_name']}-{debounce_key}"
+        validate_object_options(
+            self.workflow_options.get("object_name"),
+            self.workflow_options.get("object_id"),
+            self.workflow_options.get("class_name"),
+            self.workflow_options.get("instance_name"),
+        )
+        identity: DebounceIdentity = {
+            "queue_partition_key": self.workflow_options.get("queue_partition_key"),
+            "config_name": self.workflow_options.get("instance_name"),
+            "object_name": self.workflow_options.get("object_name"),
+            "object_id": self.workflow_options.get("object_id"),
+        }
+        # A queue this database does not know is left to the enqueue, as before.
+        _refuse_partitioned_queue_without_key(
+            self.client._sys_db.get_queue(queue_name), identity
+        )
+        deduplication_id = debounce_deduplication_id(
+            self.debouncer_options["workflow_name"], debounce_key, identity
+        )
         timeout_sec = self.debouncer_options["debounce_timeout_sec"]
         # Same one-owner rule as Debouncer.debounce; the debouncer's target wins, then the workflow options', then the client's identity.
         target_app = self.debouncer_options["application_name"]
@@ -475,6 +553,7 @@ class DebouncerClient:
                 inputs=inputs,
                 serialization=serialization,
                 application_name=target_app,
+                identity=identity,
             )
             action = _classify_bounce(
                 result,
