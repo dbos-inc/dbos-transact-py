@@ -3686,7 +3686,7 @@ class SystemDatabase(ABC):
                 query = query.where(
                     self.tables.workflow_status.c.parent_workflow_id.is_(None)
                 )
-        if limit:
+        if limit is not None:
             query = query.limit(limit)
         if offset:
             query = query.offset(offset)
