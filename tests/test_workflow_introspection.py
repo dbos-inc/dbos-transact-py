@@ -252,6 +252,22 @@ def test_list_workflow_prefix(dbos: DBOS) -> None:
     assert len(output) == 0
 
 
+def test_list_workflow_prefix_case_sensitive(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def simple_workflow() -> None:
+        return
+
+    with SetWorkflowID("Batch-1"):
+        simple_workflow()
+    with SetWorkflowID("batch-2"):
+        simple_workflow()
+
+    output = DBOS.list_workflows(workflow_id_prefix="Batch-")
+    assert [w.workflow_id for w in output] == ["Batch-1"]
+    output = DBOS.list_workflows(workflow_id_prefix="batch-")
+    assert [w.workflow_id for w in output] == ["batch-2"]
+
+
 def test_list_workflow_completed_at(
     dbos: DBOS, skip_with_sqlite_imprecise_time: None
 ) -> None:

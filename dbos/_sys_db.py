@@ -1255,6 +1255,13 @@ class SystemDatabase(ABC):
         """Extra (column, expression) pairs for an INSERT ... SELECT of this workflow's rows."""
         return []
 
+    def _prefix_match(self, column: Any, prefix: str) -> Any:
+        # SQLite's LIKE is case-insensitive for ASCII, so use instr() there to keep
+        # prefix matching case-sensitive, as it is on Postgres.
+        if self._is_sqlite:
+            return sa.func.instr(column, prefix) == 1
+        return column.startswith(prefix, autoescape=True)
+
     def _execute_prepared(
         self,
         conn: Union[sa.Connection, Session],
@@ -3650,8 +3657,8 @@ class SystemDatabase(ABC):
             query = query.where(
                 sa.or_(
                     *[
-                        self.tables.workflow_status.c.workflow_uuid.startswith(
-                            p, autoescape=True
+                        self._prefix_match(
+                            self.tables.workflow_status.c.workflow_uuid, p
                         )
                         for p in prefix_list
                     ]
@@ -7484,7 +7491,9 @@ class SystemDatabase(ABC):
                 query = query.where(
                     sa.or_(
                         *(
-                            self.tables.workflow_schedules.c.schedule_name.startswith(p)
+                            self._prefix_match(
+                                self.tables.workflow_schedules.c.schedule_name, p
+                            )
                             for p in prefixes
                         )
                     )
