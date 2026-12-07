@@ -25,6 +25,7 @@ from typing import (
     TypedDict,
     cast,
 )
+from unittest.mock import MagicMock, call
 
 import psycopg
 import pytest
@@ -2678,3 +2679,55 @@ async def test_client_sync_methods_warn_on_an_event_loop(
         "Use 'DBOSClient.list_workflows_async' instead.",
         "Use 'DBOSClient.delete_workflows_async' instead.",
     ]
+
+
+@pytest.mark.asyncio
+async def test_client_retrieve_workflow_not_yet_created(
+    dbos: DBOS, client: DBOSClient
+) -> None:
+    @DBOS.workflow()
+    def echo_workflow(x: str) -> str:
+        return x
+
+    wfid = str(uuid.uuid4())
+    with pytest.raises(DBOSNonExistentWorkflowError):
+        client.retrieve_workflow(wfid)
+    with pytest.raises(DBOSNonExistentWorkflowError):
+        await client.retrieve_workflow_async(wfid)
+
+    handle: WorkflowHandle[str] = client.retrieve_workflow(
+        wfid, existing_workflow=False
+    )
+    async_handle: WorkflowHandleAsync[str] = await client.retrieve_workflow_async(
+        wfid, existing_workflow=False
+    )
+    assert handle.get_workflow_id() == wfid
+    assert async_handle.get_workflow_id() == wfid
+
+    waiter = asyncio.create_task(async_handle.get_result(polling_interval_sec=0.01))
+    await asyncio.sleep(0.1)
+    assert not waiter.done()
+
+    with SetWorkflowID(wfid):
+        await asyncio.to_thread(echo_workflow, "hello")
+
+    assert await asyncio.wait_for(waiter, timeout=10) == "hello"
+    assert await asyncio.to_thread(handle.get_result) == "hello"
+
+
+@pytest.mark.asyncio
+async def test_conductor_client_retrieve_workflow_not_yet_created(
+    client: DBOSClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conductor = MagicMock()
+    monkeypatch.setattr(client, "_conductor", conductor)
+
+    client.retrieve_workflow("missing", existing_workflow=False)
+    await client.retrieve_workflow_async("missing", existing_workflow=False)
+
+    assert conductor.workflow_handle.call_args_list == [
+        call("missing", shard_key=None, is_async=False),
+        call("missing", shard_key=None, is_async=True),
+    ]
+    conductor.retrieve_workflow.assert_not_called()
+    monkeypatch.undo()
