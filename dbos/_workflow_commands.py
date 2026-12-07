@@ -16,7 +16,7 @@ from typing import (
 from dbos._context import DBOSContext, take_assigned_workflow_id
 from dbos._datasource import AsyncSQLAlchemyDatasource, SQLAlchemyDatasource
 from dbos._error import DBOSException
-from dbos._utils import GlobalParams, generate_uuid
+from dbos._utils import GlobalParams, duration_to_ms, generate_uuid
 
 from ._sys_db import (
     SystemDatabase,
@@ -71,7 +71,7 @@ def fork_workflow(
             f"Invalid workflow timeout {timeout_seconds}. Timeouts must be positive."
         )
     workflow_timeout_ms = (
-        int(timeout_seconds * 1000) if timeout_seconds is not None else None
+        duration_to_ms(timeout_seconds) if timeout_seconds is not None else None
     )
 
     if forked_workflow_id is None:
