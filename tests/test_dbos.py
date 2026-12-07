@@ -2745,10 +2745,16 @@ def test_sweeps_never_fire_early(dbos: DBOS, monkeypatch: pytest.MonkeyPatch) ->
         )
 
     def statuses_at(now_ms: float) -> List[Optional[str]]:
-        clock = {**vars(time), "time": lambda: now_ms / 1000}
-        monkeypatch.setattr("dbos._sys_db.time", types.SimpleNamespace(**clock))
-        dbos._sys_db.transition_delayed_workflows()
-        dbos._sys_db.cancel_timed_out_workflows(10)
+        clock = types.SimpleNamespace(**{**vars(time), "time": lambda: now_ms / 1000})
+        sys_db = dbos._sys_db
+        # Sharding overrides a sweep in a module with its own clock.
+        for sweep in (
+            sys_db.transition_delayed_workflows,
+            sys_db.cancel_timed_out_workflows,
+        ):
+            monkeypatch.setattr(sys.modules[sweep.__module__], "time", clock)
+        sys_db.transition_delayed_workflows()
+        sys_db.cancel_timed_out_workflows(10)
         rows = [
             dbos._sys_db.get_workflow_status(id) for id in (delayed_id, timed_out_id)
         ]
@@ -2774,10 +2780,11 @@ def test_timeouts_round_up(dbos: DBOS, client: DBOSClient) -> None:
     for seconds, expected in [(1.001, 1001), (1.1, 1100), (0.0005, 1), (2, 2000)]:
         assert duration_to_ms(seconds) == expected
 
-    with SetWorkflowTimeout(1.001):
+    # Also just under a whole millisecond, but long enough not to time out.
+    with SetWorkflowTimeout(32.001):
         handle = DBOS.start_workflow(noop_workflow)
     handle.get_result()
-    assert handle.get_status().workflow_timeout_ms == 1001
+    assert handle.get_status().workflow_timeout_ms == 32001
 
     enqueued: WorkflowHandle[None] = client.enqueue(
         {
