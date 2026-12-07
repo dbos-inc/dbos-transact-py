@@ -1,9 +1,11 @@
+import pickle
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Optional
 
 import pytest
+import sqlalchemy as sa
 
 from dbos import (
     DBOS,
@@ -14,7 +16,11 @@ from dbos import (
     SetWorkflowID,
     WorkflowHandle,
 )
-from dbos._error import DBOSException
+from dbos._error import (
+    DBOSException,
+    DBOSNonExistentWorkflowError,
+    DBOSNonExistentWorkflowsError,
+)
 from tests.conftest import using_sqlite
 
 
@@ -369,6 +375,32 @@ def test_update_workflow_attributes_validation(dbos: DBOS) -> None:
         DBOS.update_workflow_attributes(wfid, {"obj": object()})
     with pytest.raises(DBOSException, match="Cannot merge None"):
         DBOS.update_workflow_attributes(wfid, None, merge=True)
+    with pytest.raises(ValueError, match="requires merge=True"):
+        dbos._sys_db.update_workflow_attributes(wfid, {}, remove=["a"])
+
+
+def test_update_workflow_attributes_of_missing_workflow(
+    dbos: DBOS, client: DBOSClient
+) -> None:
+    missing = str(uuid.uuid4())
+    with pytest.raises(DBOSNonExistentWorkflowError, match=missing):
+        DBOS.update_workflow_attributes(missing, {"a": 1})
+    with pytest.raises(DBOSNonExistentWorkflowError, match=missing):
+        DBOS.update_workflow_attributes(missing, {"a": 1}, merge=True)
+    with pytest.raises(DBOSNonExistentWorkflowError, match=missing):
+        client.update_workflow_attributes(missing, None)
+    assert DBOS.list_workflows(workflow_ids=[missing]) == []
+
+
+@pytest.mark.asyncio
+async def test_update_workflow_attributes_async_of_missing_workflow(
+    dbos: DBOS, client: DBOSClient
+) -> None:
+    missing = str(uuid.uuid4())
+    with pytest.raises(DBOSNonExistentWorkflowError, match=missing):
+        await DBOS.update_workflow_attributes_async(missing, None)
+    with pytest.raises(DBOSNonExistentWorkflowError, match=missing):
+        await client.update_workflow_attributes_async(missing, {"a": 1}, merge=True)
 
 
 def test_update_workflow_attributes_merge_many_keys(dbos: DBOS) -> None:
@@ -430,6 +462,271 @@ def test_update_workflow_attributes_after_rewind(dbos: DBOS) -> None:
         "rewind_1": True,
         "rewind_2": True,
     }
+
+
+def update_attributes(
+    dbos: DBOS,
+    workflow_ids: list[str],
+    set_attributes: dict[str, Any],
+    remove_keys: list[str],
+) -> None:
+    dbos._sys_db.update_workflow_attributes(
+        workflow_ids, set_attributes, merge=True, remove=remove_keys
+    )
+
+
+def test_attribute_update_sets_and_removes_keys(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes(
+        {"customer": "acme", "stale": 1, "nested": {"old": 1}, "dbos.reserved": "kept"}
+    ):
+        first = DBOS.start_workflow(noop_workflow)
+    with SetWorkflowAttributes({"stale": 2, "region": "eu"}):
+        second = DBOS.start_workflow(noop_workflow)
+    untouched = DBOS.start_workflow(noop_workflow)
+    for handle in (first, second, untouched):
+        handle.get_result()
+
+    # A duplicate ID counts once, and removing a key a workflow lacks is no error.
+    update_attributes(
+        dbos,
+        [first.workflow_id, second.workflow_id, first.workflow_id],
+        {"nested": {"new": 2}, "nullable": None},
+        ["stale", "absent"],
+    )
+    assert first.get_status().attributes == {
+        "customer": "acme",
+        "nested": {"new": 2},
+        "nullable": None,
+        "dbos.reserved": "kept",
+    }
+    assert second.get_status().attributes == {
+        "region": "eu",
+        "nested": {"new": 2},
+        "nullable": None,
+    }
+    assert untouched.get_status().attributes is None
+
+    update_attributes(dbos, [second.workflow_id], {}, ["region", "nested", "nullable"])
+    assert second.get_status().attributes == {}
+
+
+def test_attribute_update_refuses_missing_workflows(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes({"customer": "acme"}):
+        handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+
+    # An ID may hold the separator the message joins IDs with.
+    missing = [f"missing, {uuid.uuid4()}", str(uuid.uuid4())]
+    with pytest.raises(DBOSNonExistentWorkflowsError) as raised:
+        update_attributes(
+            dbos,
+            [missing[0], handle.workflow_id, missing[1], missing[0]],
+            {"tier": 1},
+            ["customer"],
+        )
+    assert raised.value.missing_workflow_ids == missing
+    assert pickle.loads(pickle.dumps(raised.value)).missing_workflow_ids == missing
+    assert handle.get_status().attributes == {"customer": "acme"}
+
+
+def test_attribute_update_refuses_setting_and_removing_a_key(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes({"customer": "acme"}):
+        handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+
+    with pytest.raises(ValueError, match="customer"):
+        update_attributes(
+            dbos, [handle.workflow_id], {"customer": "bigco", "tier": 1}, ["customer"]
+        )
+    assert handle.get_status().attributes == {"customer": "acme"}
+
+
+@pytest.mark.parametrize(
+    "key",
+    ['a"b', "é", "a\\b", "", "a.b", "a[0]", "$", "a'b", "日本", "😀", "a\nb", "dbos.x"],
+)
+def test_attribute_update_any_key(dbos: DBOS, key: str) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes({"keep": True}):
+        handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+
+    def update(set_attributes: dict[str, Any], remove_keys: list[str]) -> Any:
+        update_attributes(dbos, [handle.workflow_id], set_attributes, remove_keys)
+        return handle.get_status().attributes
+
+    assert update({key: 1}, []) == {"keep": True, key: 1}
+    assert update({key: 2}, []) == {"keep": True, key: 2}
+    assert update({"other": 3}, ["absent"]) == {"keep": True, key: 2, "other": 3}
+    assert update({}, [key]) == {"keep": True, "other": 3}
+
+
+def test_attribute_update_preserves_values(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    values = {
+        "null": None,
+        "true": True,
+        "false": False,
+        "integer": 2**70 + 1,
+        "float": 0.1 + 0.2,
+        "whole float": 1.0,
+        "text": 'it\'s "quoted" \\ é\n',
+        "json text": '{"a": 1}',
+        "list": [1, "two", None, True, {"a": 0.1 + 0.2}],
+        "object": {"a": {"b": None}, 'c"d': [False]},
+        "empty list": [],
+        "empty object": {},
+    }
+    with SetWorkflowAttributes(values):
+        kept = DBOS.start_workflow(noop_workflow)
+    written = DBOS.start_workflow(noop_workflow)
+    kept.get_result()
+    written.get_result()
+
+    update_attributes(dbos, [kept.workflow_id], {"new": 1}, ["absent"])
+    update_attributes(dbos, [written.workflow_id], values, [])
+
+    # repr tells True from 1 and 1 from 1.0, which compare equal.
+    def typed(attributes: Any) -> dict[str, str]:
+        return {key: repr(value) for key, value in attributes.items()}
+
+    assert typed(written.get_status().attributes) == typed(values)
+    assert typed(kept.get_status().attributes) == typed({**values, "new": 1})
+
+
+def store_attributes(dbos: DBOS, workflow_id: str, stored: Optional[str]) -> None:
+    """Store attributes the API would refuse or write differently."""
+    column_type = "TEXT" if using_sqlite() else "JSONB"
+    table = dbos._sys_db.tables.workflow_status
+    value = sa.text(f"CAST(:stored AS {column_type})").bindparams(stored=stored)
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(table)
+            .where(table.c.workflow_uuid == workflow_id)
+            .values(attributes=value)
+        )
+
+
+@pytest.mark.parametrize("stored", [None, "null", "[1, 2]", '"text"', "3", "true"])
+def test_attribute_update_of_non_object_attributes(
+    dbos: DBOS, stored: Optional[str]
+) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+
+    store_attributes(dbos, handle.workflow_id, stored)
+    update_attributes(dbos, [handle.workflow_id], {"a": 1}, ["b"])
+    assert handle.get_status().attributes == {"a": 1}
+
+    store_attributes(dbos, handle.workflow_id, stored)
+    update_attributes(dbos, [handle.workflow_id], {}, ["b"])
+    assert handle.get_status().attributes == {}
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        '{"\\u00e9": 1, "a\\/b": 2, "keep": 3}',
+        '{ "é" : 1 , "a/b" : 2 , "keep" : 3 }\n',
+    ],
+)
+def test_attribute_update_of_stored_json_text(dbos: DBOS, stored: str) -> None:
+    """Another writer may escape and space the stored JSON differently."""
+    if not using_sqlite():
+        pytest.skip("Postgres stores JSONB, not text")
+
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+    store_attributes(dbos, handle.workflow_id, stored)
+
+    update_attributes(dbos, [handle.workflow_id], {"é": "new"}, ["a/b"])
+    status = DBOS.list_workflows(workflow_ids=[handle.workflow_id])[0]
+    assert status.attributes == {"é": "new", "keep": 3}
+
+
+def test_attribute_update_keeps_a_lone_surrogate(dbos: DBOS) -> None:
+    if not using_sqlite():
+        pytest.skip("JSONB can't store a lone surrogate")
+
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes({"text": "\ud800"}):
+        handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+
+    update_attributes(dbos, [handle.workflow_id], {"new": 1}, [])
+    assert handle.get_status().attributes == {"text": "\ud800", "new": 1}
+
+
+def test_attribute_update_list_filter(dbos: DBOS, skip_with_sqlite: None) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes({"stale": True}):
+        handles = [DBOS.start_workflow(noop_workflow) for _ in range(3)]
+    for handle in handles:
+        handle.get_result()
+    ids = [handle.workflow_id for handle in handles]
+
+    def matched_ids(attributes: dict[str, Any]) -> set[str]:
+        return {s.workflow_id for s in DBOS.list_workflows(attributes=attributes)}
+
+    update_attributes(dbos, ids[:2], {"ticket": "INC-412", "note": None}, ["stale"])
+    assert matched_ids({"ticket": "INC-412"}) == set(ids[:2])
+    assert matched_ids({"note": None}) == set(ids[:2])
+    assert matched_ids({"stale": True}) == {ids[2]}
+
+
+def test_attribute_update_concurrently(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    with SetWorkflowAttributes({f"old{i}": i for i in range(8)}):
+        handles = [DBOS.start_workflow(noop_workflow) for _ in range(2)]
+    for handle in handles:
+        handle.get_result()
+    ids = [handle.workflow_id for handle in handles]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(
+            pool.map(
+                lambda i: update_attributes(dbos, ids, {f"new{i}": i}, [f"old{i}"]),
+                range(8),
+            )
+        )
+
+    for handle in handles:
+        assert handle.get_status().attributes == {f"new{i}": i for i in range(8)}
 
 
 def test_update_workflow_attributes_in_workflow(dbos: DBOS) -> None:

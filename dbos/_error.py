@@ -171,6 +171,17 @@ class DBOSNonExistentWorkflowError(DBOSException):
         return (self.__class__, (self.destination, self.destination_id))
 
 
+class DBOSNonExistentWorkflowsError(DBOSNonExistentWorkflowError):
+    """Exception raised when a batch refuses because some of its workflows do not exist."""
+
+    def __init__(self, missing_workflow_ids: Sequence[str]):
+        self.missing_workflow_ids = list(missing_workflow_ids)
+        super().__init__("target", ", ".join(self.missing_workflow_ids))
+
+    def __reduce__(self) -> Any:
+        return (self.__class__, (self.missing_workflow_ids,))
+
+
 class DBOSStreamTimeoutError(DBOSException):
     """Exception raised when no value arrives on a stream within its timeout."""
 
