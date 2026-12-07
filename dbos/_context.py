@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from dbos._utils import GlobalParams, generate_uuid
+from dbos._utils import GlobalParams, duration_to_ms, generate_uuid
 
 from ._error import DBOSException, DBOSWorkflowSuspendedError
 from ._logger import dbos_logger
@@ -726,7 +726,7 @@ class SetWorkflowTimeout(_WorkflowStartOptionsBlock):
             )
         super().__init__()
         self.workflow_timeout_ms = (
-            int(workflow_timeout_sec * 1000)
+            duration_to_ms(workflow_timeout_sec)
             if workflow_timeout_sec is not None
             else None
         )

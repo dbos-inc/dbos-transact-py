@@ -182,6 +182,8 @@ def test_list_workflow_limit(dbos: DBOS) -> None:
     for i, output in enumerate(outputs):
         assert output.workflow_id == str(num_workflows - i - 1)
 
+    assert DBOS.list_workflows(limit=0) == []
+
     # Test LIMIT 2 returns the first two
     outputs = DBOS.list_workflows(limit=2)
     assert len(outputs) == 2

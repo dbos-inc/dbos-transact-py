@@ -1,5 +1,6 @@
 import asyncio
 import importlib.metadata
+import math
 import os
 import sys
 import threading
@@ -12,6 +13,11 @@ from sqlalchemy.dialects.postgresql.base import PGDialect
 from sqlalchemy.exc import DBAPIError
 
 INTERNAL_QUEUE_NAME = "_dbos_internal_queue"
+
+
+def duration_to_ms(seconds: float) -> int:
+    """Round a duration up to whole milliseconds, ignoring float noise."""
+    return math.ceil(round(seconds * 1000, 6))
 
 
 def sqlite_has_subsec() -> bool:

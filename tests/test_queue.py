@@ -1804,6 +1804,73 @@ def test_dequeue_saturates_overflowing_timeout(
     assert deadlines[3] == maximum - 10000
 
 
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_dequeue_timeout_starts_at_claim(
+    dbos: DBOS,
+    partitioned: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sharding: None,
+) -> None:
+    """Time a dequeue spends before claiming a workflow does not count against its timeout."""
+
+    @DBOS.workflow()
+    def noop() -> None:
+        pass
+
+    queue_name = f"claim-time-{uuid.uuid4()}"
+    queue = unpolled_queue(
+        queue_name, **({"partition_concurrency": 1} if partitioned else {})
+    )
+    wfid = f"{queue_name}-wf"
+    row = prepare_enqueued_workflow(
+        dbos,
+        noop,
+        (),
+        {},
+        queue_name=queue_name,
+        workflow_id=wfid,
+        queue_partition_key="p" if partitioned else None,
+    )
+    row["workflow_timeout_ms"] = 5000
+    dbos._sys_db.init_workflows([row])
+
+    # A fake clock that jumps ten seconds between this thread's select and its claim.
+    start = now = 4_000_000_000
+    clock = {**vars(time), "time": lambda: now}
+    monkeypatch.setattr("dbos._sys_db.time", types.SimpleNamespace(**clock))
+    test_thread = threading.current_thread()
+
+    def advance_clock() -> None:
+        nonlocal now
+        if threading.current_thread() is test_thread:
+            now = start + 10
+
+    DebugTriggers.set_debug_trigger(
+        (
+            DebugTriggers.DEBUG_TRIGGER_PARTITIONED_DEQUEUE_AFTER_CANDIDATES
+            if partitioned
+            else DebugTriggers.DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT
+        ),
+        DebugAction(callback=advance_clock),
+    )
+    try:
+        if partitioned:
+            claimed = dbos._sys_db.start_queued_partitioned_workflows(
+                queue, GlobalParams.executor_id, GlobalParams.app_version
+            )
+        else:
+            claimed, _ = dbos._sys_db.start_queued_workflows(
+                queue, GlobalParams.executor_id, GlobalParams.app_version, None
+            )
+    finally:
+        DebugTriggers.clear_debug_triggers()
+
+    assert claimed == [wfid]
+    status = dbos._sys_db.get_workflow_status(wfid)
+    assert status is not None
+    assert status["workflow_deadline_epoch_ms"] == (start + 10) * 1000 + 5000
+
+
 def test_timeout_queue(dbos: DBOS) -> None:
     @DBOS.workflow()
     def blocking_workflow() -> None:

@@ -1,4 +1,6 @@
 import threading
+import time
+import types
 import uuid
 from typing import Any
 
@@ -934,6 +936,23 @@ def test_debounce_targets_another_application(dbos: DBOS, config: Any) -> None:
         DBOS.cancel_workflow(first.workflow_id)
     finally:
         client.destroy()
+
+
+def test_debounce_delay_truncated_once(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @DBOS.workflow()
+    def workflow() -> None:
+        pass
+
+    # Far ahead of the real clock, so the workflow stays DELAYED.
+    start_ms = 4_000_000_000_000
+    clock = {**vars(time), "time": lambda: (start_ms + 0.9) / 1000}
+    monkeypatch.setattr("dbos._debouncer.time", types.SimpleNamespace(**clock))
+
+    # 0.9 ms + 1.9 ms is 2.8 ms; truncating each first would give 1 ms.
+    handle = Debouncer.create(workflow).debounce("key", 0.0019)
+    assert handle.get_status().delay_until_epoch_ms == start_ms + 2
 
 
 def test_debounce_bounce_atomic_with_checkpoint(
