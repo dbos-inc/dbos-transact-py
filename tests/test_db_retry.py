@@ -15,6 +15,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from dbos._logger import dbos_logger
 from dbos._serialization import DefaultSerializer
 from dbos._sys_db import OperationResultInternal, SystemDatabase, db_retry
+from dbos._utils import retriable_postgres_exception
 
 _POOL_EXHAUSTED = "Database connection pool exhausted:"
 _CONNECTION_FAILED = "Database connection failed:"
@@ -246,6 +247,19 @@ def test_db_retry_reruns_cockroach_serialization_failures(
         with pytest.raises(DBAPIError):
             conflicted()
         assert calls == 1
+
+
+@pytest.mark.parametrize("attr", ["sqlstate", "pgcode"])
+@pytest.mark.parametrize("code", ["08P01", "53200", "57P01", "40P01"])
+def test_other_drivers_errors_are_retriable_only_if_disconnected(
+    attr: str, code: str
+) -> None:
+    """CockroachDB, through psycopg2, reports a message over its size limit as 08P01 and a
+    query over its memory budget as 53200, which would be retried forever."""
+    orig = _DriverError(attr, code)
+    assert not retriable_postgres_exception(DBAPIError("SELECT 1", {}, orig))
+    lost = DBAPIError("SELECT 1", {}, orig, connection_invalidated=True)
+    assert retriable_postgres_exception(lost)
 
 
 def _upsert_queue(database: SystemDatabase, name: str) -> bool:

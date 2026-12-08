@@ -222,8 +222,14 @@ def retriable_postgres_exception(e: Exception) -> bool:
         return False
     if e.connection_invalidated:
         return True
-    # By name, as every driver has its own classes. Only client-side failures go by class
-    # and text: they carry no SQLSTATE, and a server's message can quote program data.
+    pgcode = sqlstate(e.orig) or ""
+    # The server ended a session left idle in a transaction; the transaction rolled back, so rerun it.
+    if pgcode == "25P03":
+        return True
+    # Through any other driver, these codes may be permanent: CockroachDB's 08P01 is an oversized message.
+    if type(e.orig).__module__.partition(".")[0] not in ("psycopg", "pg8000"):
+        return False
+    # Only client-side failures go by class and text, as a server's message can quote program data.
     class_names = {c.__name__ for c in type(e.orig).__mro__}
     if "OperationalError" in class_names:
         # Failure to establish connection
@@ -235,15 +241,12 @@ def retriable_postgres_exception(e: Exception) -> bool:
         # Connection timeout
         if "ConnectionTimeout" in class_names:
             return True
-    pgcode = sqlstate(e.orig) or ""
     # Query canceled (a statement timeout or an explicit cancel); retrying would undo it
     if pgcode == "57014":
         return False
     return (
-        # The server ended a session left idle in a transaction; the transaction rolled back, so rerun it.
-        pgcode == "25P03"
         # Deadlock detected; the transaction rolled back, so rerun it
-        or pgcode == "40P01"
+        pgcode == "40P01"
         # Insufficient resources
         or pgcode.startswith("53")
         # Connection exception
