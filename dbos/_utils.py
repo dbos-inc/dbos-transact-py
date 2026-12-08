@@ -239,6 +239,9 @@ def retriable_postgres_exception(e: Exception) -> bool:
     # Query canceled (a statement timeout or an explicit cancel); retrying would undo it
     if pgcode == "57014":
         return False
+    # Protocol violation, such as the wrong number of parameters, which retrying would repeat
+    if pgcode == "08P01":
+        return False
     return (
         # The server ended a session left idle in a transaction; the transaction rolled back, so rerun it.
         pgcode == "25P03"

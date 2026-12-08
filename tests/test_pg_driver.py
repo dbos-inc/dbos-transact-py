@@ -13,12 +13,14 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator, List, Set, Tuple, cast
+from typing import Any, Callable, Dict, Generator, Iterator, List, Set, Tuple, cast
 
 import pg8000
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event as sa_event
 from sqlalchemy.exc import DBAPIError, OperationalError, StatementError
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID, SQLAlchemyDatasource
@@ -102,6 +104,7 @@ def test_pg8000_rejects_sslmode() -> None:
         ("53300", True),
         ("57P01", True),
         ("57014", False),
+        ("08P01", False),
         ("40001", False),
         ("23505", False),
     ],
@@ -207,6 +210,19 @@ def test_pg8000_connect_failures_are_retriable(mode: str) -> None:
                 engine.connect()
             assert retriable_postgres_exception(raised.value)
             assert time.monotonic() - started < 10
+        engine.dispose()
+
+
+@pytest.mark.parametrize("connect_args", [{}, {"connect_timeout": 0}])
+def test_pg8000_connecting_always_times_out(
+    connect_args: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("dbos._pg_driver.PG8000_CONNECT_TIMEOUT_SEC", 1.0)
+    with _broken_server("hang") as port:
+        url = sa.make_url(f"{PG8000}://u:p@127.0.0.1:{port}/d")
+        engine = create_postgres_engine(url, connect_args=connect_args)
+        with pytest.raises(OperationalError, match="connection failed"):
+            engine.connect()
         engine.dispose()
 
 
@@ -438,16 +454,22 @@ def test_pg8000_bad_values_do_not_mix_up_replies(
                 query = sa.text("SELECT CAST(:i AS INT)")
                 assert c.execute(query, {"i": i}).scalars().all() == [i]
 
+    def undecodable(value: str) -> None:
+        raise ValueError(value)
+
     check()
     # A parameter that cannot be encoded, and a row that cannot be decoded.
     for statement, params, error in (
         ("SELECT CAST(:v AS TEXT)", {"v": "\ud83d"}, UnicodeEncodeError),
-        ("SELECT TIME '24:00'", {}, ValueError),
+        ("SELECT TIME '12:00'", {}, ValueError),
     ):
         # Its own error, which is not retried.
         with pytest.raises(error):
             with pg8000_engine.connect() as c:
                 c.execution_options(isolation_level=isolation)
+                dbapi_conn = cast(Any, c.connection.dbapi_connection)
+                # The type's OID.
+                dbapi_conn.register_in_adapter(1083, undecodable)
                 c.execute(sa.text(statement), params)
         check()
 
@@ -499,6 +521,24 @@ def test_pg8000_lost_connections_are_closed_quietly(
     assert [r for r in caplog.records if r.name.startswith("sqlalchemy.pool")] == []
 
 
+def test_pg8000_server_errors_are_not_disconnects(pg8000_engine: sa.Engine) -> None:
+    """Whatever they quote, or they would be retried forever."""
+    quoting = "DO $$ BEGIN RAISE 'the connection is closed, network error'; END $$"
+    for statement, params, message in (
+        (quoting, (), "connection is closed"),
+        ("SELECT %s, %s", (1,), "requires 2"),
+    ):
+        with pg8000_engine.connect() as c:
+            pid = c.execute(sa.text("SELECT pg_backend_pid()")).scalar()
+            with pytest.raises(DBAPIError, match=message) as raised:
+                c.exec_driver_sql(statement, params)
+            assert not raised.value.connection_invalidated
+            assert not retriable_postgres_exception(raised.value)
+        # The connection is kept.
+        with pg8000_engine.connect() as c:
+            assert c.execute(sa.text("SELECT pg_backend_pid()")).scalar() == pid
+
+
 def test_pg8000_reports_why_the_server_ended_a_session(
     pg8000_engine: sa.Engine,
 ) -> None:
@@ -545,6 +585,32 @@ def test_pg8000_isolation_levels(pg8000_engine: sa.Engine) -> None:
     with serializable.connect() as c:
         assert level(c) == "serializable"
     serializable.dispose()
+
+
+def test_pg8000_isolation_levels_where_begun_elsewhere(
+    pg8000_engine: sa.Engine,
+) -> None:
+    """SQLAlchemy's own begin comes after a begin listener's queries, and not at all in a
+    two-phase transaction."""
+    query = sa.text("SHOW transaction_isolation")
+    with pg8000_engine.connect() as c:
+        c.execution_options(isolation_level="SERIALIZABLE")
+        transaction = c.begin_twophase()
+        assert c.execute(query).scalar() == "serializable"
+        transaction.rollback()
+
+    def begin(c: sa.Connection) -> None:
+        c.exec_driver_sql("SELECT set_config('dbos.test', 'x', true)")
+
+    sa_event.listen(pg8000_engine, "begin", begin)
+    for isolation in ("SERIALIZABLE", "REPEATABLE READ", "READ COMMITTED"):
+        with pg8000_engine.connect() as c:
+            c.execution_options(isolation_level=isolation)
+            for _ in range(2):
+                assert c.execute(query).scalar() == isolation.lower()
+                c.commit()
+        with pg8000_engine.connect() as c:
+            assert c.execute(query).scalar() == "read committed"
 
 
 def test_pg8000_datasource_replaces_lost_connections(
@@ -659,12 +725,19 @@ def test_pg8000_autocommit_through_a_transaction_pooler(
         engine.dispose()
 
 
+class _Word(str, Enum):
+    NULL = "null"
+    WORD = "word"
+
+
 def test_pg8000_arrays(pg8000_engine: sa.Engine) -> None:
     """pg8000 leaves a "null" string unquoted unless it is in capitals, making it NULL."""
     array = ["null", "Null", "NULL", None, "", "a b", "a,b", 'a"b', "a\\b", "{}", "é"]
     with pg8000_engine.connect() as c:
         unnested = sa.func.unnest(sa.literal(array, sa.ARRAY(sa.Text)))
         assert list(c.execute(sa.select(unnested)).scalars()) == array
+        unnested = sa.func.unnest(sa.literal(list(_Word), sa.ARRAY(sa.Text)))
+        assert list(c.execute(sa.select(unnested)).scalars()) == ["null", "word"]
         for type_, value in (
             (sa.ARRAY(sa.Text, dimensions=2), [["null", "a"], ["b", "c"]]),
             (sa.ARRAY(sa.Integer), [1, None, 2]),

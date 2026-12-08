@@ -29,6 +29,8 @@ PG8000 = "postgresql+pg8000"
 
 # The longest a pg8000 listener waits before reading, in case a notification is already buffered.
 PG8000_LISTEN_WAIT_SEC = 1.0
+# How long pg8000 may take to connect if not told: as long as psycopg, rather than forever.
+PG8000_CONNECT_TIMEOUT_SEC = 130.0
 
 
 def postgres_url(url: Union[str, sa.URL]) -> sa.URL:
@@ -87,6 +89,7 @@ def prepare_engine(engine: sa.Engine) -> sa.Engine:
         dialect.do_ping = _pg8000_ping
         dialect.do_begin = _pg8000_begin
         dialect.do_close = _pg8000_close
+        dialect.is_disconnect = _pg8000_is_disconnect
         dialect.set_isolation_level = _pg8000_set_isolation_level
         dialect.reset_isolation_level = partial(_pg8000_reset_isolation_level, dialect)
         event.listen(engine, "do_connect", _pg8000_connect)
@@ -120,10 +123,12 @@ def _pg8000_connect(
     a retriable OperationalError. pg8000 lets some through as bare OSErrors."""
     # A copy, as some SQLAlchemy versions pass the same dict for every connection.
     params = dict(cparams)
-    # As in psycopg, zero is no timeout.
+    # As in psycopg, zero or less means the default.
     connect_timeout = float(params.pop("connect_timeout", None) or 0)
+    if connect_timeout <= 0:
+        connect_timeout = PG8000_CONNECT_TIMEOUT_SEC
     # pg8000's own timeout bounds every read, so a caller who set it keeps it.
-    bounds_connect = connect_timeout > 0 and "timeout" not in params
+    bounds_connect = "timeout" not in params
     if bounds_connect:
         params["timeout"] = connect_timeout
     dbapi: Any = dialect.loaded_dbapi
@@ -156,7 +161,8 @@ def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
             # The server may have said why it ended the session.
             if isinstance(context.error, DatabaseError):
                 error = context.error.args[0]
-                if error.get("V") == "FATAL":
+                # Poolers may send only S, which Postgres may translate.
+                if error.get("V", error.get("S")) == "FATAL":
                     message = f"{message}: {error.get('M')}"
             raise InterfaceError(message) from e
 
@@ -165,6 +171,18 @@ def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
         _pg8000_execute_unnamed, dbapi_conn, dbapi_conn.execute_unnamed
     )
     dbapi_conn.register_out_adapter(list, _pg8000_array)
+    execute_simple = dbapi_conn.execute_simple
+
+    def execute_simple_at_level(statement: str) -> Any:
+        """Begin pg8000's transactions at the connection's isolation level."""
+        if statement == "begin transaction":
+            level = getattr(dbapi_conn, "_dbos_isolation_level", None)
+            dbapi_conn._dbos_begun_level = level
+            if level is not None:
+                statement = f"{statement} isolation level {level}"
+        return execute_simple(statement)
+
+    dbapi_conn.execute_simple = execute_simple_at_level
 
 
 def _pg8000_close(dbapi_conn: Any) -> None:
@@ -219,10 +237,19 @@ def _pg8000_array(values: List[Any]) -> str:
         if isinstance(value, list):
             return _pg8000_array(value)
         if isinstance(value, str) and value.lower() == "null":
-            return f'"{value}"'
+            return '"' + value + '"'
         return array_out(value)
 
     return "{" + ",".join(element(value) for value in values) + "}"
+
+
+def _pg8000_is_disconnect(error: Any, connection: Any, cursor: Any) -> bool:
+    """Whether an error means the connection is lost. SQLAlchemy goes by any error's text,
+    but a server's, which pg8000 gives as a dict, can quote program data."""
+    message = error.args[0] if error.args else None
+    return isinstance(message, str) and (
+        "network error" in message or "connection is closed" in message
+    )
 
 
 def _pg8000_handle_error(context: Any) -> None:
@@ -238,8 +265,8 @@ def _pg8000_handle_error(context: Any) -> None:
 
 
 def _pg8000_set_isolation_level(dbapi_conn: Any, level: Optional[str]) -> None:
-    """Note the level for _pg8000_begin. SQLAlchemy would send it to the server here, where
-    it handles no errors: a lost connection would leak its place in the pool."""
+    """Note the level to begin transactions at. SQLAlchemy would send it to the server here,
+    where it handles no errors: a lost connection would leak its place in the pool."""
     level = level.replace("_", " ").upper() if level is not None else None
     dbapi_conn.autocommit = level == "AUTOCOMMIT"
     dbapi_conn._dbos_isolation_level = None if level == "AUTOCOMMIT" else level
@@ -251,9 +278,13 @@ def _pg8000_reset_isolation_level(dialect: Any, dbapi_conn: Any) -> None:
 
 
 def _pg8000_begin(dbapi_conn: Any) -> None:
-    """Begin a transaction at the connection's isolation level, if it was given one."""
+    """Set a new transaction's isolation level, if the connection was given one."""
     level = getattr(dbapi_conn, "_dbos_isolation_level", None)
-    if level is not None:
+    # A begin listener may have begun it already, at that level, and run a query, after which it cannot be set.
+    begun = dbapi_conn._in_transaction and (
+        getattr(dbapi_conn, "_dbos_begun_level", None) == level
+    )
+    if level is not None and not begun:
         cursor = dbapi_conn.cursor()
         cursor.execute(f"SET TRANSACTION ISOLATION LEVEL {level}")
         cursor.close()
