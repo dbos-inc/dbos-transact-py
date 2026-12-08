@@ -4,8 +4,6 @@ import os
 import subprocess
 import time
 
-import psycopg
-
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 from typing import Any, Dict, Optional
 
@@ -52,6 +50,9 @@ def start_docker_pg() -> None:
 
 
 def check_db_connectivity(config: Dict[str, Any]) -> Optional[Exception]:
+    # Imported here so the CLI runs without psycopg.
+    import psycopg
+
     conn = None
     try:
         conn = psycopg.connect(

@@ -8,7 +8,7 @@ from typing import Any, List
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 from dbos import DBOS, SendMessage, SetWorkflowID
 from dbos._core import ActiveWorkflowById
@@ -16,7 +16,7 @@ from dbos._debug_trigger import DebugAction, DebugTriggers
 from dbos._error import DBOSAwaitedWorkflowCancelledError, DBOSWorkflowConflictIDError
 from dbos._schemas.system_database import SystemSchema
 from dbos._sys_db import ThreadSafeEventDict
-from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, LoopAwareEvent
+from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, LoopAwareEvent, sqlstate
 from tests.conftest import (
     reexecute_workflow_by_id,
     retry_until_success,
@@ -893,7 +893,7 @@ def _hand_off_during_stream_write(dbos: DBOS, writer: str) -> None:
             # The writer already holds its row at offset 0: it inserts before it takes the lock.
             with engine.connect() as probe:
                 probe.execute(sa.text("SET lock_timeout = '200ms'"))
-                with pytest.raises(OperationalError) as timed_out:
+                with pytest.raises(DBAPIError) as timed_out:
                     probe.execute(
                         sa.insert(SystemSchema.streams).values(
                             workflow_uuid=wfid,
@@ -903,7 +903,7 @@ def _hand_off_during_stream_write(dbos: DBOS, writer: str) -> None:
                             function_id=999,
                         )
                     )
-                assert getattr(timed_out.value.orig, "sqlstate", None) == "55P03"
+                assert sqlstate(timed_out.value.orig) == "55P03"
                 probe.rollback()
             # The hand-off commits while the writer waits, so the lock it then gets shows a new owner.
             holder.execute(

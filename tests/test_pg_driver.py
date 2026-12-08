@@ -1,0 +1,324 @@
+"""pg8000 as the Postgres driver, and dbos without psycopg. These run wherever Postgres does;
+setting DBOS_DATABASE=PG8000 runs the whole suite on pg8000."""
+
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Generator, Iterator, List, cast
+
+import pg8000
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.exc import DBAPIError, OperationalError
+
+from dbos import DBOS, DBOSConfig, SetWorkflowID
+from dbos._error import DBOSInitializationError
+from dbos._pg_driver import (
+    PG8000,
+    PSYCOPG,
+    create_postgres_engine,
+    listen,
+    notifications,
+    postgres_url,
+    prepare_engine,
+)
+from dbos._sys_db_postgres import PostgresSystemDatabase
+from dbos._utils import retriable_postgres_exception, sqlstate
+from tests.conftest import postgres_urls, retry_until_success, wait_for_listener
+
+
+def _pg8000_url() -> sa.URL:
+    return sa.make_url(postgres_urls()[1]).set(drivername=PG8000)
+
+
+@pytest.fixture()
+def pg8000_engine(
+    skip_with_sqlite: None, skip_with_sharding: None, migrated_system_database: None
+) -> Generator[sa.Engine, None, None]:
+    """A pg8000 engine configured as the system database's is, with one connection."""
+    engine = create_postgres_engine(
+        _pg8000_url(),
+        pool_pre_ping=True,
+        pool_size=1,
+        max_overflow=0,
+        connect_args={"connect_timeout": 1},
+    )
+    yield engine
+    engine.dispose()
+
+
+def test_dbos_runs_without_psycopg(tmp_path: Path) -> None:
+    script = os.path.join(os.path.dirname(__file__), "psycopg_absent_script.py")
+    result = subprocess.run(
+        [sys.executable, script, str(tmp_path / "no_psycopg.sqlite")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert "OK" in result.stdout
+
+
+def test_only_pg8000_is_kept_from_a_url() -> None:
+    """Every other driver becomes psycopg, so a URL shared with other tools still works."""
+    assert postgres_url("postgresql+pg8000://u:p@h/d").drivername == PG8000
+    for driver in (
+        "postgres",
+        "postgresql",
+        "postgresql+psycopg",
+        "postgresql+psycopg2",
+        "postgresql+asyncpg",
+    ):
+        url = postgres_url(f"{driver}://u:p@h/d?connect_timeout=5")
+        assert url == sa.make_url(f"{PSYCOPG}://u:p@h/d?connect_timeout=5")
+
+
+def test_pg8000_rejects_sslmode() -> None:
+    with pytest.raises(DBOSInitializationError, match="ssl_context"):
+        create_postgres_engine(sa.make_url(f"{PG8000}://u:p@h/d?sslmode=require"))
+    with pytest.raises(DBOSInitializationError, match="ssl_context"):
+        create_postgres_engine(
+            sa.make_url(f"{PG8000}://u:p@h/d"), connect_args={"sslmode": "require"}
+        )
+
+
+@pytest.mark.parametrize(
+    "code,retriable",
+    [
+        ("08006", True),
+        ("25P03", True),
+        ("40P01", True),
+        ("53300", True),
+        ("57P01", True),
+        ("57014", False),
+        ("40001", False),
+        ("23505", False),
+    ],
+)
+def test_pg8000_server_errors_are_classified_by_sqlstate(
+    code: str, retriable: bool
+) -> None:
+    # The message must not matter: it can quote program data.
+    orig = pg8000.ProgrammingError({"C": code, "M": "connection failed"})
+    assert sqlstate(orig) == code
+    error = DBAPIError.instance("SELECT 1", {}, orig, pg8000.Error)
+    assert isinstance(error, DBAPIError)
+    assert retriable_postgres_exception(error) is retriable
+
+
+def test_sqlstate_of_errors_without_one() -> None:
+    for error in (None, ValueError(), ValueError("x"), pg8000.InterfaceError("x")):
+        assert sqlstate(error) is None
+
+
+def test_pg8000_autocommit_writes_survive_the_ping(pg8000_engine: sa.Engine) -> None:
+    """SQLAlchemy's ping opens a transaction on pg8000, which would swallow AUTOCOMMIT writes."""
+    with pg8000_engine.begin() as c:
+        c.execute(sa.text("CREATE TEMP TABLE ping_test (x INT)"))
+    for i in range(3):
+        with pg8000_engine.connect() as c:
+            c.execution_options(isolation_level="AUTOCOMMIT")
+            c.execute(sa.text("INSERT INTO ping_test VALUES (:x)"), {"x": i})
+    with pg8000_engine.connect() as c:
+        assert c.execute(sa.text("SELECT count(*) FROM ping_test")).scalar() == 3
+        pid = c.execute(sa.text("SELECT pg_backend_pid()")).scalar()
+
+    # It still replaces a connection lost while pooled.
+    killer = create_postgres_engine(_pg8000_url())
+    with killer.begin() as c:
+        c.execute(sa.text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+    killer.dispose()
+
+    def reconnected() -> None:
+        with pg8000_engine.connect() as c:
+            assert c.execute(sa.text("SELECT pg_backend_pid()")).scalar() != pid
+
+    retry_until_success(reconnected, interval=0.1)
+
+
+def test_pg8000_connect_timeout_only_bounds_connecting(
+    pg8000_engine: sa.Engine,
+) -> None:
+    # Every connection, not just the first.
+    for _ in range(2):
+        with pg8000_engine.connect() as c:
+            c.execute(sa.text("SELECT pg_sleep(1.5)"))
+        pg8000_engine.dispose()
+
+
+@contextmanager
+def _broken_server(mode: str) -> Iterator[int]:
+    """A port that accepts connections and then fails them."""
+    server = socket.create_server(("127.0.0.1", 0))
+    held: List[socket.socket] = []
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            if mode == "hang":
+                held.append(conn)
+                continue
+            if mode == "reset":
+                linger = struct.pack("ii", 1, 0)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+            elif mode == "tls":
+                # Agree to TLS, then leave.
+                conn.recv(8)
+                conn.sendall(b"S")
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield server.getsockname()[1]
+    finally:
+        # Wakes the accept, which closing alone does not.
+        server.shutdown(socket.SHUT_RDWR)
+        server.close()
+        for conn in held:
+            conn.close()
+
+
+@pytest.mark.parametrize("mode", ["close", "reset", "tls", "hang"])
+def test_pg8000_connect_failures_are_retriable(mode: str) -> None:
+    """pg8000 raises some of these as bare OSErrors, which db_retry would not retry."""
+    with _broken_server(mode) as port:
+        engine = create_postgres_engine(
+            sa.make_url(f"{PG8000}://u:p@127.0.0.1:{port}/d"),
+            connect_args={"connect_timeout": 1},
+        )
+        # The second connects as the first did.
+        for _ in range(2):
+            started = time.monotonic()
+            with pytest.raises(OperationalError, match="connection failed") as raised:
+                engine.connect()
+            assert retriable_postgres_exception(raised.value)
+            assert time.monotonic() - started < 10
+        engine.dispose()
+
+
+def test_prepare_engine_is_idempotent() -> None:
+    """A caller may hand several DBOS objects the same engine."""
+    with _broken_server("close") as port:
+        engine = sa.create_engine(f"{PG8000}://u:p@127.0.0.1:{port}/d")
+        for _ in range(3):
+            assert prepare_engine(engine) is engine
+        assert len(list(engine.dialect.dispatch.do_connect)) == 1
+        with pytest.raises(OperationalError):
+            engine.connect()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("custom_engine", [False, True])
+def test_dbos_on_pg8000(
+    config: DBOSConfig,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+    migrated_system_database: None,
+    custom_engine: bool,
+) -> None:
+    DBOS.destroy(destroy_registry=True)
+    engine = sa.create_engine(_pg8000_url(), pool_pre_ping=True)
+    if custom_engine:
+        config["system_database_engine"] = engine
+        config["system_database_url"] = None
+    else:
+        config["system_database_url"] = _pg8000_url().render_as_string(
+            hide_password=False
+        )
+    dbos = DBOS(config=config)
+
+    @DBOS.step()
+    def step(x: int) -> int:
+        return x + 1
+
+    @DBOS.workflow()
+    def workflow(x: int) -> Any:
+        message = DBOS.recv("topic", timeout_seconds=60)
+        DBOS.set_event("key", message)
+        return [step(x), message]
+
+    DBOS.launch()
+    try:
+        sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+        assert sys_db.engine.dialect.driver == "pg8000"
+        DBOS.register_queue("pg8000_queue", concurrency=1, polling_interval_sec=0.1)
+
+        def check_workflow(i: int) -> None:
+            # Well under the 60 seconds a missed notification would take.
+            started = time.monotonic()
+            with SetWorkflowID(str(uuid.uuid4())):
+                handle = DBOS.enqueue_workflow("pg8000_queue", workflow, i)
+            retry_until_success(
+                lambda: _assert_waiting(sys_db, handle.workflow_id),
+                interval=0.1,
+                max_attempts=100,
+            )
+            DBOS.send(handle.workflow_id, f"message-{i}", "topic")
+            assert DBOS.get_event(handle.workflow_id, "key") == f"message-{i}"
+            assert handle.get_result() == [i + 1, f"message-{i}"]
+            assert time.monotonic() - started < 30
+            # Its outcome is in the database, not just in memory.
+            retrieved = DBOS.retrieve_workflow(handle.workflow_id)  # type: ignore[var-annotated]
+            assert retrieved.get_status().status == "SUCCESS"
+            assert len(DBOS.list_workflow_steps(handle.workflow_id)) >= 3
+
+        wait_for_listener(sys_db)
+        check_workflow(0)
+
+        # The listener recovers from a lost connection.
+        assert sys_db.notification_conn is not None
+        lost = cast(Any, sys_db.notification_conn.dbapi_connection)
+        lost._usock.shutdown(socket.SHUT_RDWR)
+
+        def relistened() -> None:
+            with sys_db._listener_thread_lock:
+                assert sys_db.notification_conn is not None
+                assert sys_db.notification_conn.dbapi_connection not in (None, lost)
+
+        retry_until_success(relistened, interval=0.1, max_attempts=100)
+        check_workflow(1)
+    finally:
+        DBOS.destroy(destroy_registry=True)
+        engine.dispose()
+
+
+def _assert_waiting(sys_db: PostgresSystemDatabase, workflow_id: str) -> None:
+    """Assert the workflow is waiting for a message, so only a notification wakes it."""
+    assert any(
+        payload.startswith(workflow_id)
+        for payload, _, _ in sys_db.notifications_map.snapshot()
+    )
+
+
+def test_pg8000_listener_receives_bursts(pg8000_engine: sa.Engine) -> None:
+    """More notifications than pg8000 keeps by default arrive in one read."""
+    conn = pg8000_engine.raw_connection()
+    conn.detach()
+    dbapi_conn = conn.dbapi_connection
+    assert dbapi_conn is not None
+    try:
+        listen("pg8000", dbapi_conn, ["pg_driver_test"])
+        with pg8000_engine.begin() as c:
+            c.execute(
+                sa.text(
+                    "SELECT pg_notify('pg_driver_test', CAST(i AS TEXT)) "
+                    "FROM generate_series(1, 500) AS i"
+                )
+            )
+        received: List[Any] = []
+        deadline = time.monotonic() + 10
+        while len(received) < 500 and time.monotonic() < deadline:
+            received.extend(notifications("pg8000", dbapi_conn))
+        assert received == [("pg_driver_test", str(i)) for i in range(1, 501)]
+    finally:
+        conn.close()

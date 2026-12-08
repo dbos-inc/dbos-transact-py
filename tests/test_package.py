@@ -42,7 +42,11 @@ def serve_on_free_port(app_dir: str) -> int:
 
 @pytest.mark.timeout(600)
 def test_package(
-    build_wheel: str, db_engine: sa.Engine, skip_with_sqlite: None
+    build_wheel: str,
+    db_engine: sa.Engine,
+    skip_with_sqlite: None,
+    # It runs on the wheel's own dependencies, which include only psycopg.
+    skip_with_pg8000: None,
 ) -> None:
 
     # Clean up the database from previous runs

@@ -6,6 +6,7 @@ import sqlalchemy as sa
 from ._error import DBOSException, DBOSInitializationError
 from ._logger import dbos_logger
 from ._migration import get_sqlite_timestamp_expr
+from ._pg_driver import create_postgres_engine, postgres_url
 from ._utils import quote_identifier
 
 # Separate from the system database's dbos_migrations, since a datasource may share its schema.
@@ -232,12 +233,13 @@ def migrate_datasource_database(
         raise DBOSException(
             "application_role is only supported for Postgres datasources"
         )
-    url = sa.make_url(database_url).set(
-        drivername="sqlite" if is_sqlite else "postgresql+psycopg"
-    )
     resolved_schema = None if is_sqlite else (schema or "dbos")
     # A bare engine, not a datasource, which would register itself with DBOS.
-    engine = sa.create_engine(url)
+    engine = (
+        sa.create_engine(sa.make_url(database_url).set(drivername="sqlite"))
+        if is_sqlite
+        else create_postgres_engine(postgres_url(database_url))
+    )
     try:
         with engine.begin() as conn:
             migrate_datasource(conn, resolved_schema)
