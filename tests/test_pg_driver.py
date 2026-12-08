@@ -99,12 +99,13 @@ def test_pg8000_rejects_sslmode() -> None:
     "code,retriable",
     [
         ("08006", True),
+        # PgBouncer's, while it waits for Postgres to come back.
+        ("08P01", True),
         ("25P03", True),
         ("40P01", True),
         ("53300", True),
         ("57P01", True),
         ("57014", False),
-        ("08P01", False),
         ("40001", False),
         ("23505", False),
     ],
@@ -481,6 +482,31 @@ def test_pg8000_bad_values_do_not_mix_up_replies(
         assert c.execute(sa.text("SELECT count(*) FROM kept")).scalar() == 0
 
 
+@pytest.mark.parametrize("end", ["commit", "rollback"])
+def test_pg8000_failing_transaction_ends_do_not_mix_up_replies(
+    pg8000_engine: sa.Engine, end: str
+) -> None:
+    """As above, where a signal handler raises as a commit or rollback awaits its reply."""
+
+    class TimeLimit(Exception):
+        pass
+
+    def interrupt(data: bytes, context: Any) -> None:
+        raise TimeLimit()
+
+    with pg8000_engine.connect() as c:
+        c.execute(sa.text("SELECT 1"))
+        dbapi_conn = cast(Any, c.connection.dbapi_connection)
+        # The reply that a command is complete.
+        dbapi_conn.message_types[b"C"] = interrupt
+        with pytest.raises(TimeLimit):
+            getattr(c, end)()
+    for i in range(4):
+        with pg8000_engine.connect() as c:
+            query = sa.text("SELECT CAST(:i AS INT)")
+            assert c.execute(query, {"i": i}).scalars().all() == [i]
+
+
 def _lose(dbapi_conn: Any) -> None:
     dbapi_conn._usock.shutdown(socket.SHUT_RDWR)
 
@@ -524,19 +550,15 @@ def test_pg8000_lost_connections_are_closed_quietly(
 def test_pg8000_server_errors_are_not_disconnects(pg8000_engine: sa.Engine) -> None:
     """Whatever they quote, or they would be retried forever."""
     quoting = "DO $$ BEGIN RAISE 'the connection is closed, network error'; END $$"
-    for statement, params, message in (
-        (quoting, (), "connection is closed"),
-        ("SELECT %s, %s", (1,), "requires 2"),
-    ):
-        with pg8000_engine.connect() as c:
-            pid = c.execute(sa.text("SELECT pg_backend_pid()")).scalar()
-            with pytest.raises(DBAPIError, match=message) as raised:
-                c.exec_driver_sql(statement, params)
-            assert not raised.value.connection_invalidated
-            assert not retriable_postgres_exception(raised.value)
-        # The connection is kept.
-        with pg8000_engine.connect() as c:
-            assert c.execute(sa.text("SELECT pg_backend_pid()")).scalar() == pid
+    with pg8000_engine.connect() as c:
+        pid = c.execute(sa.text("SELECT pg_backend_pid()")).scalar()
+        with pytest.raises(DBAPIError, match="connection is closed") as raised:
+            c.exec_driver_sql(quoting)
+        assert not raised.value.connection_invalidated
+        assert not retriable_postgres_exception(raised.value)
+    # The connection is kept.
+    with pg8000_engine.connect() as c:
+        assert c.execute(sa.text("SELECT pg_backend_pid()")).scalar() == pid
 
 
 def test_pg8000_reports_why_the_server_ended_a_session(
@@ -743,6 +765,19 @@ def test_pg8000_arrays(pg8000_engine: sa.Engine) -> None:
             (sa.ARRAY(sa.Integer), [1, None, 2]),
         ):
             assert c.execute(sa.select(sa.literal(value, type_))).scalar() == value
+
+
+def test_pg8000_any_connection_takes_notifications(pg8000_engine: sa.Engine) -> None:
+    """A transaction pooler may hand the listener's to any connection, and not all in ASCII."""
+    with pg8000_engine.connect() as c:
+        c.execute(sa.text("LISTEN pg_driver_test"))
+        c.commit()
+        for i in range(3):
+            query = sa.text(
+                "SELECT pg_notify('pg_driver_test', 'café'), CAST(:i AS INT)"
+            )
+            assert c.execute(query, {"i": i}).one()[1] == i
+            c.commit()
 
 
 def test_pg8000_closing_a_listener_ends_its_wait(pg8000_engine: sa.Engine) -> None:

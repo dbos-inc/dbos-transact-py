@@ -183,6 +183,21 @@ def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
         return execute_simple(statement)
 
     dbapi_conn.execute_simple = execute_simple_at_level
+    # A transaction pooler may give any connection the listener's notifications.
+    _pg8000_decode_notifications(dbapi_conn)
+
+
+def _pg8000_decode_notifications(dbapi_conn: Any) -> None:
+    """Take notifications in the connection's encoding. pg8000 fails on any not in ASCII."""
+
+    def on_notification(data: bytes, context: Any) -> None:
+        # A four-byte process ID, then two null-terminated strings.
+        text = data[4:-1].decode(dbapi_conn._client_encoding, errors="replace")
+        channel, payload = text.split("\0")
+        pid = int.from_bytes(data[:4], "big")
+        dbapi_conn.notifications.append((pid, channel, payload))
+
+    dbapi_conn.message_types[b"A"] = on_notification
 
 
 def _pg8000_close(dbapi_conn: Any) -> None:
@@ -255,8 +270,9 @@ def _pg8000_is_disconnect(error: Any, connection: Any, cursor: Any) -> bool:
 def _pg8000_handle_error(context: Any) -> None:
     """Discard a connection whose statement failed in Python, as on an unencodable string:
     pg8000 leaves replies unread, which the next statement would take as its own."""
-    # With no execution context, nothing was sent.
-    if context.execution_context is not None and not isinstance(
+    # A statement with no execution context was never sent. With no statement, it is a commit or rollback.
+    sent = context.execution_context is not None or context.statement is None
+    if sent and not isinstance(
         context.original_exception, context.dialect.loaded_dbapi.Error
     ):
         context.is_disconnect = True
@@ -295,15 +311,8 @@ def listen(driver: str, dbapi_conn: Any, channels: List[str]) -> None:
     dbapi_conn.autocommit = True
     if driver == "pg8000":
         # pg8000's own holds only the last 100.
-        received = dbapi_conn.notifications = deque()
-
-        def on_notification(data: bytes, context: Any) -> None:
-            # A four-byte process ID and two null-terminated strings, which pg8000 takes for ASCII.
-            text = data[4:-1].decode(dbapi_conn._client_encoding, errors="replace")
-            channel, payload = text.split("\0")
-            received.append((channel, payload))
-
-        dbapi_conn.message_types[b"A"] = on_notification
+        dbapi_conn.notifications = deque()
+        _pg8000_decode_notifications(dbapi_conn)
     cursor = dbapi_conn.cursor()
     for channel in channels:
         cursor.execute(f"LISTEN {channel}")
@@ -337,4 +346,5 @@ def notifications(driver: str, dbapi_conn: Any) -> Iterator[Tuple[str, Optional[
     cursor.execute("")
     cursor.close()
     while dbapi_conn.notifications:
-        yield dbapi_conn.notifications.popleft()
+        _, channel, payload = dbapi_conn.notifications.popleft()
+        yield channel, payload
