@@ -426,9 +426,9 @@ class Debouncer(Generic[P, R]):
                 continue
 
             # action == "enqueue": key is free, create a fresh debounced workflow (these times are observed only on fresh creation; replay short-circuits through the checkpoint).
-            now_ms = int(time.time() * 1000)
+            now_ms = time.time() * 1000
             deadline_ms = int(now_ms + timeout_sec * 1000) if timeout_sec else None
-            delay_until_ms = now_ms + int(debounce_period_sec * 1000)
+            delay_until_ms = int(now_ms + debounce_period_sec * 1000)
             if deadline_ms is not None:
                 delay_until_ms = min(delay_until_ms, deadline_ms)
             try:

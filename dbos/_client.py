@@ -981,17 +981,25 @@ class DBOSClient:
 
     @_client_handle_step("DBOSClient.retrieveWorkflow")
     def retrieve_workflow(
-        self, workflow_id: str, *, shard_key: Optional[str] = None
+        self,
+        workflow_id: str,
+        *,
+        existing_workflow: bool = True,
+        shard_key: Optional[str] = None,
     ) -> "WorkflowHandle[R]":
         check_async("DBOSClient.retrieve_workflow", warn=True)
         if self._conductor is not None:
-            handle: "WorkflowHandle[R]" = self._conductor.retrieve_workflow(
+            retrieve = (
+                self._conductor.retrieve_workflow
+                if existing_workflow
+                else self._conductor.workflow_handle
+            )
+            handle: "WorkflowHandle[R]" = retrieve(
                 workflow_id, shard_key=shard_key, is_async=False
             )
             return handle
         with bind_shard_keys({workflow_id: shard_key}):
-            status = get_workflow(self._sys_db, workflow_id)
-            if status is None:
+            if existing_workflow and get_workflow(self._sys_db, workflow_id) is None:
                 raise DBOSNonExistentWorkflowError("target", workflow_id)
             return WorkflowHandleClientPolling[R](
                 workflow_id, self._sys_db, shard_key=shard_key
@@ -999,20 +1007,31 @@ class DBOSClient:
 
     @_client_handle_step("DBOSClient.retrieveWorkflow")
     async def retrieve_workflow_async(
-        self, workflow_id: str, *, shard_key: Optional[str] = None
+        self,
+        workflow_id: str,
+        *,
+        existing_workflow: bool = True,
+        shard_key: Optional[str] = None,
     ) -> "WorkflowHandleAsync[R]":
         if self._conductor is not None:
             handle: "WorkflowHandleAsync[R]" = await asyncio.to_thread(
-                self._conductor.retrieve_workflow,
+                (
+                    self._conductor.retrieve_workflow
+                    if existing_workflow
+                    else self._conductor.workflow_handle
+                ),
                 workflow_id,
                 shard_key=shard_key,
                 is_async=True,
             )
             return handle
         with bind_shard_keys({workflow_id: shard_key}):
-            status = await asyncio.to_thread(get_workflow, self._sys_db, workflow_id)
-            if status is None:
-                raise DBOSNonExistentWorkflowError("target", workflow_id)
+            if existing_workflow:
+                status = await asyncio.to_thread(
+                    get_workflow, self._sys_db, workflow_id
+                )
+                if status is None:
+                    raise DBOSNonExistentWorkflowError("target", workflow_id)
             return WorkflowHandleClientAsyncPolling[R](
                 workflow_id, self._sys_db, shard_key=shard_key
             )

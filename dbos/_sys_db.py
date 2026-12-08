@@ -3776,7 +3776,7 @@ class SystemDatabase(ABC):
                 query = query.where(
                     self.tables.workflow_status.c.parent_workflow_id.is_(None)
                 )
-        if limit:
+        if limit is not None:
             query = query.limit(limit)
         if offset:
             query = query.offset(offset)
@@ -5894,7 +5894,8 @@ class SystemDatabase(ABC):
                     self.tables.workflow_status.c.status
                     == WorkflowStatusString.DELAYED.value
                 )
-                .where(self.tables.workflow_status.c.delay_until_epoch_ms <= now_ms)
+                # Strict: stored times are truncated to the millisecond.
+                .where(self.tables.workflow_status.c.delay_until_epoch_ms < now_ms)
                 # Only what this application would dequeue: a peer's debounce key is not ours to clear.
                 .where(
                     self._name_filter(
@@ -5931,7 +5932,8 @@ class SystemDatabase(ABC):
                     ]
                 ),
                 ws.c.workflow_deadline_epoch_ms.isnot(None),
-                ws.c.workflow_deadline_epoch_ms <= now_ms,
+                # Strict: stored times are truncated to the millisecond.
+                ws.c.workflow_deadline_epoch_ms < now_ms,
                 self._name_filter(ws.c.application_name, self.app_name),
             )
             .order_by(ws.c.workflow_deadline_epoch_ms)
@@ -6037,7 +6039,6 @@ class SystemDatabase(ABC):
     ) -> Tuple[List[str], Optional[DequeueStopReason]]:
         """Claim this queue's next workflows, plus the limit that left no room to claim any
         (None if every limit had room)."""
-        start_time_ms = int(time.time() * 1000)
         ws = self.tables.workflow_status
         # Read the queue's cached private fields, not its accessors, which would re-fetch a database-backed queue. _concurrency is the queue-wide (global) limit.
         # Shares a concurrency or limiter budget with other executors
@@ -6257,6 +6258,8 @@ class SystemDatabase(ABC):
             # Chunk dequeues to stay under bind-parameter limits (SQLite caps at 32766, libpq at 65535).
             chunk_size = 4096
             for start in range(0, len(dequeued_ids), chunk_size):
+                # Read per claim: a timeout must not count time spent waiting to claim.
+                start_time_ms = int(time.time() * 1000)
                 # Start the workflows by marking them PENDING and updating their executor ID.
                 # RETURNING reports exactly the rows this statement flipped (requires SQLite >= 3.35).
                 flipped_rows = c.execute(
@@ -6348,7 +6351,6 @@ class SystemDatabase(ABC):
         assert queue._concurrency is None
         assert queue._limiter is None
         assert queue._partition_limiter is None
-        start_time_ms = int(time.time() * 1000)
         ws = self.tables.workflow_status
         # CockroachDB runs under its own dialect and takes the Postgres path.
         is_postgres = self.engine.dialect.name != "sqlite"
@@ -6536,6 +6538,8 @@ class SystemDatabase(ABC):
                 if not claim_ids:
                     return []
 
+                # Read per claim: a timeout must not count time spent waiting to claim.
+                start_time_ms = int(time.time() * 1000)
                 # Start the workflows by marking them PENDING; RETURNING reports exactly the rows this statement flipped (requires SQLite >= 3.35).
                 flipped_rows = c.execute(
                     ws.update()
