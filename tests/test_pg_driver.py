@@ -2,6 +2,7 @@
 setting DBOS_DATABASE=PG8000 runs the whole suite on pg8000."""
 
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -11,14 +12,14 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Generator, Iterator, List, cast
+from typing import Any, Callable, Generator, Iterator, List, Set, Tuple, cast
 
 import pg8000
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError, StatementError
 
-from dbos import DBOS, DBOSConfig, SetWorkflowID
+from dbos import DBOS, DBOSConfig, SetWorkflowID, SQLAlchemyDatasource
 from dbos._error import DBOSInitializationError
 from dbos._pg_driver import (
     PG8000,
@@ -213,6 +214,7 @@ def test_prepare_engine_is_idempotent() -> None:
         for _ in range(3):
             assert prepare_engine(engine) is engine
         assert len(list(engine.dialect.dispatch.do_connect)) == 1
+        assert len(list(engine.dialect.dispatch.handle_error)) == 1
         with pytest.raises(OperationalError):
             engine.connect()
         engine.dispose()
@@ -290,6 +292,197 @@ def test_dbos_on_pg8000(
     finally:
         DBOS.destroy(destroy_registry=True)
         engine.dispose()
+
+
+@contextmanager
+def _resetting_proxy(url: sa.URL) -> Iterator[Tuple[sa.URL, Callable[[], None]]]:
+    """A URL through a proxy, and a function that has every open connection reset when its
+    client next sends on it."""
+    server = socket.create_server(("127.0.0.1", 0))
+    clients: Set[socket.socket] = set()
+    doomed: Set[socket.socket] = set()
+
+    def relay(client: socket.socket, upstream: socket.socket) -> None:
+        with client, upstream:
+            try:
+                while True:
+                    for source in select.select([client, upstream], [], [])[0]:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        if source is client and client in doomed:
+                            linger = struct.pack("ii", 1, 0)
+                            client.setsockopt(
+                                socket.SOL_SOCKET, socket.SO_LINGER, linger
+                            )
+                            return
+                        (upstream if source is client else client).sendall(data)
+            except OSError:
+                return
+
+    def serve() -> None:
+        while True:
+            try:
+                client, _ = server.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection((url.host, url.port or 5432))
+            clients.add(client)
+            threading.Thread(target=relay, args=(client, upstream), daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield (
+            url.set(host="127.0.0.1", port=server.getsockname()[1]),
+            lambda: doomed.update(clients),
+        )
+    finally:
+        # Wakes the accept, which closing alone does not.
+        server.shutdown(socket.SHUT_RDWR)
+        server.close()
+
+
+def test_pg8000_workflows_survive_resets(
+    config: DBOSConfig,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+    migrated_system_database: None,
+) -> None:
+    """pg8000 raises a reset as a bare OSError, which would become the workflow's outcome."""
+    DBOS.destroy(destroy_registry=True)
+    with _resetting_proxy(_pg8000_url()) as (url, reset):
+        config["system_database_url"] = url.render_as_string(hide_password=False)
+        DBOS(config=config)
+        runs = 0
+
+        @DBOS.step()
+        def step() -> None:
+            nonlocal runs
+            runs += 1
+            reset()
+
+        @DBOS.workflow()
+        def workflow() -> str:
+            # One reset before another step, and one before the outcome.
+            step()
+            step()
+            return "done"
+
+        DBOS.launch()
+        try:
+            for _ in range(3):
+                handle = DBOS.start_workflow(workflow)
+                assert handle.get_result() == "done"
+                assert handle.get_status().status == "SUCCESS"
+            assert runs == 6
+        finally:
+            DBOS.destroy(destroy_registry=True)
+
+
+@pytest.mark.parametrize("isolation", ["READ COMMITTED", "AUTOCOMMIT"])
+def test_pg8000_bad_values_do_not_mix_up_replies(
+    pg8000_engine: sa.Engine, isolation: str
+) -> None:
+    """pg8000 leaves replies unread when a statement fails in Python, so the connection's
+    next statement would take them for its own."""
+
+    def check() -> None:
+        for i in range(4):
+            with pg8000_engine.connect() as c:
+                query = sa.text("SELECT CAST(:i AS INT)")
+                assert c.execute(query, {"i": i}).scalars().all() == [i]
+
+    check()
+    # A parameter that cannot be encoded, and a row that cannot be decoded.
+    for statement, params, error in (
+        ("SELECT CAST(:v AS TEXT)", {"v": "\ud83d"}, UnicodeEncodeError),
+        ("SELECT TIME '24:00'", {}, ValueError),
+    ):
+        # Its own error, which is not retried.
+        with pytest.raises(error):
+            with pg8000_engine.connect() as c:
+                c.execution_options(isolation_level=isolation)
+                c.execute(sa.text(statement), params)
+        check()
+
+    # A value SQLAlchemy itself refuses sends nothing, so its transaction goes on.
+    with pg8000_engine.begin() as c:
+        c.execute(sa.text("CREATE TEMP TABLE kept (x INT)"))
+        with pytest.raises(StatementError):
+            c.execute(sa.select(sa.literal(object(), sa.JSON)))
+        assert c.execute(sa.text("SELECT count(*) FROM kept")).scalar() == 0
+
+
+def _lose(dbapi_conn: Any) -> None:
+    dbapi_conn._usock.shutdown(socket.SHUT_RDWR)
+
+
+@pytest.mark.parametrize("isolation", ["AUTOCOMMIT", "SERIALIZABLE"])
+def test_pg8000_lost_connections_leave_the_pool_whole(
+    pg8000_engine: sa.Engine, isolation: str
+) -> None:
+    """Resetting the isolation level must not fail, or the connection never leaves the pool's count."""
+    for _ in range(2):
+        with pg8000_engine.connect() as c:
+            c.execution_options(isolation_level=isolation)
+            assert c.execute(sa.text("SELECT 1")).scalar() == 1
+            c.commit()
+            _lose(c.connection.dbapi_connection)
+        assert cast(sa.QueuePool, pg8000_engine.pool).checkedout() == 0
+
+
+def test_pg8000_isolation_levels(pg8000_engine: sa.Engine) -> None:
+    def level(c: sa.Connection) -> Any:
+        return c.execute(sa.text("SHOW transaction_isolation")).scalar()
+
+    for isolation in ("SERIALIZABLE", "REPEATABLE READ", "READ COMMITTED"):
+        with pg8000_engine.connect() as c:
+            c.execution_options(isolation_level=isolation)
+            # Every transaction of the checkout, not just the first.
+            for _ in range(2):
+                assert level(c) == isolation.lower()
+                c.commit()
+        # The next checkout of this, the only connection, is back to the default.
+        with pg8000_engine.connect() as c:
+            assert level(c) == "read committed"
+
+    serializable = create_postgres_engine(
+        _pg8000_url(), isolation_level="SERIALIZABLE", pool_size=1, max_overflow=0
+    )
+    with serializable.connect() as c:
+        c.execution_options(isolation_level="READ COMMITTED")
+        assert level(c) == "read committed"
+    with serializable.connect() as c:
+        c.execution_options(isolation_level="AUTOCOMMIT")
+        assert c.execute(sa.text("SELECT 1")).scalar() == 1
+    with serializable.connect() as c:
+        assert level(c) == "serializable"
+    serializable.dispose()
+
+
+def test_pg8000_datasource_replaces_lost_connections(
+    skip_with_sqlite: None, skip_with_sharding: None, migrated_system_database: None
+) -> None:
+    """Outside a workflow, setting the isolation level is the first use of a connection."""
+    schema = f"ds_test_{uuid.uuid4().hex[:8]}"
+    url = _pg8000_url().render_as_string(hide_password=False)
+    ds = SQLAlchemyDatasource.create(url, schema=schema)
+
+    @ds.transaction()
+    def level() -> Any:
+        return ds.sql_session().execute(sa.text("SHOW transaction_isolation")).scalar()
+
+    try:
+        assert level() == "serializable"
+        pooled = ds.engine.raw_connection()
+        dbapi_conn = pooled.dbapi_connection
+        pooled.close()
+        _lose(dbapi_conn)
+        assert level() == "serializable"
+    finally:
+        with ds.engine.begin() as c:
+            c.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        ds.engine.dispose()
 
 
 def _assert_waiting(sys_db: PostgresSystemDatabase, workflow_id: str) -> None:

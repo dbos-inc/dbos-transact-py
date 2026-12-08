@@ -3,6 +3,7 @@
 import selectors
 from collections import deque
 from contextlib import contextmanager
+from functools import partial
 from typing import (
     Any,
     Dict,
@@ -79,10 +80,17 @@ def create_async_postgres_engine(
 def prepare_engine(engine: sa.Engine) -> sa.Engine:
     """Give a pg8000 engine the behavior DBOS relies on; leaves any other driver's alone."""
     if engine.dialect.driver == "pg8000":
-        engine.dialect.do_ping = _pg8000_ping  # type: ignore[method-assign,assignment]
+        dialect: Any = engine.dialect
+        dialect.do_ping = _pg8000_ping
+        dialect.do_begin = _pg8000_begin
+        dialect.set_isolation_level = _pg8000_set_isolation_level
+        dialect.reset_isolation_level = partial(_pg8000_reset_isolation_level, dialect)
         # A caller's engine may be shared by several DBOS objects.
         if not event.contains(engine, "do_connect", _pg8000_connect):
             event.listen(engine, "do_connect", _pg8000_connect)
+            # First, so it covers what other listeners run on the new connection.
+            event.listen(engine, "connect", _pg8000_connected, insert=True)
+            event.listen(engine, "handle_error", _pg8000_handle_error)
     return engine
 
 
@@ -124,6 +132,58 @@ def _pg8000_connect(
     if bounds_connect:
         conn._usock.settimeout(None)
     return conn
+
+
+def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
+    """Raise any network error while reading as a disconnect. pg8000 lets some through as
+    bare OSErrors, which neither the ping nor db_retry handles."""
+    # Imported here, as pg8000 may not be installed.
+    from pg8000 import InterfaceError
+
+    handle_messages = dbapi_conn.handle_messages
+
+    def handle_messages_or_disconnect(context: Any) -> None:
+        try:
+            handle_messages(context)
+        except OSError as e:
+            # The text by which SQLAlchemy knows a disconnect.
+            raise InterfaceError("network error") from e
+
+    dbapi_conn.handle_messages = handle_messages_or_disconnect
+
+
+def _pg8000_handle_error(context: Any) -> None:
+    """Discard a connection whose statement failed in Python, as on an unencodable string:
+    pg8000 leaves replies unread, which the next statement would take as its own."""
+    # With no execution context, nothing was sent.
+    if context.execution_context is not None and not isinstance(
+        context.original_exception, context.dialect.loaded_dbapi.Error
+    ):
+        context.is_disconnect = True
+        # The pool's other connections are sound.
+        context.invalidate_pool_on_disconnect = False
+
+
+def _pg8000_set_isolation_level(dbapi_conn: Any, level: Optional[str]) -> None:
+    """Note the level for _pg8000_begin. SQLAlchemy would send it to the server here, where
+    it handles no errors: a lost connection would leak its place in the pool."""
+    level = level.replace("_", " ").upper() if level is not None else None
+    dbapi_conn.autocommit = level == "AUTOCOMMIT"
+    dbapi_conn._dbos_isolation_level = None if level == "AUTOCOMMIT" else level
+
+
+def _pg8000_reset_isolation_level(dialect: Any, dbapi_conn: Any) -> None:
+    """Return to the level the engine was created with, or else the server's default."""
+    _pg8000_set_isolation_level(dbapi_conn, dialect._on_connect_isolation_level)
+
+
+def _pg8000_begin(dbapi_conn: Any) -> None:
+    """Begin a transaction at the connection's isolation level, if it was given one."""
+    level = getattr(dbapi_conn, "_dbos_isolation_level", None)
+    if level is not None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute(f"SET TRANSACTION ISOLATION LEVEL {level}")
+        cursor.close()
 
 
 def listen(driver: str, dbapi_conn: Any, channels: List[str]) -> None:
