@@ -3,6 +3,7 @@ setting DBOS_DATABASE=PG8000 runs the whole suite on pg8000."""
 
 import gc
 import os
+import random
 import select
 import socket
 import struct
@@ -220,6 +221,49 @@ def test_prepare_engine_is_idempotent() -> None:
         with pytest.raises(OperationalError):
             engine.connect()
         engine.dispose()
+
+
+def test_prepare_engine_tells_engines_apart() -> None:
+    """A copy of an engine shares its dialect, and a new engine may take the address of a
+    copy already freed."""
+    url = sa.make_url(f"{PG8000}://u:p@127.0.0.1/d")
+    engine = create_postgres_engine(url)
+    for _ in range(200):
+        prepare_engine(engine.execution_options(stream_results=True))
+        new_engine = create_postgres_engine(url)
+        for prepared in (engine, new_engine):
+            assert len(list(prepared.dialect.dispatch.handle_error)) == 1
+
+
+def test_pg8000_commits_report_their_outcome(pg8000_engine: sa.Engine) -> None:
+    """A session ended during a commit must not report failure once the commit is made."""
+    table = f"commit_test_{uuid.uuid4().hex[:8]}"
+    killer_engine = create_postgres_engine(_pg8000_url(), isolation_level="AUTOCOMMIT")
+    with killer_engine.connect() as killer:
+        killer.execute(sa.text(f"CREATE TABLE {table} (x INT)"))
+
+        def end_session(pid: Any) -> None:
+            time.sleep(random.uniform(0, 0.004))
+            killer.execute(sa.text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+
+        try:
+            for i in range(30):
+                with pg8000_engine.connect() as c:
+                    pid = c.execute(sa.text("SELECT pg_backend_pid()")).scalar()
+                    c.execute(sa.text(f"INSERT INTO {table} VALUES (:i)"), {"i": i})
+                    ender = threading.Thread(target=end_session, args=(pid,))
+                    ender.start()
+                    try:
+                        c.commit()
+                        failed = False
+                    except DBAPIError:
+                        failed = True
+                    ender.join()
+                query = sa.text(f"SELECT count(*) FROM {table} WHERE x = :i")
+                assert killer.execute(query, {"i": i}).scalar() == (0 if failed else 1)
+        finally:
+            killer.execute(sa.text(f"DROP TABLE {table}"))
+    killer_engine.dispose()
 
 
 @pytest.mark.parametrize("custom_engine", [False, True])

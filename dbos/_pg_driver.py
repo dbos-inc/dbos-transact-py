@@ -81,19 +81,18 @@ def create_async_postgres_engine(
 
 def prepare_engine(engine: sa.Engine) -> sa.Engine:
     """Give a pg8000 engine the behavior DBOS relies on; leaves any other driver's alone."""
-    if engine.dialect.driver == "pg8000":
-        dialect: Any = engine.dialect
+    dialect: Any = engine.dialect
+    # Once each: a caller may pass DBOS an engine several times, or copies sharing a dialect.
+    if dialect.driver == "pg8000" and dialect.do_ping is not _pg8000_ping:
         dialect.do_ping = _pg8000_ping
         dialect.do_begin = _pg8000_begin
         dialect.do_close = _pg8000_close
         dialect.set_isolation_level = _pg8000_set_isolation_level
         dialect.reset_isolation_level = partial(_pg8000_reset_isolation_level, dialect)
-        # A caller's engine may be shared by several DBOS objects.
-        if not event.contains(engine, "do_connect", _pg8000_connect):
-            event.listen(engine, "do_connect", _pg8000_connect)
-            # First, so it covers what other listeners run on the new connection.
-            event.listen(engine, "connect", _pg8000_connected, insert=True)
-            event.listen(engine, "handle_error", _pg8000_handle_error)
+        event.listen(engine, "do_connect", _pg8000_connect)
+        # First, so it covers what other listeners run on the new connection.
+        event.listen(engine, "connect", _pg8000_connected, insert=True)
+        event.listen(engine, "handle_error", _pg8000_handle_error)
     return engine
 
 
@@ -197,6 +196,9 @@ def _pg8000_execute_unnamed(
     if stream is not None:
         # A COPY.
         return execute_unnamed(statement, vals=vals, oids=oids, stream=stream)
+    if not vals:
+        # A commit or rollback. Sent in parts, a commit may succeed without the server saying so.
+        return dbapi_conn.execute_simple(statement)
     context = Context(statement)
     params = make_params(dbapi_conn.py_types, vals)
     dbapi_conn.send_PARSE(NULL_BYTE, statement, oids)
