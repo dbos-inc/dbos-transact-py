@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from functools import partial
 from typing import (
     Any,
+    Callable,
     Dict,
     Generator,
     Iterator,
@@ -135,14 +136,15 @@ def _pg8000_connect(
 
 
 def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
-    """Raise any network error while reading as a disconnect. pg8000 lets some through as
-    bare OSErrors, which neither the ping nor db_retry handles."""
+    """Correct how a new pg8000 connection runs statements."""
     # Imported here, as pg8000 may not be installed.
     from pg8000 import InterfaceError
 
     handle_messages = dbapi_conn.handle_messages
 
     def handle_messages_or_disconnect(context: Any) -> None:
+        """Raise any network error as a disconnect. pg8000 lets some through as bare
+        OSErrors, which neither the ping nor db_retry handles."""
         try:
             handle_messages(context)
         except OSError as e:
@@ -150,6 +152,52 @@ def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
             raise InterfaceError("network error") from e
 
     dbapi_conn.handle_messages = handle_messages_or_disconnect
+    dbapi_conn.execute_unnamed = partial(
+        _pg8000_execute_unnamed, dbapi_conn, dbapi_conn.execute_unnamed
+    )
+    dbapi_conn.register_out_adapter(list, _pg8000_array)
+
+
+def _pg8000_execute_unnamed(
+    dbapi_conn: Any,
+    execute_unnamed: Callable[..., Any],
+    statement: str,
+    vals: Sequence[Any] = (),
+    oids: Sequence[int] = (),
+    stream: Any = None,
+) -> Any:
+    """Run a statement in one round trip. pg8000 takes three, and in autocommit a
+    transaction-pooling proxy may change sessions between them."""
+    from pg8000.converters import make_params
+    from pg8000.core import NULL_BYTE, SYNC_MSG, Context, _flush, _write
+
+    if stream is not None:
+        # A COPY.
+        return execute_unnamed(statement, vals=vals, oids=oids, stream=stream)
+    context = Context(statement)
+    params = make_params(dbapi_conn.py_types, vals)
+    dbapi_conn.send_PARSE(NULL_BYTE, statement, oids)
+    dbapi_conn.send_DESCRIBE_STATEMENT(NULL_BYTE)
+    dbapi_conn.send_BIND(NULL_BYTE, params)
+    dbapi_conn.send_EXECUTE()
+    _write(dbapi_conn._sock, SYNC_MSG)
+    _flush(dbapi_conn._sock)
+    dbapi_conn.handle_messages(context)
+    return context
+
+
+def _pg8000_array(values: List[Any]) -> str:
+    """A list as a Postgres array. pg8000 leaves the string "null" unquoted, making it NULL."""
+    from pg8000.converters import array_out
+
+    def element(value: Any) -> Any:
+        if isinstance(value, list):
+            return _pg8000_array(value)
+        if isinstance(value, str) and value.lower() == "null":
+            return f'"{value}"'
+        return array_out(value)
+
+    return "{" + ",".join(element(value) for value in values) + "}"
 
 
 def _pg8000_handle_error(context: Any) -> None:
@@ -191,7 +239,15 @@ def listen(driver: str, dbapi_conn: Any, channels: List[str]) -> None:
     dbapi_conn.autocommit = True
     if driver == "pg8000":
         # pg8000's own holds only the last 100.
-        dbapi_conn.notifications = deque()
+        received = dbapi_conn.notifications = deque()
+
+        def on_notification(data: bytes, context: Any) -> None:
+            # A four-byte process ID and two null-terminated strings, which pg8000 takes for ASCII.
+            text = data[4:-1].decode(dbapi_conn._client_encoding, errors="replace")
+            channel, payload = text.split("\0")
+            received.append((channel, payload))
+
+        dbapi_conn.message_types[b"A"] = on_notification
     cursor = dbapi_conn.cursor()
     for channel in channels:
         cursor.execute(f"LISTEN {channel}")
@@ -213,5 +269,4 @@ def notifications(driver: str, dbapi_conn: Any) -> Iterator[Tuple[str, Optional[
     cursor.execute("")
     cursor.close()
     while dbapi_conn.notifications:
-        _, channel, payload = dbapi_conn.notifications.popleft()
-        yield channel, payload
+        yield dbapi_conn.notifications.popleft()

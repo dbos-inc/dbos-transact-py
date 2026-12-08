@@ -493,8 +493,101 @@ def _assert_waiting(sys_db: PostgresSystemDatabase, workflow_id: str) -> None:
     )
 
 
+@contextmanager
+def _switching_pooler(url: sa.URL) -> Iterator[sa.URL]:
+    """A URL for one connection through a transaction pooler, which changes between two
+    sessions whenever neither is in a transaction."""
+    server = socket.create_server(("127.0.0.1", 0))
+    host = url.host or "localhost"
+    # A second session, already logged in. The client's own login makes the first.
+    other = pg8000.connect(
+        url.username,
+        host=host,
+        port=url.port or 5432,
+        password=url.password,
+        database=url.database,
+        ssl_context=False,
+    )
+
+    def serve() -> None:
+        try:
+            client, _ = server.accept()
+        except OSError:
+            return
+        current = socket.create_connection((host, url.port or 5432))
+        idle_session = cast(socket.socket, other._usock)
+        unread = b""
+        with client, current:
+            try:
+                while True:
+                    ready = select.select([client, current], [], [])[0]
+                    if client in ready:
+                        data = client.recv(65536)
+                        if not data:
+                            return
+                        current.sendall(data)
+                        continue
+                    data = current.recv(65536)
+                    if not data:
+                        return
+                    client.sendall(data)
+                    unread += data
+                    last = b""
+                    # Each message is a one-byte type, then a length that counts itself.
+                    while len(unread) >= 5:
+                        size = 1 + int.from_bytes(unread[1:5], "big")
+                        if len(unread) < size:
+                            break
+                        last, unread = unread[:size], unread[size:]
+                    # Ready for a query, outside any transaction.
+                    if not unread and last[:1] == b"Z" and last[5:] == b"I":
+                        current, idle_session = idle_session, current
+            except OSError:
+                return
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield url.set(host="127.0.0.1", port=server.getsockname()[1])
+    finally:
+        server.close()
+        other.close()
+
+
+def test_pg8000_autocommit_through_a_transaction_pooler(
+    pg8000_engine: sa.Engine,
+) -> None:
+    """Each statement must reach the server whole, as the next message may not reach the
+    same session."""
+    with _switching_pooler(pg8000_engine.url) as url:
+        engine = create_postgres_engine(
+            url, pool_size=1, max_overflow=0, connect_args={"ssl_context": False}
+        )
+        query = sa.text("SELECT CAST(:i AS INT), pg_backend_pid()")
+        with engine.connect() as c:
+            c.execution_options(isolation_level="AUTOCOMMIT")
+            rows = [c.execute(query, {"i": i}).one() for i in range(6)]
+            assert [row[0] for row in rows] == list(range(6))
+            # The sessions did change.
+            assert len({row[1] for row in rows}) == 2
+        engine.dispose()
+
+
+def test_pg8000_arrays(pg8000_engine: sa.Engine) -> None:
+    """pg8000 leaves a "null" string unquoted unless it is in capitals, making it NULL."""
+    array = ["null", "Null", "NULL", None, "", "a b", "a,b", 'a"b', "a\\b", "{}", "é"]
+    with pg8000_engine.connect() as c:
+        unnested = sa.func.unnest(sa.literal(array, sa.ARRAY(sa.Text)))
+        assert list(c.execute(sa.select(unnested)).scalars()) == array
+        for type_, value in (
+            (sa.ARRAY(sa.Text, dimensions=2), [["null", "a"], ["b", "c"]]),
+            (sa.ARRAY(sa.Integer), [1, None, 2]),
+        ):
+            assert c.execute(sa.select(sa.literal(value, type_))).scalar() == value
+
+
 def test_pg8000_listener_receives_bursts(pg8000_engine: sa.Engine) -> None:
-    """More notifications than pg8000 keeps by default arrive in one read."""
+    """More notifications than pg8000 keeps by default arrive in one read, and not all in
+    the ASCII it expects."""
     conn = pg8000_engine.raw_connection()
     conn.detach()
     dbapi_conn = conn.dbapi_connection
@@ -504,7 +597,7 @@ def test_pg8000_listener_receives_bursts(pg8000_engine: sa.Engine) -> None:
         with pg8000_engine.begin() as c:
             c.execute(
                 sa.text(
-                    "SELECT pg_notify('pg_driver_test', CAST(i AS TEXT)) "
+                    "SELECT pg_notify('pg_driver_test', 'café-' || i) "
                     "FROM generate_series(1, 500) AS i"
                 )
             )
@@ -512,6 +605,6 @@ def test_pg8000_listener_receives_bursts(pg8000_engine: sa.Engine) -> None:
         deadline = time.monotonic() + 10
         while len(received) < 500 and time.monotonic() < deadline:
             received.extend(notifications("pg8000", dbapi_conn))
-        assert received == [("pg_driver_test", str(i)) for i in range(1, 501)]
+        assert received == [("pg_driver_test", f"café-{i}") for i in range(1, 501)]
     finally:
         conn.close()
