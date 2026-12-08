@@ -8,7 +8,7 @@ from typing import Any, Iterator, cast
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError
 
 # Public API
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -2419,7 +2419,7 @@ def test_stream_write_to_deleted_workflow_raises(dbos: DBOS) -> None:
         writer_workflow()
     DBOS.delete_workflow(wfid)
 
-    with pytest.raises(IntegrityError):
+    with pytest.raises(DBAPIError) as exc_info:
         dbos._sys_db.write_stream_from_step(
             wfid,
             0,
@@ -2427,6 +2427,7 @@ def test_stream_write_to_deleted_workflow_raises(dbos: DBOS) -> None:
             "v1",
             serialization_type=WorkflowSerializationFormat.DEFAULT,
         )
+    assert dbos._sys_db._is_foreign_key_violation(exc_info.value)
 
 
 @pytest.mark.asyncio

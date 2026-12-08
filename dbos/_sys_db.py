@@ -7034,34 +7034,29 @@ class SystemDatabase(ABC):
 
         start_time = int(time.time() * 1000)
         owner_xid = current_owner_xid(workflow_uuid)
-        conflicted = False
         while True:
-            if conflicted:
-                # Waits here, once the conflicting transaction has rolled back; see write_stream_from_step.
-                time.sleep(random.uniform(0, 0.005))
-            with self.engine.begin() as c:
-
-                recorded_output = self._check_operation_execution_txn(
-                    workflow_uuid, function_id, function_name, conn=c
-                )
-                if recorded_output is not None:
-                    dbos_logger.debug(
-                        f"Replaying writeStream, id: {function_id}, key: {key}"
+            try:
+                with self.engine.begin() as c:
+                    recorded_output = self._check_operation_execution_txn(
+                        workflow_uuid, function_id, function_name, conn=c
                     )
-                    self._raise_recorded_error(recorded_output)
-                    return
+                    if recorded_output is not None:
+                        dbos_logger.debug(
+                            f"Replaying writeStream, id: {function_id}, key: {key}"
+                        )
+                        self._raise_recorded_error(recorded_output)
+                        return
 
-                output: OperationResultInternal = {
-                    "workflow_uuid": workflow_uuid,
-                    "function_id": function_id,
-                    "function_name": function_name,
-                    "started_at_epoch_ms": start_time,
-                    "output": None,
-                    "error": None,
-                    "serialization": None,
-                    "child_workflow_id": None,
-                }
-                try:
+                    output: OperationResultInternal = {
+                        "workflow_uuid": workflow_uuid,
+                        "function_id": function_id,
+                        "function_name": function_name,
+                        "started_at_epoch_ms": start_time,
+                        "output": None,
+                        "error": None,
+                        "serialization": None,
+                        "child_workflow_id": None,
+                    }
                     self._write_stream_value_txn(
                         c,
                         workflow_uuid,
@@ -7072,15 +7067,16 @@ class SystemDatabase(ABC):
                         owner_xid,
                         step=output,
                     )
-                except sa.exc.IntegrityError as e:
-                    # Only an offset conflict is worth retrying; see write_stream_from_step.
-                    if not self._is_unique_constraint_violation(e):
-                        raise
-                    dbos_logger.debug(
-                        f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
-                    )
-                    conflicted = True
-                    continue
+            # Caught outside the transaction, as pg8000 cannot commit one that failed.
+            except sa.exc.IntegrityError as e:
+                # Only an offset conflict is worth retrying; see write_stream_from_step.
+                if not self._is_unique_constraint_violation(e):
+                    raise
+                dbos_logger.debug(
+                    f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
+                )
+                time.sleep(random.uniform(0, 0.005))
+                continue
             self._signal_notification(_dbos_streams_channel, f"{workflow_uuid}::{key}")
             return
 
