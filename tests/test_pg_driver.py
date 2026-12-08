@@ -1,6 +1,7 @@
 """pg8000 as the Postgres driver, and dbos without psycopg. These run wherever Postgres does;
 setting DBOS_DATABASE=PG8000 runs the whole suite on pg8000."""
 
+import gc
 import os
 import select
 import socket
@@ -24,6 +25,7 @@ from dbos._error import DBOSInitializationError
 from dbos._pg_driver import (
     PG8000,
     PSYCOPG,
+    close_listener,
     create_postgres_engine,
     listen,
     notifications,
@@ -431,6 +433,47 @@ def test_pg8000_lost_connections_leave_the_pool_whole(
         assert cast(sa.QueuePool, pg8000_engine.pool).checkedout() == 0
 
 
+def test_pg8000_lost_connections_are_closed_quietly(
+    pg8000_engine: sa.Engine,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pg8000 raises on closing one, which SQLAlchemy would log with a traceback, and leaves
+    unsent data behind, which Python would complain of on collecting it."""
+    gc.collect()
+    unraisable: List[Any] = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+    # Several, as the latest to be lost may not be collected yet.
+    for _ in range(4):
+        with pg8000_engine.connect() as c:
+            assert c.execute(sa.text("SELECT 1")).scalar() == 1
+            dbapi_conn = c.connection.dbapi_connection
+        _lose(dbapi_conn)
+        del dbapi_conn
+        gc.collect()
+    assert unraisable == []
+    assert [r for r in caplog.records if r.name.startswith("sqlalchemy.pool")] == []
+
+
+def test_pg8000_reports_why_the_server_ended_a_session(
+    pg8000_engine: sa.Engine,
+) -> None:
+    killer = create_postgres_engine(_pg8000_url(), isolation_level="AUTOCOMMIT")
+    with killer.connect() as k, pg8000_engine.connect() as c:
+        pid = {"pid": c.execute(sa.text("SELECT pg_backend_pid()")).scalar()}
+        k.execute(sa.text("SELECT pg_terminate_backend(:pid)"), pid)
+
+        def ended() -> None:
+            query = sa.text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid")
+            assert k.execute(query, pid).scalar() == 0
+
+        retry_until_success(ended, interval=0.1)
+        with pytest.raises(DBAPIError, match="administrator command") as raised:
+            c.execute(sa.text("SELECT 1"))
+        assert retriable_postgres_exception(raised.value)
+    killer.dispose()
+
+
 def test_pg8000_isolation_levels(pg8000_engine: sa.Engine) -> None:
     def level(c: sa.Connection) -> Any:
         return c.execute(sa.text("SHOW transaction_isolation")).scalar()
@@ -583,6 +626,40 @@ def test_pg8000_arrays(pg8000_engine: sa.Engine) -> None:
             (sa.ARRAY(sa.Integer), [1, None, 2]),
         ):
             assert c.execute(sa.select(sa.literal(value, type_))).scalar() == value
+
+
+def test_pg8000_closing_a_listener_ends_its_wait(pg8000_engine: sa.Engine) -> None:
+    """Otherwise shutdown waits for the listener thread, which an unreachable server never wakes."""
+    conn = pg8000_engine.raw_connection()
+    conn.detach()
+    dbapi_conn = cast(Any, conn.dbapi_connection)
+    listen("pg8000", dbapi_conn, ["pg_driver_test"])
+    cursor = dbapi_conn.cursor()
+    cursor.execute("SELECT pg_backend_pid()")
+    pid = {"pid": cursor.fetchone()[0]}
+
+    def wait() -> None:
+        try:
+            cursor.execute("SELECT pg_sleep(60)")
+        except Exception:
+            pass
+
+    waiter = threading.Thread(target=wait, daemon=True)
+    waiter.start()
+    try:
+
+        def waiting() -> None:
+            query = sa.text("SELECT wait_event FROM pg_stat_activity WHERE pid = :pid")
+            with pg8000_engine.connect() as c:
+                assert c.execute(query, pid).scalar() == "PgSleep"
+
+        retry_until_success(waiting, interval=0.1)
+        close_listener("pg8000", dbapi_conn)
+        waiter.join(timeout=5)
+        assert not waiter.is_alive()
+    finally:
+        with pg8000_engine.begin() as c:
+            c.execute(sa.text("SELECT pg_terminate_backend(:pid)"), pid)
 
 
 def test_pg8000_listener_receives_bursts(pg8000_engine: sa.Engine) -> None:

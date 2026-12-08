@@ -1,8 +1,9 @@
 """The Postgres drivers DBOS runs on: psycopg, or pg8000 where a URL or engine names it."""
 
 import selectors
+import socket
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import partial
 from typing import (
     Any,
@@ -84,6 +85,7 @@ def prepare_engine(engine: sa.Engine) -> sa.Engine:
         dialect: Any = engine.dialect
         dialect.do_ping = _pg8000_ping
         dialect.do_begin = _pg8000_begin
+        dialect.do_close = _pg8000_close
         dialect.set_isolation_level = _pg8000_set_isolation_level
         dialect.reset_isolation_level = partial(_pg8000_reset_isolation_level, dialect)
         # A caller's engine may be shared by several DBOS objects.
@@ -138,7 +140,7 @@ def _pg8000_connect(
 def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
     """Correct how a new pg8000 connection runs statements."""
     # Imported here, as pg8000 may not be installed.
-    from pg8000 import InterfaceError
+    from pg8000 import DatabaseError, InterfaceError
 
     handle_messages = dbapi_conn.handle_messages
 
@@ -147,15 +149,36 @@ def _pg8000_connected(dbapi_conn: Any, connection_record: Any) -> None:
         OSErrors, which neither the ping nor db_retry handles."""
         try:
             handle_messages(context)
-        except OSError as e:
+        except (OSError, InterfaceError) as e:
             # The text by which SQLAlchemy knows a disconnect.
-            raise InterfaceError("network error") from e
+            message = "network error"
+            if isinstance(e, InterfaceError) and str(e) != message:
+                raise
+            # The server may have said why it ended the session.
+            if isinstance(context.error, DatabaseError):
+                error = context.error.args[0]
+                if error.get("V") == "FATAL":
+                    message = f"{message}: {error.get('M')}"
+            raise InterfaceError(message) from e
 
     dbapi_conn.handle_messages = handle_messages_or_disconnect
     dbapi_conn.execute_unnamed = partial(
         _pg8000_execute_unnamed, dbapi_conn, dbapi_conn.execute_unnamed
     )
     dbapi_conn.register_out_adapter(list, _pg8000_array)
+
+
+def _pg8000_close(dbapi_conn: Any) -> None:
+    """Close a connection that may be lost already, which pg8000's own close raises for."""
+    from pg8000 import InterfaceError
+
+    stream = dbapi_conn._sock
+    with suppress(InterfaceError):
+        dbapi_conn.close()
+    if stream is not None:
+        # It may hold what could not be sent, which Python would complain of on collecting it.
+        with suppress(OSError, ValueError):
+            stream.close()
 
 
 def _pg8000_execute_unnamed(
@@ -252,6 +275,18 @@ def listen(driver: str, dbapi_conn: Any, channels: List[str]) -> None:
     for channel in channels:
         cursor.execute(f"LISTEN {channel}")
     cursor.close()
+
+
+def close_listener(driver: str, dbapi_conn: Any) -> None:
+    """Close a listening connection, ending any wait on it in another thread."""
+    if driver != "pg8000":
+        dbapi_conn.close()
+        return
+    if dbapi_conn._usock is not None:
+        # Closing alone leaves a thread reading from it waiting.
+        with suppress(OSError):
+            dbapi_conn._usock.shutdown(socket.SHUT_RDWR)
+    _pg8000_close(dbapi_conn)
 
 
 def notifications(driver: str, dbapi_conn: Any) -> Iterator[Tuple[str, Optional[str]]]:

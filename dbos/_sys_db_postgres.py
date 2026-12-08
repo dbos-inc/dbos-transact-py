@@ -27,7 +27,13 @@ from dbos._migration import (
 from ._datasource_migration import DATASOURCE_MIGRATIONS_TABLE
 from ._error import DBOSException, DBOSInitializationError
 from ._logger import dbos_logger
-from ._pg_driver import create_postgres_engine, listen, notifications, postgres_url
+from ._pg_driver import (
+    close_listener,
+    create_postgres_engine,
+    listen,
+    notifications,
+    postgres_url,
+)
 from ._sys_db import (
     SystemDatabase,
     _dbos_notifications_channel,
@@ -207,11 +213,9 @@ class PostgresSystemDatabase(SystemDatabase):
         """Clean up PostgreSQL-specific connections."""
         with self._listener_thread_lock:
             if self.notification_conn and self.notification_conn.dbapi_connection:
-                try:
-                    self.notification_conn.dbapi_connection.close()
-                except Exception as e:
-                    # pg8000 fails to close a connection that is already lost.
-                    dbos_logger.debug(f"Could not close the listener connection: {e}")
+                close_listener(
+                    self.engine.dialect.driver, self.notification_conn.dbapi_connection
+                )
                 self.notification_conn.invalidate()
 
     @contextmanager
