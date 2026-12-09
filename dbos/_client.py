@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 from functools import wraps
 from typing import (
@@ -149,6 +150,46 @@ async def _run_client_step_async(
     from dbos._dbos import _get_dbos_instance
 
     return await _get_dbos_instance()._sys_db.call_coroutine_as_step(fn, step_name, ctx)
+
+
+def _send_idempotency_key(
+    app_name: Optional[str],
+    workflow_id: str,
+    shard_key: Optional[str],
+    function_id: int,
+    index: int,
+) -> str:
+    sender = (
+        workflow_id
+        if shard_key is None
+        else f"{len(shard_key)}:{shard_key}:{workflow_id}"
+    )
+    key = f"{sender}::{function_id}::{index}"
+    return f"{app_name}:{key}" if app_name else key
+
+
+def _with_send_keys(
+    ctx: Optional[DBOSContext], messages: List[SendMessage]
+) -> List[SendMessage]:
+    # Keys each unkeyed message after the client step, so a step run again sends nothing new.
+    if ctx is None:
+        return messages
+    from dbos._dbos import _get_dbos_instance
+
+    app_name = _get_dbos_instance()._sys_db.app_name
+    return [
+        (
+            m
+            if m.idempotency_key is not None
+            else replace(
+                m,
+                idempotency_key=_send_idempotency_key(
+                    app_name, ctx.workflow_id, ctx.shard_key, ctx.function_id, i
+                ),
+            )
+        )
+        for i, m in enumerate(messages)
+    ]
 
 
 def _client_step(
@@ -1146,7 +1187,28 @@ class DBOSClient:
         refuse_in_workflow_body("DBOSClient.load_external_object_async")
         return cast(T, await self._external_storage().get_async(ref))
 
-    @_client_step("DBOSClient.send")
+    def _send_messages(
+        self,
+        messages: List[SendMessage],
+        serialization_type: Optional[WorkflowSerializationFormat],
+        send_to_forks: bool,
+        function_name: str,
+    ) -> None:
+        if self._conductor is not None:
+            return self._conductor.send_bulk(
+                messages,
+                serialization_type=serialization_type,
+                send_to_forks=send_to_forks,
+            )
+        self._sys_db.send_bulk(
+            messages,
+            serialization_type=serialization_type,
+            workflow_id=None,
+            function_id=None,
+            function_name=function_name,
+            send_to_forks=send_to_forks,
+        )
+
     def send(
         self,
         destination_id: str,
@@ -1160,27 +1222,20 @@ class DBOSClient:
         send_to_forks: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
+        ctx = _client_step_context("send")
         check_async("DBOSClient.send", warn=True)
-        if self._conductor is not None:
-            return self._conductor.send_bulk(
-                [
-                    SendMessage(
-                        destination_id, message, topic, idempotency_key, shard_key
-                    )
-                ],
-                serialization_type=serialization_type,
-                send_to_forks=send_to_forks,
-            )
-        self._sys_db.send_bulk(
+        messages = _with_send_keys(
+            ctx,
             [SendMessage(destination_id, message, topic, idempotency_key, shard_key)],
-            serialization_type=serialization_type,
-            workflow_id=None,
-            function_id=None,
-            function_name="DBOS.send",
-            send_to_forks=send_to_forks,
+        )
+        _run_client_step(
+            ctx,
+            "DBOSClient.send",
+            lambda: self._send_messages(
+                messages, serialization_type, send_to_forks, "DBOS.send"
+            ),
         )
 
-    @_client_step("DBOSClient.send")
     async def send_async(
         self,
         destination_id: str,
@@ -1194,15 +1249,21 @@ class DBOSClient:
         send_to_forks: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        return await asyncio.to_thread(
-            self.send,
-            destination_id,
-            message,
-            topic,
-            idempotency_key,
-            serialization_type=serialization_type,
-            send_to_forks=send_to_forks,
-            shard_key=shard_key,
+        ctx = _client_step_context(None)
+        messages = _with_send_keys(
+            ctx,
+            [SendMessage(destination_id, message, topic, idempotency_key, shard_key)],
+        )
+        await _run_client_step_async(
+            ctx,
+            "DBOSClient.send",
+            lambda: asyncio.to_thread(
+                self._send_messages,
+                messages,
+                serialization_type,
+                send_to_forks,
+                "DBOS.send",
+            ),
         )
 
     def send_in_transaction(
@@ -1240,7 +1301,6 @@ class DBOSClient:
             send_to_forks=send_to_forks,
         )
 
-    @_client_step("DBOSClient.sendBulk")
     def send_bulk(
         self,
         messages: List[SendMessage],
@@ -1255,23 +1315,17 @@ class DBOSClient:
         If `send_to_forks` is set, every message is also delivered to all
         workflows recursively forked from its destination.
         """
+        ctx = _client_step_context("send_bulk")
         check_async("DBOSClient.send_bulk", warn=True)
-        if self._conductor is not None:
-            return self._conductor.send_bulk(
-                messages,
-                serialization_type=serialization_type,
-                send_to_forks=send_to_forks,
-            )
-        self._sys_db.send_bulk(
-            messages,
-            serialization_type=serialization_type,
-            workflow_id=None,
-            function_id=None,
-            function_name="DBOS.send_bulk",
-            send_to_forks=send_to_forks,
+        keyed = _with_send_keys(ctx, messages)
+        _run_client_step(
+            ctx,
+            "DBOSClient.sendBulk",
+            lambda: self._send_messages(
+                keyed, serialization_type, send_to_forks, "DBOS.send_bulk"
+            ),
         )
 
-    @_client_step("DBOSClient.sendBulk")
     async def send_bulk_async(
         self,
         messages: List[SendMessage],
@@ -1286,11 +1340,18 @@ class DBOSClient:
         If `send_to_forks` is set, every message is also delivered to all
         workflows recursively forked from its destination.
         """
-        return await asyncio.to_thread(
-            self.send_bulk,
-            messages,
-            serialization_type=serialization_type,
-            send_to_forks=send_to_forks,
+        ctx = _client_step_context(None)
+        keyed = _with_send_keys(ctx, messages)
+        await _run_client_step_async(
+            ctx,
+            "DBOSClient.sendBulk",
+            lambda: asyncio.to_thread(
+                self._send_messages,
+                keyed,
+                serialization_type,
+                send_to_forks,
+                "DBOS.send_bulk",
+            ),
         )
 
     def send_bulk_in_transaction(
