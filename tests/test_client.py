@@ -44,6 +44,7 @@ from dbos import (
     SendMessage,
     SetWorkflowID,
 )
+from dbos._client import _client_child_workflow_id
 from dbos._context import DBOSContext, child_workflow_id
 from dbos._dbos import WorkflowHandle, WorkflowHandleAsync
 from dbos._error import (
@@ -2123,12 +2124,12 @@ def test_client_calls_are_steps_in_a_workflow(
     assert [s["error"] for s in steps] == [None] * len(case.steps)
 
     if case_name == "enqueue":
-        # The enqueued workflow is a child of the calling workflow, with a child's ID,
-        # and the calling workflow's step names it.
+        # The enqueued workflow is a child of the calling workflow, with a child's ID
+        # scoped by the calling application's name, and the calling workflow's step names it.
         children = client.list_workflows(parent_workflow_id=handle.workflow_id)
-        assert [w.workflow_id for w in children] == [f"{handle.workflow_id}-1"]
+        assert [w.workflow_id for w in children] == [f"test-app:{handle.workflow_id}-1"]
         assert children[0].parent_workflow_id == handle.workflow_id
-        assert steps[0]["child_workflow_id"] == f"{handle.workflow_id}-1"
+        assert steps[0]["child_workflow_id"] == f"test-app:{handle.workflow_id}-1"
         assert steps[0]["output"] is None
 
     if case_name == "set_latest_application_version":
@@ -2449,7 +2450,7 @@ def test_client_enqueue_in_a_workflow_records_its_child(
     parent = parent_workflow if mode == "sync" else parent_workflow_async
     handle = DBOS.start_workflow(parent)
     child_id = handle.get_result()
-    assert child_id == f"{handle.workflow_id}-1"
+    assert child_id == f"test-app:{handle.workflow_id}-1"
     assert inserts == 1
 
     steps = DBOS.list_workflow_steps(handle.workflow_id)
@@ -2606,6 +2607,66 @@ def test_client_enqueue_binds_its_parents_shard_key(
     }
     assert client._enqueue_from(parent, other, (), {}) == "10:parent-key:parent-3"
     assert seen[-1] == ("10:parent-key:parent-3", "parent", "parent-key")
+
+
+def test_client_child_id_is_scoped_by_the_calling_application(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = DBOSContext()
+    parent.workflow_id = "order-123"
+    parent.function_id = 2
+    parent.shard_key = "eu-w1"
+
+    assert _client_child_workflow_id(parent, None) == "test-app:order-123-2"
+    assert _client_child_workflow_id(parent, "eu-w1") == "test-app:order-123-2"
+    # The application name wraps the form that carries the parent's key.
+    assert _client_child_workflow_id(parent, "us-e1") == "test-app:5:eu-w1:order-123-2"
+
+    # A caller with no application name derives the unscoped ID.
+    for unnamed in (None, ""):
+        monkeypatch.setattr(dbos._sys_db, "app_name", unnamed)
+        assert _client_child_workflow_id(parent, None) == "order-123-2"
+        assert _client_child_workflow_id(parent, "us-e1") == "5:eu-w1:order-123-2"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_conductor_client_enqueue_in_a_workflow_sends_the_scoped_child_id(
+    dbos: DBOS, client: DBOSClient, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conductor = MagicMock()
+    conductor.enqueue.side_effect = lambda options, *args, **kwargs: options[
+        "workflow_id"
+    ]
+    conductor.workflow_handle.side_effect = lambda workflow_id, **kwargs: MagicMock(
+        workflow_id=workflow_id
+    )
+    monkeypatch.setattr(client, "_conductor", conductor)
+    options: EnqueueOptions = {"queue_name": "q", "workflow_name": "w"}
+
+    @DBOS.workflow()
+    def parent_workflow(explicit_id: Optional[str]) -> str:
+        given = {**options, "workflow_id": explicit_id} if explicit_id else options
+        return client.enqueue(cast(EnqueueOptions, given)).workflow_id
+
+    @DBOS.workflow()
+    async def parent_workflow_async(explicit_id: Optional[str]) -> str:
+        given = {**options, "workflow_id": explicit_id} if explicit_id else options
+        child: WorkflowHandleAsync[str] = await client.enqueue_async(
+            cast(EnqueueOptions, given)
+        )
+        return child.workflow_id
+
+    parent = parent_workflow if mode == "sync" else parent_workflow_async
+    handle = DBOS.start_workflow(parent, None)
+    assert handle.get_result() == f"test-app:{handle.workflow_id}-1"
+    assert conductor.enqueue.call_args.args[0]["workflow_id"] == (
+        f"test-app:{handle.workflow_id}-1"
+    )
+
+    # An explicit ID is sent as given.
+    explicit = f"explicit-{uuid.uuid4()}"
+    assert DBOS.start_workflow(parent, explicit).get_result() == explicit
+    assert conductor.enqueue.call_args.args[0]["workflow_id"] == explicit
 
 
 def test_client_enqueue_step_recognizes_its_own_child_when_run_again(

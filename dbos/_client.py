@@ -127,6 +127,15 @@ def _client_step_context(sync_method: Optional[str]) -> Optional[DBOSContext]:
     return snapshot_step_context()
 
 
+def _client_child_workflow_id(ctx: DBOSContext, child_key: Optional[str]) -> str:
+    # The child may land in another application's database, so its default ID carries the caller's application name.
+    from dbos._dbos import _get_dbos_instance
+
+    base = child_workflow_id(ctx.workflow_id, ctx.function_id, ctx.shard_key, child_key)
+    app_name = _get_dbos_instance()._sys_db.app_name
+    return f"{app_name}:{base}" if app_name else base
+
+
 def _run_client_step(
     ctx: Optional[DBOSContext],
     step_name: str,
@@ -701,12 +710,7 @@ class DBOSClient:
         if ctx is not None and options.get("workflow_id") is None:
             options = {
                 **options,
-                "workflow_id": child_workflow_id(
-                    ctx.workflow_id,
-                    ctx.function_id,
-                    ctx.shard_key,
-                    options.get("shard_key"),
-                ),
+                "workflow_id": _client_child_workflow_id(ctx, options.get("shard_key")),
             }
         workflow_id = self._enqueue_step(ctx, options, args, kwargs)
         if self._conductor is not None:
@@ -725,12 +729,7 @@ class DBOSClient:
         if ctx is not None and options.get("workflow_id") is None:
             options = {
                 **options,
-                "workflow_id": child_workflow_id(
-                    ctx.workflow_id,
-                    ctx.function_id,
-                    ctx.shard_key,
-                    options.get("shard_key"),
-                ),
+                "workflow_id": _client_child_workflow_id(ctx, options.get("shard_key")),
             }
         workflow_id = await asyncio.to_thread(
             self._enqueue_step, ctx, options, args, kwargs
