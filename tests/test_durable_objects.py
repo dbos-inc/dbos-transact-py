@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.exc import DBAPIError
 
 from dbos import (
@@ -24,6 +25,7 @@ from dbos._error import DBOSException
 from dbos._registrations import get_func_info
 from dbos._schemas.system_database import SystemSchema
 from tests.conftest import (
+    explain_with_index_scans_only,
     reexecute_workflow_by_id,
     retry_until_success,
     using_sharding,
@@ -580,6 +582,12 @@ def test_client_enqueue_and_list_filters(dbos: DBOS, client: DBOSClient) -> None
             self.state.set("last", text)
             return f"{self.object_id}:{text}"
 
+    @DBOS.durable_object("Outbox")
+    class Outbox(DurableObject):
+        @DBOS.workflow()
+        def send(self) -> None:
+            return None
+
     DBOS.register_queue("inbox_queue")
     handle: WorkflowHandle[str] = client.enqueue(
         {
@@ -609,12 +617,56 @@ def test_client_enqueue_and_list_filters(dbos: DBOS, client: DBOSClient) -> None
     assert [w.workflow_id for w in one] == [handle.workflow_id]
     assert len(DBOS.list_workflows(object_name="Inbox")) == 2
     assert len(client.list_workflows(object_name="Inbox", object_id="i2")) == 1
-    with pytest.raises(DBOSException, match="requires object_name"):
-        DBOS.list_workflows(object_id="i1")
-    # An empty list filters nothing, so it counts as missing.
-    with pytest.raises(DBOSException, match="requires object_name"):
-        DBOS.list_workflows(object_name=[], object_id="i1")
+    # An object ID alone matches objects of every type.
+    Outbox.ref("i1").send()
+    by_id = DBOS.list_workflows(object_id="i1")
+    assert [w.object_name for w in by_id] == ["Inbox", "Outbox"]
+    assert len(client.list_workflows(object_id=["i1", "i2"])) == 3
+    # An empty list filters nothing.
+    assert len(DBOS.list_workflows(object_name=[], object_id="i1")) == 2
     assert len(DBOS.list_workflows(object_name="Inbox", object_id=[])) == 2
+
+
+def test_listing_by_object_id_uses_its_index(dbos: DBOS) -> None:
+    captured: List[Any] = []
+
+    def capture(_c: Any, _cur: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "object_id IN" in statement:
+            captured.append((statement, parameters))
+
+    event.listen(dbos._sys_db.engine, "before_cursor_execute", capture)
+    try:
+        DBOS.list_workflows(object_id="i1", load_input=False, load_output=False)
+    finally:
+        event.remove(dbos._sys_db.engine, "before_cursor_execute", capture)
+    ((statement, parameters),) = captured
+
+    rows = [
+        {
+            "workflow_uuid": f"obj-{i}",
+            "status": "SUCCESS",
+            "name": "Inbox.receive",
+            "created_at": i,
+            "updated_at": i,
+            "priority": 0,
+            "application_name": dbos._sys_db.app_name,
+            "object_name": "Inbox" if i % 2 else None,
+            "object_id": f"id-{i}" if i % 2 else None,
+        }
+        for i in range(2000)
+    ]
+    with dbos._sys_db.engine.begin() as conn:
+        conn.execute(sa.insert(dbos._sys_db.tables.workflow_status), rows)
+    if using_sqlite():
+        with dbos._sys_db.engine.begin() as conn:
+            conn.exec_driver_sql("ANALYZE")
+            plan = conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+            details = [str(row[-1]) for row in plan.fetchall()]
+    else:
+        details = explain_with_index_scans_only(
+            dbos, "workflow_status", statement, parameters
+        )
+    assert any("idx_workflow_status_object_id" in d for d in details), details
 
 
 def test_fork_keeps_the_object(dbos: DBOS) -> None:

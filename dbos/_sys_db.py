@@ -3528,12 +3528,8 @@ class SystemDatabase(ABC):
         schedule_name_list = _to_list(schedule_name)
         shard_key_list = _to_list(shard_key)
         parent_shard_key_list = _to_list(parent_shard_key)
-        # An empty list filters nothing, so it counts as missing.
-        object_name_list = _to_list(object_name) or None
-        object_id_list = _to_list(object_id) or None
-        # An object ID only identifies an object within its type, and the object index leads with the name.
-        if object_id_list is not None and object_name_list is None:
-            raise DBOSException("Filtering by object_id requires object_name")
+        object_name_list = _to_list(object_name)
+        object_id_list = _to_list(object_id)
 
         load_columns: List[Any] = [
             self.tables.workflow_status.c.workflow_uuid,

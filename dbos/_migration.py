@@ -43,6 +43,7 @@ _ONLINE_MIGRATIONS = {
     129,
     135,
     140,
+    142,
 }
 
 # From this index on, every SDK defines the same migration at the same index.
@@ -1784,6 +1785,12 @@ ALTER FUNCTION {quoted_schema}.enqueue_workflow(
     return migration
 
 
+def get_dbos_migration_hundredfortytwo(quoted_schema: str, is_cockroach: bool) -> str:
+    # Lists workflows by object ID alone, whatever the object's type.
+    c = _concurrently(is_cockroach)
+    return f'CREATE INDEX {c} IF NOT EXISTS "idx_workflow_status_object_id" ON {quoted_schema}."workflow_status" ("object_id", "created_at") INCLUDE ("application_name") WHERE "object_id" IS NOT NULL'
+
+
 def get_dbos_migrations(
     schema: str, use_listen_notify: bool, is_cockroach: bool = False
 ) -> list[str]:
@@ -1882,6 +1889,7 @@ def get_dbos_migrations(
         get_dbos_migration_hundredthirtynine(quoted_schema),
         get_dbos_migration_hundredforty(quoted_schema, is_cockroach),
         get_dbos_migration_hundredfortyone(quoted_schema, is_cockroach),
+        get_dbos_migration_hundredfortytwo(quoted_schema, is_cockroach),
     ]
 
 
@@ -2395,6 +2403,8 @@ ALTER TABLE workflow_schedules ADD COLUMN "queue_partition_key" TEXT DEFAULT NUL
 
 sqlite_migration_hundredforty = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object" ON "workflow_status" ("object_name", "object_id", "created_at", "application_name") WHERE "object_name" IS NOT NULL'
 
+sqlite_migration_hundredfortytwo = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object_id" ON "workflow_status" ("object_id", "created_at", "application_name") WHERE "object_id" IS NOT NULL'
+
 sqlite_migrations = [
     *_pad_to_shared_base(_sqlite_history),
     sqlite_migration_hundred,
@@ -2445,4 +2455,5 @@ sqlite_migrations = [
     sqlite_migration_hundredforty,
     # Postgres migration 141 rewrites a stored function; SQLite has none.
     "",
+    sqlite_migration_hundredfortytwo,
 ]
