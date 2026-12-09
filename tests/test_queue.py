@@ -808,7 +808,7 @@ def test_queue_step(dbos: DBOS) -> None:
     assert step_counter == 1
 
 
-def test_limiter(dbos: DBOS) -> None:
+def test_limiter(dbos: DBOS, client: DBOSClient) -> None:
 
     @DBOS.workflow()
     def test_workflow(var1: str, var2: str) -> None:
@@ -821,14 +821,16 @@ def test_limiter(dbos: DBOS) -> None:
 
     handles: list[WorkflowHandle[None]] = []
 
-    # Launch a number of tasks equal to three times the limit.
-    # This should lead to three "waves" of the limit tasks being
-    # executed simultaneously, followed by a wait of the period,
-    # followed by the next wave.
+    # Three times the limit, so three waves of `limit` a period apart. Enqueued in one
+    # transaction, so no poll can catch the queue part-filled and split the first wave.
     num_waves = 3
-    for _ in range(limit * num_waves):
-        h = DBOS.enqueue_workflow("test_queue", test_workflow, "abc", "123")
-        handles.append(h)
+    options: EnqueueOptions = {
+        "queue_name": "test_queue",
+        "workflow_name": test_workflow.__qualname__,
+    }
+    with client._sys_db.engine.begin() as conn:
+        for _ in range(limit * num_waves):
+            handles.append(client.enqueue_in_transaction(conn, options, "abc", "123"))
     for h in handles:
         h.get_result()
 
@@ -852,10 +854,7 @@ def test_limiter(dbos: DBOS) -> None:
     for i in range(len(dequeued_at) - limit):
         assert dequeued_at[i + limit] - dequeued_at[i] >= period_ms - 10
 
-    # ...and it spends that whole budget rather than trickling. Counted over a
-    # window rather than per wave, because nothing guarantees a wave is claimed by
-    # a single poll: an early poll can catch the enqueue loop midway and take the
-    # rest on the next one.
+    # ...and it spends that whole budget rather than trickling.
     assert sum(1 for t in dequeued_at if t < dequeued_at[0] + period_ms) == limit
 
     # And it does not stall. Deliberately loose: a wave goes out on the first poll

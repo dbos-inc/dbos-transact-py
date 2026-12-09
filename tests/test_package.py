@@ -6,7 +6,6 @@ import socket
 import subprocess
 import tempfile
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -125,33 +124,20 @@ def test_package(
             # Launch the application in the virtual environment as a background process
             process = subprocess.Popen(["dbos", "start"], cwd=temp_path, env=venv)
 
+            def respond() -> None:
+                assert process.poll() is None, "dbos start exited"
+                with urllib.request.urlopen(url, timeout=1) as response:
+                    assert response.getcode() == 200
+                    if db_starter:
+                        data = json.loads(response.read().decode("utf-8"))
+                        assert data == "Greetings, dbos! You have been greeted 1 times."
+
             try:
                 url = f"http://localhost:{port}"
                 if db_starter:
                     url += "/greeting/dbos"
-                max_retries = 10
-                for attempt in range(max_retries):
-                    try:
-                        with urllib.request.urlopen(url, timeout=1) as response:
-                            status_code = response.getcode()
-                            assert status_code == 200
-                            if db_starter:
-                                response_data = response.read().decode("utf-8")
-                                data = json.loads(response_data)
-                                assert (
-                                    data
-                                    == "Greetings, dbos! You have been greeted 1 times."
-                                )
-                            break
-                    except (urllib.error.URLError, AssertionError) as e:
-                        if attempt < max_retries - 1:  # If not the last attempt
-                            print(
-                                f"Attempt {attempt + 1} failed: {e}. Retrying in 1 second..."
-                            )
-                            time.sleep(1)
-                        else:
-                            print(f"All {max_retries} attempts failed. Last error: {e}")
-                            raise
+                # Generous: on a loaded CI machine, starting and migrating the app can take tens of seconds.
+                retry_until_success(respond, max_attempts=60)
             finally:
                 os.kill(process.pid, signal.SIGINT)
                 process.wait()
