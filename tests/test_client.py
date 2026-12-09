@@ -44,7 +44,11 @@ from dbos import (
     SendMessage,
     SetWorkflowID,
 )
-from dbos._client import _client_child_workflow_id
+from dbos._client import (
+    _client_child_workflow_id,
+    _send_idempotency_key,
+    _with_send_keys,
+)
 from dbos._context import DBOSContext, child_workflow_id
 from dbos._dbos import WorkflowHandle, WorkflowHandleAsync
 from dbos._error import (
@@ -65,6 +69,7 @@ from tests.conftest import (
     PG_URL_DRIVER,
     TestOtelType,
     driver_operational_error,
+    reexecute_workflow_by_id,
     using_sharding,
     wait_for_client_listener,
 )
@@ -163,6 +168,16 @@ def _count_notifications(client: DBOSClient, workflow_id: str) -> int:
             )
         ).fetchall()
         return len(rows)
+
+
+def _message_uuids(client: DBOSClient, workflow_id: str) -> List[str]:
+    with client._sys_db.engine.connect() as conn:
+        rows = conn.execute(
+            sa.select(SystemSchema.notifications.c.message_uuid).where(
+                SystemSchema.notifications.c.destination_uuid == workflow_id
+            )
+        ).fetchall()
+        return sorted(r[0] for r in rows)
 
 
 def test_client_no_migrate(
@@ -2706,6 +2721,234 @@ def test_client_enqueue_step_recognizes_its_own_child_when_run_again(
     monkeypatch.setattr(dbos._sys_db, "app_name", "another-app")
     with pytest.raises(DBOSWorkflowIDInUseError):
         client._enqueue_from(step(1), options, (), {})
+
+
+def test_client_send_idempotency_key_text(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert (
+        _send_idempotency_key("billing", "order-123", None, 2, 0)
+        == "billing:order-123::2::0"
+    )
+    assert (
+        _send_idempotency_key("billing", "order-123", "eu-w1", 2, 0)
+        == "billing:5:eu-w1:order-123::2::0"
+    )
+    assert _send_idempotency_key(None, "order-123", None, 2, 0) == "order-123::2::0"
+    assert _send_idempotency_key("", "order-123", None, 2, 3) == "order-123::2::3"
+    # The shard key's length counts code points, not bytes.
+    assert _send_idempotency_key(None, "wf", "clé", 1, 0) == "3:clé:wf::1::0"
+
+    ctx = DBOSContext()
+    ctx.workflow_id = "order-123"
+    ctx.function_id = 2
+    ctx.shard_key = "eu-w1"
+    monkeypatch.setattr(dbos._sys_db, "app_name", "billing")
+    messages = [SendMessage("a", 1), SendMessage("b", 2, idempotency_key="mine")]
+    keyed = _with_send_keys(ctx, messages)
+    assert [m.idempotency_key for m in keyed] == [
+        "billing:5:eu-w1:order-123::2::0",
+        "mine",
+    ]
+    # The caller's messages are left as they were.
+    assert [m.idempotency_key for m in messages] == [None, "mine"]
+    assert _with_send_keys(None, messages) is messages
+
+    monkeypatch.setattr(dbos._sys_db, "app_name", None)
+    ctx.shard_key = None
+    assert [m.idempotency_key for m in _with_send_keys(ctx, messages)] == [
+        "order-123::2::0",
+        "mine",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_send_in_a_workflow_is_keyed_by_its_step(
+    dbos: DBOS, client: DBOSClient, mode: str
+) -> None:
+    @DBOS.workflow()
+    def target_workflow() -> None:
+        pass
+
+    @DBOS.workflow()
+    def sending_workflow(dest: str) -> None:
+        client.send(dest, "unkeyed")
+        client.send(dest, "keyed", idempotency_key="caller-key")
+
+    @DBOS.workflow()
+    async def sending_workflow_async(dest: str) -> None:
+        await client.send_async(dest, "unkeyed")
+        await client.send_async(dest, "keyed", idempotency_key="caller-key")
+
+    dest = DBOS.start_workflow(target_workflow)
+    dest.get_result()
+    sender = sending_workflow if mode == "sync" else sending_workflow_async
+    handle = DBOS.start_workflow(sender, dest.workflow_id)
+    handle.get_result()
+
+    app = dbos._sys_db.app_name
+    assert app
+    assert _message_uuids(client, dest.workflow_id) == sorted(
+        [
+            f"{app}:{handle.workflow_id}::1::0::{dest.workflow_id}",
+            f"caller-key::{dest.workflow_id}",
+        ]
+    )
+
+
+@pytest.mark.parametrize("op", ["send", "send_bulk"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_send_step_run_again_sends_nothing_new(
+    dbos: DBOS, client: DBOSClient, mode: str, op: str
+) -> None:
+    @DBOS.workflow()
+    def target_workflow() -> None:
+        pass
+
+    @DBOS.workflow()
+    def sending_workflow(dest: str) -> None:
+        if op == "send":
+            client.send(dest, "hello")
+        else:
+            client.send_bulk([SendMessage(dest, "hello")])
+
+    @DBOS.workflow()
+    async def sending_workflow_async(dest: str) -> None:
+        if op == "send":
+            await client.send_async(dest, "hello")
+        else:
+            await client.send_bulk_async([SendMessage(dest, "hello")])
+
+    dest = DBOS.start_workflow(target_workflow)
+    dest.get_result()
+    sender = sending_workflow if mode == "sync" else sending_workflow_async
+    handle = DBOS.start_workflow(sender, dest.workflow_id)
+    handle.get_result()
+    assert _count_notifications(client, dest.workflow_id) == 1
+
+    # The message was sent but its step was not recorded, as when the process dies between the two.
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.delete(SystemSchema.operation_outputs).where(
+                SystemSchema.operation_outputs.c.workflow_uuid == handle.workflow_id,
+                SystemSchema.operation_outputs.c.function_id == 1,
+            )
+        )
+    reexecute_workflow_by_id(dbos, handle.workflow_id).get_result()
+
+    steps = DBOS.list_workflow_steps(handle.workflow_id)
+    assert [(s["function_id"], s["function_name"]) for s in steps] == [
+        (1, "DBOSClient.send" if op == "send" else "DBOSClient.sendBulk")
+    ]
+    assert _count_notifications(client, dest.workflow_id) == 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_send_bulk_in_a_workflow_keys_each_message(
+    dbos: DBOS, client: DBOSClient, mode: str
+) -> None:
+    @DBOS.workflow()
+    def target_workflow() -> None:
+        pass
+
+    def messages_for(dest_a: str, dest_b: str) -> List[SendMessage]:
+        return [
+            SendMessage(dest_a, "first"),
+            SendMessage(dest_a, "second", idempotency_key="caller-key"),
+            SendMessage(dest_b, "third"),
+        ]
+
+    @DBOS.workflow()
+    def sending_workflow(dest_a: str, dest_b: str) -> None:
+        client.send_bulk(messages_for(dest_a, dest_b))
+
+    @DBOS.workflow()
+    async def sending_workflow_async(dest_a: str, dest_b: str) -> None:
+        await client.send_bulk_async(messages_for(dest_a, dest_b))
+
+    dest_a = DBOS.start_workflow(target_workflow)
+    dest_b = DBOS.start_workflow(target_workflow)
+    dest_a.get_result()
+    dest_b.get_result()
+    sender = sending_workflow if mode == "sync" else sending_workflow_async
+    handle = DBOS.start_workflow(sender, dest_a.workflow_id, dest_b.workflow_id)
+    handle.get_result()
+
+    app = dbos._sys_db.app_name
+    assert _message_uuids(client, dest_a.workflow_id) == sorted(
+        [
+            f"{app}:{handle.workflow_id}::1::0::{dest_a.workflow_id}",
+            f"caller-key::{dest_a.workflow_id}",
+        ]
+    )
+    assert _message_uuids(client, dest_b.workflow_id) == [
+        f"{app}:{handle.workflow_id}::1::2::{dest_b.workflow_id}"
+    ]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_conductor_client_send_in_a_workflow_carries_the_derived_key(
+    dbos: DBOS, client: DBOSClient, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conductor = MagicMock()
+    conductor.send_bulk.return_value = None
+    monkeypatch.setattr(client, "_conductor", conductor)
+
+    @DBOS.workflow()
+    def sending_workflow() -> None:
+        client.send("dest", "single")
+        client.send_bulk(
+            [SendMessage("dest", "a"), SendMessage("dest", "b", idempotency_key="k")]
+        )
+
+    @DBOS.workflow()
+    async def sending_workflow_async() -> None:
+        await client.send_async("dest", "single")
+        await client.send_bulk_async(
+            [SendMessage("dest", "a"), SendMessage("dest", "b", idempotency_key="k")]
+        )
+
+    sender = sending_workflow if mode == "sync" else sending_workflow_async
+    handle = DBOS.start_workflow(sender)
+    handle.get_result()
+
+    app = dbos._sys_db.app_name
+    wfid = handle.workflow_id
+    sent = [c.args[0] for c in conductor.send_bulk.call_args_list]
+    assert [[m.idempotency_key for m in batch] for batch in sent] == [
+        [f"{app}:{wfid}::1::0"],
+        [f"{app}:{wfid}::2::0", "k"],
+    ]
+    monkeypatch.undo()
+
+
+def test_client_send_outside_a_workflow_is_unkeyed(
+    dbos: DBOS, client: DBOSClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @DBOS.workflow()
+    def target_workflow() -> None:
+        pass
+
+    dest = DBOS.start_workflow(target_workflow)
+    dest.get_result()
+
+    # Each send gets a fresh random ID, so sending twice delivers twice.
+    client.send(dest.workflow_id, "hello")
+    client.send(dest.workflow_id, "hello")
+    client.send_bulk([SendMessage(dest.workflow_id, "hello")])
+    asyncio.run(client.send_async(dest.workflow_id, "hello"))
+    uuids = _message_uuids(client, dest.workflow_id)
+    assert len(uuids) == 4
+    assert all("::" not in u for u in uuids)
+
+    conductor = MagicMock()
+    conductor.send_bulk.return_value = None
+    monkeypatch.setattr(client, "_conductor", conductor)
+    client.send("dest", "hello")
+    client.send_bulk([SendMessage("dest", "hello")])
+    sent = [c.args[0] for c in conductor.send_bulk.call_args_list]
+    assert [[m.idempotency_key for m in batch] for batch in sent] == [[None], [None]]
+    monkeypatch.undo()
 
 
 def test_client_sync_methods_check_for_an_event_loop() -> None:
