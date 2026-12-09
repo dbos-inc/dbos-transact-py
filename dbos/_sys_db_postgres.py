@@ -1,9 +1,17 @@
 import hashlib
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Generator, List, Optional, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    List,
+    Optional,
+    cast,
+)
 
-import psycopg
 import sqlalchemy as sa
 from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import JSONB
@@ -19,6 +27,13 @@ from dbos._migration import (
 from ._datasource_migration import DATASOURCE_MIGRATIONS_TABLE
 from ._error import DBOSException, DBOSInitializationError
 from ._logger import dbos_logger
+from ._pg_driver import (
+    close_listener,
+    create_postgres_engine,
+    listen,
+    notifications,
+    postgres_url,
+)
 from ._sys_db import (
     SystemDatabase,
     _dbos_notifications_channel,
@@ -27,7 +42,10 @@ from ._sys_db import (
     advisory_lock_key,
     lock_name,
 )
-from ._utils import quote_identifier
+from ._utils import quote_identifier, sqlstate
+
+if TYPE_CHECKING:
+    import psycopg
 
 # How long a background job's lock may sit idle before Postgres ends its holder's session.
 BACKGROUND_JOB_LOCK_IDLE_TIMEOUT_MS = 5000
@@ -41,8 +59,14 @@ def unprepared_scalar(c: sa.Connection, statement: str) -> Any:
     """Run a statement unbound and unprepared, returning its first value if any: a bound or
     prepared statement's portal keeps its snapshot, and so an xmin, while the session idles.
     """
-    raw = cast("psycopg.Connection[Any]", c.connection.dbapi_connection)
-    cursor = raw.execute(statement.encode(), prepare=False)
+    cursor: Any
+    if c.dialect.driver == "psycopg":
+        raw = cast("psycopg.Connection[Any]", c.connection.dbapi_connection)
+        cursor = raw.execute(statement.encode(), prepare=False)
+    else:
+        # Other drivers send a statement without parameters unprepared.
+        cursor = c.connection.cursor()
+        cursor.execute(statement)
     try:
         row = cursor.fetchone() if cursor.description is not None else None
     finally:
@@ -51,9 +75,14 @@ def unprepared_scalar(c: sa.Connection, statement: str) -> Any:
 
 
 def _sets_idle_transaction_timeout(url: sa.URL, engine_kwargs: Dict[str, Any]) -> bool:
-    """Whether the user already sets idle_in_transaction_session_timeout through libpq options."""
+    """Whether the user already sets idle_in_transaction_session_timeout on their connections."""
     connect_args = engine_kwargs.get("connect_args") or {}
-    sources = [connect_args.get("options"), url.query.get("options")]
+    # pg8000 takes settings as startup_params, libpq as options.
+    sources = [
+        connect_args.get("options"),
+        connect_args.get("startup_params"),
+        url.query.get("options"),
+    ]
     return any(
         "idle_in_transaction_session_timeout" in str(source)
         for source in sources
@@ -69,8 +98,8 @@ class PostgresSystemDatabase(SystemDatabase):
     def _create_engine(
         self, system_database_url: str, engine_kwargs: Dict[str, Any]
     ) -> sa.Engine:
-        url = sa.make_url(system_database_url).set(drivername="postgresql+psycopg")
-        engine = sa.create_engine(url, **engine_kwargs)
+        url = postgres_url(system_database_url)
+        engine = create_postgres_engine(url, **engine_kwargs)
         timeout_ms = self._idle_transaction_timeout_ms
         if timeout_ms is not None and not _sets_idle_transaction_timeout(
             url, engine_kwargs
@@ -80,10 +109,11 @@ class PostgresSystemDatabase(SystemDatabase):
             def set_idle_transaction_timeout(
                 dbapi_conn: Any, connection_record: Any
             ) -> None:
-                with dbapi_conn.cursor() as cursor:
-                    cursor.execute(
-                        f"SET idle_in_transaction_session_timeout = {int(timeout_ms)}"
-                    )
+                cursor = dbapi_conn.cursor()
+                cursor.execute(
+                    f"SET idle_in_transaction_session_timeout = {int(timeout_ms)}"
+                )
+                cursor.close()
                 # Committed: the pool rolls a connection back on return, which would undo a bare SET.
                 dbapi_conn.commit()
 
@@ -99,7 +129,7 @@ class PostgresSystemDatabase(SystemDatabase):
         # Unless we were provided an engine, if the system database does not already exist, create it
         if self.created_engine:
             try:
-                engine = sa.create_engine(
+                engine = create_postgres_engine(
                     system_db_url.set(database="postgres"), **self._engine_kwargs
                 )
                 with engine.connect() as conn:
@@ -183,7 +213,9 @@ class PostgresSystemDatabase(SystemDatabase):
         """Clean up PostgreSQL-specific connections."""
         with self._listener_thread_lock:
             if self.notification_conn and self.notification_conn.dbapi_connection:
-                self.notification_conn.dbapi_connection.close()
+                close_listener(
+                    self.engine.dialect.driver, self.notification_conn.dbapi_connection
+                )
                 self.notification_conn.invalidate()
 
     @contextmanager
@@ -273,18 +305,12 @@ class PostgresSystemDatabase(SystemDatabase):
         conn.execute(sa.text(f"SET LOCAL statement_timeout = {int(timeout_ms)}"))
 
     def _is_statement_timeout(self, error: DBAPIError) -> bool:
-        """57014 is query_canceled, which is how statement_timeout cancels a query.
-        psycopg reports it as sqlstate, psycopg2 (which the CockroachDB dialect uses) as pgcode.
-        """
-        orig = error.orig
-        return "57014" in (
-            getattr(orig, "sqlstate", None),
-            getattr(orig, "pgcode", None),
-        )
+        """57014 is query_canceled, which is how statement_timeout cancels a query."""
+        return sqlstate(error.orig) == "57014"
 
     def _is_unique_constraint_violation(self, dbapi_error: DBAPIError) -> bool:
         """Check if the error is a unique constraint violation in PostgreSQL."""
-        return dbapi_error.orig.sqlstate == "23505"  # type: ignore
+        return sqlstate(dbapi_error.orig) == "23505"
 
     def _attributes_contains_clause(
         self, attributes: Dict[str, Any]
@@ -298,7 +324,7 @@ class PostgresSystemDatabase(SystemDatabase):
 
     def _is_foreign_key_violation(self, dbapi_error: DBAPIError) -> bool:
         """Check if the error is a foreign key violation in PostgreSQL."""
-        return dbapi_error.orig.sqlstate == "23503"  # type: ignore
+        return sqlstate(dbapi_error.orig) == "23503"
 
     @staticmethod
     def _truncate_system_database(database_url: str, schema: str) -> None:
@@ -309,8 +335,8 @@ class PostgresSystemDatabase(SystemDatabase):
         # asserts on the server version string. Keep the caller's dialect there.
         url = sa.make_url(database_url)
         if not url.drivername.startswith("cockroachdb"):
-            url = url.set(drivername="postgresql+psycopg")
-        engine = sa.create_engine(url, connect_args={"connect_timeout": 10})
+            url = postgres_url(url)
+        engine = create_postgres_engine(url, connect_args={"connect_timeout": 10})
         try:
             try:
                 # Evict other backends, as DROP DATABASE ... WITH (FORCE) does, or one
@@ -377,8 +403,8 @@ class PostgresSystemDatabase(SystemDatabase):
 
         try:
             # Connect to postgres default database
-            engine = sa.create_engine(
-                system_db_url.set(database="postgres", drivername="postgresql+psycopg"),
+            engine = create_postgres_engine(
+                postgres_url(system_db_url).set(database="postgres"),
                 connect_args={"connect_timeout": 10},
             )
 
@@ -425,9 +451,9 @@ class PostgresSystemDatabase(SystemDatabase):
         reached or doesn't exist yet, leaving the caller to report that."""
         url = sa.make_url(database_url)
         if not url.drivername.startswith("cockroachdb"):
-            url = url.set(drivername="postgresql+psycopg")
+            url = postgres_url(url)
         # Bounded like the reset's own connection, so an unreachable host fails as fast.
-        engine = sa.create_engine(url, connect_args={"connect_timeout": 10})
+        engine = create_postgres_engine(url, connect_args={"connect_timeout": 10})
         try:
             with engine.connect() as c:
                 return (
@@ -446,55 +472,56 @@ class PostgresSystemDatabase(SystemDatabase):
             engine.dispose()
 
     def _notification_listener(self) -> None:
-        """Listen for PostgreSQL notifications using psycopg."""
+        """Listen for PostgreSQL notifications."""
         if not self.use_listen_notify:
             return self._notification_listener_polling()
+        driver = self.engine.dialect.driver
         while self._run_background_processes:
             try:
                 with self._listener_thread_lock:
                     self.notification_conn = self.engine.raw_connection()
                     self.notification_conn.detach()
-                    psycopg_conn = cast(
-                        psycopg.connection.Connection, self.notification_conn
+                    dbapi_conn = self.notification_conn.dbapi_connection
+                    listen(
+                        driver,
+                        dbapi_conn,
+                        [
+                            _dbos_notifications_channel,
+                            _dbos_workflow_events_channel,
+                            _dbos_streams_channel,
+                        ],
                     )
-                    psycopg_conn.set_autocommit(True)
-
-                    psycopg_conn.execute(f"LISTEN {_dbos_notifications_channel}")
-                    psycopg_conn.execute(f"LISTEN {_dbos_workflow_events_channel}")
-                    psycopg_conn.execute(f"LISTEN {_dbos_streams_channel}")
                 while self._run_background_processes:
-                    gen = psycopg_conn.notifies()
-                    for notify in gen:
-                        channel = notify.channel
+                    for channel, payload in notifications(driver, dbapi_conn):
                         dbos_logger.debug(
-                            f"Received notification on channel: {channel}, payload: {notify.payload}"
+                            f"Received notification on channel: {channel}, payload: {payload}"
                         )
                         if channel == _dbos_notifications_channel:
-                            if notify.payload:
-                                event = self.notifications_map.get(notify.payload)
+                            if payload:
+                                event = self.notifications_map.get(payload)
                                 if event is None:
                                     continue
                                 event.set()
                                 dbos_logger.debug(
-                                    f"Signaled notifications event for {notify.payload}"
+                                    f"Signaled notifications event for {payload}"
                                 )
                         elif channel == _dbos_workflow_events_channel:
-                            if notify.payload:
-                                event = self.workflow_events_map.get(notify.payload)
+                            if payload:
+                                event = self.workflow_events_map.get(payload)
                                 if event is None:
                                     continue
                                 event.set()
                                 dbos_logger.debug(
-                                    f"Signaled workflow_events event for {notify.payload}"
+                                    f"Signaled workflow_events event for {payload}"
                                 )
                         elif channel == _dbos_streams_channel:
-                            if notify.payload:
-                                event = self.streams_map.get(notify.payload)
+                            if payload:
+                                event = self.streams_map.get(payload)
                                 if event is None:
                                     continue
                                 event.set()
                                 dbos_logger.debug(
-                                    f"Signaled streams event for {notify.payload}"
+                                    f"Signaled streams event for {payload}"
                                 )
                         else:
                             dbos_logger.error(f"Unknown channel: {channel}")

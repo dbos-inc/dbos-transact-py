@@ -48,6 +48,7 @@ from dbos import (
     run_dbos_database_migrations,
 )
 from dbos._core import execute_dequeued_workflow
+from dbos._pg_driver import create_postgres_engine
 from dbos._schemas.system_database import SystemSchema
 from dbos._sys_db import SystemDatabase
 from dbos._sys_db_postgres import PostgresSystemDatabase
@@ -69,6 +70,43 @@ def using_sqlite() -> bool:
     return os.environ.get("DBOS_DATABASE", None) == "SQLITE"
 
 
+def using_pg8000() -> bool:
+    """Whether to run on pg8000, where psycopg need not be installed."""
+    return os.environ.get("DBOS_DATABASE", None) == "PG8000"
+
+
+# The Postgres driver under test.
+PG_DRIVER = "postgresql+pg8000" if using_pg8000() else "postgresql+psycopg"
+# The same in a URL, where psycopg is the default and need not be named.
+PG_URL_DRIVER = "postgresql+pg8000" if using_pg8000() else "postgresql"
+# The same for async engines, which pg8000 has none of.
+ASYNC_PG_DRIVER = "postgresql+asyncpg" if using_pg8000() else "postgresql+psycopg"
+
+
+def driver_error(sqlstate: str, message: str = "") -> Exception:
+    """The error the driver under test raises for a server error."""
+    if using_pg8000():
+        import pg8000
+
+        server_error: Exception = pg8000.ProgrammingError({"C": sqlstate, "M": message})
+        return server_error
+    import psycopg
+
+    return psycopg.errors.lookup(sqlstate)(message)
+
+
+def driver_operational_error(message: str) -> Exception:
+    """The error the driver under test raises for a connection it lost or never made."""
+    if using_pg8000():
+        import pg8000
+
+        lost: Exception = pg8000.OperationalError(message)
+        return lost
+    import psycopg
+
+    return psycopg.OperationalError(message)
+
+
 def using_sharding() -> bool:
     """Whether the system database is a sharded one behind a router (requires dbos-enterprise)."""
     return os.environ.get("DBOS_DATABASE", None) == "SHARDED"
@@ -85,6 +123,13 @@ def sharded_system_url() -> str:
 def skip_with_sqlite() -> None:
     if using_sqlite():
         pytest.skip("Skipping test when testing SQLite")
+
+
+@pytest.fixture()
+def skip_with_pg8000() -> None:
+    """For tests of psycopg itself, such as libpq connection options."""
+    if using_pg8000():
+        pytest.skip("Skipping test when testing pg8000")
 
 
 @pytest.fixture()
@@ -121,11 +166,11 @@ def postgres_urls() -> Tuple[str, str]:
     password = quote(os.environ.get("PGPASSWORD", "dbos"), safe="")
     name = f"dbostestpy{worker_suffix()}"
     return (
-        f"postgresql://postgres:{password}@localhost:5432/{name}",
+        f"{PG_URL_DRIVER}://postgres:{password}@localhost:5432/{name}",
         (
             sharded_system_url()
             if using_sharding()
-            else f"postgresql+psycopg://postgres:{password}@localhost:5432/{name}_dbos_sys"
+            else f"{PG_DRIVER}://postgres:{password}@localhost:5432/{name}_dbos_sys"
         ),
     )
 
@@ -176,7 +221,7 @@ def db_engine() -> Generator[sa.Engine, Any, None]:
         # Requested only by tests that branch away from it under SQLite.
         engine = sa.create_engine("sqlite://")
     else:
-        engine = sa.create_engine(
+        engine = create_postgres_engine(
             sa.make_url(postgres_urls()[1]).set(database="postgres"),
             connect_args={
                 "connect_timeout": 30,
@@ -214,10 +259,8 @@ def _reset_sharded_run_user_database(drop: bool) -> None:
     user_db_url = postgres_urls()[0]
     name = str(sa.make_url(user_db_url).database)
     # db_engine points at the router in sharded runs, which serves only the system database.
-    engine = sa.create_engine(
-        sa.make_url(user_db_url).set(
-            drivername="postgresql+psycopg", database="postgres"
-        ),
+    engine = create_postgres_engine(
+        sa.make_url(user_db_url).set(drivername=PG_DRIVER, database="postgres"),
         connect_args={"connect_timeout": 30},
     )
     try:
@@ -242,8 +285,8 @@ def _truncate_user_database(user_database_url: str) -> None:
     """Empty every table in the shared user database, leaving its schemas intact.
 
     Stale datasource_outputs would let a reused workflow ID replay."""
-    engine = sa.create_engine(
-        sa.make_url(user_database_url).set(drivername="postgresql+psycopg"),
+    engine = create_postgres_engine(
+        sa.make_url(user_database_url).set(drivername=PG_DRIVER),
         connect_args={"connect_timeout": 30},
     )
     try:
@@ -385,8 +428,8 @@ def ensure_user_database() -> None:
     """Create the shared user database if a drop_test_databases test removed it.
 
     For tests connecting to it directly, which DBOS is not there to recreate it for."""
-    url = sa.make_url(postgres_urls()[0]).set(drivername="postgresql+psycopg")
-    engine = sa.create_engine(
+    url = sa.make_url(postgres_urls()[0]).set(drivername=PG_DRIVER)
+    engine = create_postgres_engine(
         url.set(database="postgres"), connect_args={"connect_timeout": 30}
     )
     try:

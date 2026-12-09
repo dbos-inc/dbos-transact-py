@@ -28,6 +28,11 @@ jobs:
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
         dbos-database: ['SQLITE', 'POSTGRES']
+        include:
+          - python-version: '3.10'
+            dbos-database: 'PG8000'
+          - python-version: '3.14'
+            dbos-database: 'PG8000'
     services:
       # Postgres service container
       postgres:
@@ -100,6 +105,12 @@ jobs:
       # Pyright is used by Pylance, so verify it works with DBOS application code.
     - name: Check Types With Pyright
       run: pdm run pyright tests -p pyrightconfig.test.json
+      working-directory: ./
+
+      # A user of pg8000 may exclude psycopg, so nothing on that driver may need it.
+    - name: Uninstall psycopg
+      if: matrix.dbos-database == 'PG8000'
+      run: pdm run python -m ensurepip && pdm run python -m pip uninstall -y psycopg psycopg-binary
       working-directory: ./
 
     - name: Run Unit Tests

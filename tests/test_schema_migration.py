@@ -35,7 +35,7 @@ from dbos._serialization import DefaultSerializer
 from dbos._sys_db import SystemDatabase
 from dbos.cli.migration import print_dbos_migrations, print_dbos_user_role_sql
 
-from .conftest import postgres_urls, using_sharding
+from .conftest import PG_DRIVER, PG_URL_DRIVER, postgres_urls, using_sharding
 
 pytestmark = pytest.mark.skipif(
     using_sharding(),
@@ -834,7 +834,7 @@ def test_migrate(db_engine: sa.Engine, skip_with_sqlite: None) -> None:
     role_password = "migrate_test_password"
 
     # Verify migration is agnostic to driver name (under the hood it uses postgresql+psycopg)
-    db_url = db_engine.url.set(database=database_name).set(drivername="postgresql")
+    db_url = db_engine.url.set(database=database_name).set(drivername=PG_URL_DRIVER)
     db_url_string = db_url.render_as_string(hide_password=False)
 
     # Test with different system schema names
@@ -923,7 +923,7 @@ def test_programmatic_migration(
     role_password = "migrate_test_password"
 
     # Verify migration is agnostic to driver name (under the hood it uses postgresql+psycopg)
-    db_url = db_engine.url.set(database=database_name).set(drivername="postgresql")
+    db_url = db_engine.url.set(database=database_name).set(drivername=PG_URL_DRIVER)
 
     # Drop the DBOS database if it exists. Create a test role with no permissions.
     with db_engine.connect() as connection:
@@ -1005,7 +1005,7 @@ def test_concurrent_migrations(db_engine: sa.Engine, skip_with_sqlite: None) -> 
         conn.execute(sa.text(f"DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"))
 
     sys_url = db_engine.url.set(
-        drivername="postgresql+psycopg", database=db_name
+        drivername=PG_DRIVER, database=db_name
     ).render_as_string(hide_password=False)
 
     def create_and_migrate(index: int) -> None:
@@ -1370,7 +1370,7 @@ def test_migrate_print_migrations_all(
         )
 
     # A real migration now considers the database up to date
-    engine = sa.create_engine(db_url.set(drivername="postgresql+psycopg"))
+    engine = sa.create_engine(db_url.set(drivername=PG_DRIVER))
     try:
         assert should_migrate(engine, "dbos", True) is False
         with engine.connect() as conn:
@@ -1506,7 +1506,7 @@ def test_migrate_print_custom_schema(
                 ["psql", db_url_string, "-v", "ON_ERROR_STOP=1", "-q", "-f", f.name]
             )
 
-    engine = sa.create_engine(db_url.set(drivername="postgresql+psycopg"))
+    engine = sa.create_engine(db_url.set(drivername=PG_DRIVER))
     try:
         assert should_migrate(engine, schema, True) is False
     finally:
@@ -1514,7 +1514,7 @@ def test_migrate_print_custom_schema(
 
     # The app role can query the DBOS schema
     app_engine = sa.create_engine(
-        db_url.set(drivername="postgresql+psycopg")
+        db_url.set(drivername=PG_DRIVER)
         .set(username="my-app-role")
         .set(password="app_role_pwd")
     )
@@ -1620,7 +1620,7 @@ def test_migrate_print_from_migration(
             ["psql", db_url_string, "-v", "ON_ERROR_STOP=1", "-q", "-f", f.name]
         )
 
-    engine = sa.create_engine(db_url.set(drivername="postgresql+psycopg"))
+    engine = sa.create_engine(db_url.set(drivername=PG_DRIVER))
     try:
         assert should_migrate(engine, "dbos", True) is False
         with engine.connect() as conn:
@@ -1683,7 +1683,7 @@ def _create_unmigrated_database(db_engine: sa.Engine, database_name: str) -> str
         connection.execute(sa.text(f"CREATE DATABASE {database_name}"))
     return (
         db_engine.url.set(database=database_name)
-        .set(drivername="postgresql+psycopg")
+        .set(drivername=PG_DRIVER)
         .render_as_string(hide_password=False)
     )
 
@@ -1771,7 +1771,7 @@ def test_run_migrations_false_does_not_create_database(
     _drop_database(db_engine, database_name)
     system_database_url = (
         db_engine.url.set(database=database_name)
-        .set(drivername="postgresql+psycopg")
+        .set(drivername=PG_DRIVER)
         .render_as_string(hide_password=False)
     )
     try:

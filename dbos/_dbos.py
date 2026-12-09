@@ -92,6 +92,7 @@ from ._core import (
 from ._datasource import AsyncSQLAlchemyDatasource, SQLAlchemyDatasource
 from ._enqueue_options import EnqueueOptions
 from ._migration import get_dbos_schema_permissions_sql
+from ._pg_driver import create_postgres_engine, postgres_url
 from ._queue import (
     _INTERNAL_QUEUE_CONSTRUCTION,
     Queue,
@@ -881,11 +882,11 @@ class DBOS:
             sys_db.destroy()
         if not application_role:
             return
-        url = sa.make_url(system_database_url).set(drivername="postgresql+psycopg")
+        url = postgres_url(system_database_url)
         dbos_logger.info(
             f"Granting permissions for the {schema} schema to {application_role} in database {url}"
         )
-        engine = sa.create_engine(url)
+        engine = create_postgres_engine(url)
         try:
             with engine.connect().execution_options(
                 isolation_level="AUTOCOMMIT"

@@ -27,7 +27,6 @@ from typing import (
 )
 from unittest.mock import MagicMock, call
 
-import psycopg
 import pytest
 import sqlalchemy as sa
 from opentelemetry import context as otel_context
@@ -60,7 +59,14 @@ from dbos._sys_db import db_retry
 from dbos._utils import retriable_sqlite_exception
 from tests import client_collateral
 from tests.client_collateral import event_test, retrieve_test, send_test
-from tests.conftest import TestOtelType, using_sharding, wait_for_client_listener
+from tests.conftest import (
+    ASYNC_PG_DRIVER,
+    PG_URL_DRIVER,
+    TestOtelType,
+    driver_operational_error,
+    using_sharding,
+    wait_for_client_listener,
+)
 
 
 class Person(TypedDict):
@@ -626,7 +632,7 @@ def test_client_no_listener_by_default(client: DBOSClient) -> None:
 
 # Nothing listens here, so connecting fails fast.
 _UNREACHABLE_SYSTEM_DATABASE_URL = (
-    "postgresql://postgres:dbos@127.0.0.1:59999/dbostestpy_lazy_dbos_sys"
+    f"{PG_URL_DRIVER}://postgres:dbos@127.0.0.1:59999/dbostestpy_lazy_dbos_sys"
 )
 
 
@@ -682,7 +688,7 @@ def test_client_lazy_rejects_listen_notify(config: DBOSConfig) -> None:
 
 def _connection_error() -> DBAPIError:
     return OperationalError(
-        "SELECT 1", None, psycopg.OperationalError("connection failed")
+        "SELECT 1", None, driver_operational_error("connection failed")
     )
 
 
@@ -742,7 +748,7 @@ def test_db_retry_connection_error_opt_out() -> None:
     lookalike = OperationalError(
         "INSERT INTO dbos.workflow_status (inputs) VALUES (%(inputs)s)",
         {"inputs": '{"args": ["database is locked"]}'},
-        psycopg.OperationalError("connection failed"),
+        driver_operational_error("connection failed"),
     )
     assert not retriable_sqlite_exception(lookalike)
     with pytest.raises(DBAPIError):
@@ -1171,8 +1177,8 @@ def test_enqueue_in_transaction_deduplication(
     wfid2 = str(uuid.uuid4())
     options["workflow_id"] = wfid2
     with client._sys_db.engine.connect() as conn:
-        with conn.begin():
-            with pytest.raises(Exception) as exc_info:
+        with pytest.raises(Exception) as exc_info:
+            with conn.begin():
                 client.enqueue_in_transaction(conn, options, "def")
     assert (
         f"Workflow {wfid2} was deduplicated due to an existing workflow in queue test_queue with deduplication ID {dedup_id}."
@@ -1292,7 +1298,9 @@ async def test_enqueue_in_transaction_run_sync(
         "workflow_id": wfid,
     }
 
-    async_engine = create_async_engine(client._sys_db.engine.url)
+    async_engine = create_async_engine(
+        client._sys_db.engine.url.set(drivername=ASYNC_PG_DRIVER)
+    )
     try:
         async with async_engine.connect() as conn:
             async with conn.begin():
@@ -1566,7 +1574,9 @@ async def test_send_in_transaction_run_sync(
     handle = await asyncio.to_thread(start_workflow)
     wfid = handle.get_workflow_id()
 
-    async_engine = create_async_engine(client._sys_db.engine.url)
+    async_engine = create_async_engine(
+        client._sys_db.engine.url.set(drivername=ASYNC_PG_DRIVER)
+    )
     try:
         async with async_engine.connect() as conn:
             async with conn.begin():
@@ -1619,7 +1629,7 @@ def test_enqueue_with_priority(dbos: DBOS, client: DBOSClient) -> None:
 def test_client_bad_url() -> None:
     with pytest.raises(DBAPIError) as exc_info:
         DBOSClient(
-            system_database_url="postgresql://postgres:fakepassword@localhost:5433/fake_database"
+            system_database_url=f"{PG_URL_DRIVER}://postgres:fakepassword@localhost:5433/fake_database"
         )
 
 

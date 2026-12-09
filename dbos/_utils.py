@@ -6,9 +6,8 @@ import sys
 import threading
 import uuid
 from types import TracebackType
-from typing import Optional, Set, Tuple, Type
+from typing import Any, Optional, Set, Tuple, Type
 
-import psycopg
 from sqlalchemy.dialects.postgresql.base import PGDialect
 from sqlalchemy.exc import DBAPIError
 
@@ -205,53 +204,61 @@ def quote_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def sqlstate(driver_error: Optional[BaseException]) -> Optional[str]:
+    """A driver error's SQLSTATE, if the server sent one: psycopg and asyncpg report it as
+    sqlstate, psycopg2 as pgcode, and pg8000 as field C of the server's message."""
+    code: Any = getattr(driver_error, "sqlstate", None) or getattr(
+        driver_error, "pgcode", None
+    )
+    if code is None and driver_error is not None and driver_error.args:
+        fields = driver_error.args[0]
+        if isinstance(fields, dict):
+            code = fields.get("C")
+    return code if isinstance(code, str) else None
+
+
 def retriable_postgres_exception(e: Exception) -> bool:
     if not isinstance(e, DBAPIError):
         return False
     if e.connection_invalidated:
         return True
+    pgcode = sqlstate(e.orig) or ""
     # The server ended a session left idle in a transaction; the transaction rolled back, so rerun it.
-    if getattr(e.orig, "sqlstate", None) == "25P03":
+    if pgcode == "25P03":
         return True
-    if isinstance(e.orig, psycopg.OperationalError):
-        driver_error: psycopg.OperationalError = e.orig
-        pgcode = driver_error.sqlstate or ""
+    # Through any other driver, these codes may be permanent: CockroachDB's 08P01 is an oversized message.
+    if type(e.orig).__module__.partition(".")[0] not in ("psycopg", "pg8000"):
+        return False
+    # Only client-side failures go by class and text, as a server's message can quote program data.
+    class_names = {c.__name__ for c in type(e.orig).__mro__}
+    if "OperationalError" in class_names:
         # Failure to establish connection
-        if "connection failed" in str(driver_error):
+        if "connection failed" in str(e.orig):
             return True
         # Error within database transaction
-        elif "server closed the connection unexpectedly" in str(driver_error):
+        if "server closed the connection unexpectedly" in str(e.orig):
             return True
         # Connection timeout
-        if isinstance(driver_error, psycopg.errors.ConnectionTimeout):
+        if "ConnectionTimeout" in class_names:
             return True
-        # Insufficient resources
-        elif pgcode.startswith("53"):
-            return True
-        # Connection exception
-        elif pgcode.startswith("08"):
-            return True
-        # Query canceled (a statement timeout or an explicit cancel); retrying would undo it
-        elif pgcode == "57014":
-            return False
-        # Operator intervention
-        elif pgcode.startswith("57"):
-            return True
-        # Deadlock detected; the transaction rolled back, so rerun it
-        elif pgcode == "40P01":
-            return True
-        else:
-            return False
-    else:
+    # Query canceled (a statement timeout or an explicit cancel); retrying would undo it
+    if pgcode == "57014":
         return False
+    return (
+        # Deadlock detected; the transaction rolled back, so rerun it
+        pgcode == "40P01"
+        # Insufficient resources
+        or pgcode.startswith("53")
+        # Connection exception
+        or pgcode.startswith("08")
+        # Operator intervention
+        or pgcode.startswith("57")
+    )
 
 
 def serialization_failure(e: Exception) -> bool:
-    """SQLSTATE 40001, as psycopg (sqlstate) and psycopg2 (pgcode) report it."""
-    if not isinstance(e, DBAPIError):
-        return False
-    orig = e.orig
-    return "40001" in (getattr(orig, "sqlstate", None), getattr(orig, "pgcode", None))
+    """Whether e is a database error with SQLSTATE 40001."""
+    return isinstance(e, DBAPIError) and sqlstate(e.orig) == "40001"
 
 
 def retriable_sqlite_exception(e: Exception) -> bool:

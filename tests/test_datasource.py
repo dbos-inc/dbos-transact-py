@@ -10,11 +10,9 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, AsyncGenerator, Generator, Optional, Union, cast
 
-import psycopg
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
-from psycopg.errors import SerializationFailure
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError, OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -44,16 +42,22 @@ from dbos._error import (
     DBOSInitializationError,
     DBOSWorkflowConflictIDError,
 )
+from dbos._pg_driver import create_postgres_engine
 from dbos._schemas.system_database import SystemSchema
 from dbos._serialization import deserialize_value
 from dbos._sys_db import WorkflowStatusString
 from tests.conftest import (
+    ASYNC_PG_DRIVER,
+    PG_DRIVER,
+    driver_error,
+    driver_operational_error,
     ensure_user_database,
     keep_datasource_checkpoints,
     postgres_urls,
     reexecute_workflow_by_id,
     retry_until_success,
     retry_until_success_async,
+    using_pg8000,
 )
 
 # ---------------------------------------------------------------------------
@@ -141,10 +145,8 @@ def _skip_if_pg_unreachable(raw_pg_url: str) -> None:
     try:
         # Probe the maintenance database: the shared application database may have
         # been dropped by a drop_test_databases test, which is not unreachability.
-        engine = sa.create_engine(
-            sa.make_url(raw_pg_url)
-            .set(drivername="postgresql+psycopg")
-            .set(database="postgres"),
+        engine = create_postgres_engine(
+            sa.make_url(raw_pg_url).set(drivername=PG_DRIVER).set(database="postgres"),
             connect_args={"connect_timeout": 3},
         )
         with engine.connect():
@@ -240,9 +242,7 @@ def sync_ds(
         _skip_if_pg_unreachable(url)
         ensure_user_database()
         schema = f"ds_test_{uuid.uuid4().hex[:8]}"
-        ds = SQLAlchemyDatasource.create(
-            url.replace("postgresql://", "postgresql+psycopg://"), schema=schema
-        )
+        ds = SQLAlchemyDatasource.create(url, schema=schema)
         yield ds
         with ds.engine.begin() as conn:
             conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
@@ -267,13 +267,19 @@ async def async_ds(
         _skip_if_pg_unreachable(url)
         ensure_user_database()
         schema = f"ds_test_{uuid.uuid4().hex[:8]}"
-        ds = await AsyncSQLAlchemyDatasource.create(
-            url.replace("postgresql://", "postgresql+psycopg://"), schema=schema
+        # pg8000 has no async API, so without psycopg an async datasource takes an engine.
+        # Unpooled, as an asyncpg connection works only on the event loop that made it.
+        engine = (
+            create_async_engine(
+                sa.make_url(url).set(drivername=ASYNC_PG_DRIVER), poolclass=sa.NullPool
+            )
+            if using_pg8000()
+            else None
         )
+        ds = await AsyncSQLAlchemyDatasource.create(url, engine=engine, schema=schema)
         yield ds
-        async with ds.engine.begin() as conn:
-            await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await ds.engine.dispose()
+        _pg_admin_exec(_pg_admin_url(), f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
 # ---------------------------------------------------------------------------
@@ -520,7 +526,7 @@ def test_sync_ds_retries_on_serialization_error(
         call_count["n"] += 1
         if call_count["n"] <= max_retries:
             raise OperationalError(
-                "Serialization test error", {}, SerializationFailure()
+                "Serialization test error", {}, driver_error("40001")
             )
         return "success"
 
@@ -1031,7 +1037,7 @@ def test_sync_ds_replays_its_own_lost_commit(
             if exc is None and lose_ack["next"]:
                 lose_ack["next"] = False
                 raise OperationalError(
-                    "COMMIT", {}, psycopg.OperationalError(lost_ack_message)
+                    "COMMIT", {}, driver_operational_error(lost_ack_message)
                 )
             return handled
 
@@ -1463,7 +1469,7 @@ async def test_async_ds_retries_on_serialization_error(
         call_count["n"] += 1
         if call_count["n"] <= max_retries:
             raise OperationalError(
-                "Serialization test error", {}, SerializationFailure()
+                "Serialization test error", {}, driver_error("40001")
             )
         return "success"
 
@@ -2043,7 +2049,7 @@ async def test_async_ds_replays_its_own_lost_commit(
             if exc is None and lose_ack["next"]:
                 lose_ack["next"] = False
                 raise OperationalError(
-                    "COMMIT", {}, psycopg.OperationalError(lost_ack_message)
+                    "COMMIT", {}, driver_operational_error(lost_ack_message)
                 )
             return handled
 
@@ -2178,7 +2184,9 @@ def _pg_admin_url() -> str:
     url = postgres_urls()[0]
     _skip_if_pg_unreachable(url)
     ensure_user_database()
-    return url.replace("postgresql://", "postgresql+psycopg://")
+    return (
+        sa.make_url(url).set(drivername=PG_DRIVER).render_as_string(hide_password=False)
+    )
 
 
 def _pg_admin_exec(admin_url: str, *statements: str) -> None:
@@ -2440,7 +2448,9 @@ def test_ds_frozen_migrator_releases_lock(
         finally:
             ds.engine.dispose()
         # The server killed the frozen session, rolling back its migration.
-        with pytest.raises(DBAPIError, match="idle-in-transaction timeout"):
+        # pg8000 reports only that the connection ended.
+        message = "network error" if using_pg8000() else "idle-in-transaction timeout"
+        with pytest.raises(DBAPIError, match=message):
             frozen.execute(sa.text("SELECT 1"))
         frozen.invalidate()
     finally:
@@ -2452,6 +2462,8 @@ async def test_async_ds_run_migrations_false(
     async_ds: AsyncSQLAlchemyDatasource, tmp_path: Any
 ) -> None:
     """Verify-only creation accepts a migrated schema and rejects an unmigrated one."""
+    if using_pg8000() and async_ds.schema is not None:
+        pytest.skip("Creates async datasources by URL, which needs psycopg")
     url = async_ds.engine.url.render_as_string(hide_password=False)
     verified = await AsyncSQLAlchemyDatasource.create(
         url, schema=async_ds.schema, run_migrations=False

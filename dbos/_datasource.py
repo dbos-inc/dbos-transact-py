@@ -37,6 +37,7 @@ from dbos._context import (
 )
 from dbos._datasource_migration import migrate_datasource_database
 from dbos._error import DBOSException, DBOSWorkflowConflictIDError
+from dbos._pg_driver import prepare_engine
 from dbos._schemas.datasource_database import datasource_outputs_table
 from dbos._serialization import (
     DBOSDefaultSerializer,
@@ -660,7 +661,7 @@ class SQLAlchemyDatasource(ABC):
         self.dialect = sq if database_url.startswith("sqlite") else pg
         self.schema = _resolve_schema(database_url, schema)
         if engine:
-            self.engine = engine
+            self.engine = prepare_engine(engine)
             self.created_engine = False
         else:
             self.engine = self._create_engine(database_url, engine_kwargs)

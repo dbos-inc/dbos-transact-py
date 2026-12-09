@@ -279,7 +279,9 @@ def test_import_archived_calls_enterprise(
     assert handle.workflow_id == workflow_id and handle.get_result() == 5
 
 
-def test_cockroach_client_refuses_archive(skip_with_sharding_here: None) -> None:
+def test_cockroach_client_refuses_archive(
+    skip_with_sharding_here: None, skip_with_pg8000: None
+) -> None:
     with pytest.raises(DBOSException, match="not supported on CockroachDB"):
         DBOSClient(
             system_database_url="cockroachdb://root@localhost:26257/unused",

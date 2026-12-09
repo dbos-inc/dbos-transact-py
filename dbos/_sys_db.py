@@ -33,7 +33,6 @@ from typing import (
 )
 
 import sqlalchemy as sa
-from psycopg import errors as pg_errors
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -47,6 +46,7 @@ from dbos._utils import (
     retriable_sqlite_exception,
     serialization_failure,
     sqlite_has_subsec,
+    sqlstate,
 )
 
 from ._context import (
@@ -79,6 +79,7 @@ from ._error import (
 )
 from ._logger import dbos_logger
 from ._outcome import NoResult
+from ._pg_driver import prepare_engine
 from ._schemas import SCHEMA_PLACEHOLDER
 from ._schemas.system_database import SystemSchema
 from ._serialization import (
@@ -989,7 +990,12 @@ class SystemDatabase(ABC):
         # Hot-path statements, compiled once; see _execute_prepared.
         self._prepared_statements: Dict[
             Tuple[str, Tuple[str, ...]],
-            Tuple[str, Dict[str, Callable[[Any], Any]], Dict[str, Any]],
+            Tuple[
+                str,
+                Dict[str, Callable[[Any], Any]],
+                Dict[str, Any],
+                Optional[List[str]],
+            ],
         ] = {}
         # Statement timeout for observability reads, in ms. Unset takes the default; non-positive disables the cap.
         _validate_observability_query_timeout_sec(observability_query_timeout_sec)
@@ -1027,7 +1033,7 @@ class SystemDatabase(ABC):
 
         self._destroyed = False
         if engine:
-            base_engine = engine
+            base_engine = prepare_engine(engine)
             self.created_engine = False
         else:
             base_engine = self._create_engine(system_database_url, engine_kwargs)
@@ -1296,13 +1302,17 @@ class SystemDatabase(ABC):
                     processors[bind_name] = processor
                 if bind_name not in values:
                     constants[bind_name] = bind.value
-            prepared = (str(compiled), processors, constants)
+            # The parameters in order, for a driver that takes them by position.
+            positions = compiled.positiontup
+            prepared = (str(compiled), processors, constants, positions)
             self._prepared_statements[key] = prepared
-        sql, processors, constants = prepared
+        sql, processors, constants, positions = prepared
         params = {
             k: processors[k](v) if k in processors else v
             for k, v in {**constants, **values}.items()
         }
+        if positions is not None:
+            return connection.exec_driver_sql(sql, tuple(params[k] for k in positions))
         return connection.exec_driver_sql(sql, params)
 
     def _key_conflict(self, *columns: Any) -> List[Any]:
@@ -5682,11 +5692,11 @@ class SystemDatabase(ABC):
 
     def is_lock_conflict(self, error: DBAPIError) -> bool:
         """Whether a dequeue failed because another worker holds the rows it needs."""
-        return isinstance(error.orig, pg_errors.LockNotAvailable)
+        return sqlstate(error.orig) == "55P03"
 
     def is_serialization_conflict(self, error: DBAPIError) -> bool:
         """Whether a dequeue failed on a serialization conflict with a concurrent one."""
-        return isinstance(error.orig, pg_errors.SerializationFailure)
+        return sqlstate(error.orig) == "40001"
 
     def _is_latest_version(
         self, app_version: str, c: Optional[sa.Connection] = None
@@ -7024,34 +7034,29 @@ class SystemDatabase(ABC):
 
         start_time = int(time.time() * 1000)
         owner_xid = current_owner_xid(workflow_uuid)
-        conflicted = False
         while True:
-            if conflicted:
-                # Waits here, once the conflicting transaction has rolled back; see write_stream_from_step.
-                time.sleep(random.uniform(0, 0.005))
-            with self.engine.begin() as c:
-
-                recorded_output = self._check_operation_execution_txn(
-                    workflow_uuid, function_id, function_name, conn=c
-                )
-                if recorded_output is not None:
-                    dbos_logger.debug(
-                        f"Replaying writeStream, id: {function_id}, key: {key}"
+            try:
+                with self.engine.begin() as c:
+                    recorded_output = self._check_operation_execution_txn(
+                        workflow_uuid, function_id, function_name, conn=c
                     )
-                    self._raise_recorded_error(recorded_output)
-                    return
+                    if recorded_output is not None:
+                        dbos_logger.debug(
+                            f"Replaying writeStream, id: {function_id}, key: {key}"
+                        )
+                        self._raise_recorded_error(recorded_output)
+                        return
 
-                output: OperationResultInternal = {
-                    "workflow_uuid": workflow_uuid,
-                    "function_id": function_id,
-                    "function_name": function_name,
-                    "started_at_epoch_ms": start_time,
-                    "output": None,
-                    "error": None,
-                    "serialization": None,
-                    "child_workflow_id": None,
-                }
-                try:
+                    output: OperationResultInternal = {
+                        "workflow_uuid": workflow_uuid,
+                        "function_id": function_id,
+                        "function_name": function_name,
+                        "started_at_epoch_ms": start_time,
+                        "output": None,
+                        "error": None,
+                        "serialization": None,
+                        "child_workflow_id": None,
+                    }
                     self._write_stream_value_txn(
                         c,
                         workflow_uuid,
@@ -7062,15 +7067,16 @@ class SystemDatabase(ABC):
                         owner_xid,
                         step=output,
                     )
-                except sa.exc.IntegrityError as e:
-                    # Only an offset conflict is worth retrying; see write_stream_from_step.
-                    if not self._is_unique_constraint_violation(e):
-                        raise
-                    dbos_logger.debug(
-                        f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
-                    )
-                    conflicted = True
-                    continue
+            # Caught outside the transaction, as pg8000 cannot commit one that failed.
+            except sa.exc.IntegrityError as e:
+                # Only an offset conflict is worth retrying; see write_stream_from_step.
+                if not self._is_unique_constraint_violation(e):
+                    raise
+                dbos_logger.debug(
+                    f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
+                )
+                time.sleep(random.uniform(0, 0.005))
+                continue
             self._signal_notification(_dbos_streams_channel, f"{workflow_uuid}::{key}")
             return
 
