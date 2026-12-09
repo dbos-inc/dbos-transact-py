@@ -1655,9 +1655,9 @@ ALTER TABLE {quoted_schema}."workflow_schedules" ADD COLUMN IF NOT EXISTS "queue
 
 
 def get_dbos_migration_hundredforty(quoted_schema: str, is_cockroach: bool) -> str:
-    # Lists one durable object's workflows; ordinary workflows add no entries.
+    # Lists one type of durable object's workflows by date; ordinary workflows add no entries.
     c = _concurrently(is_cockroach)
-    return f'CREATE INDEX {c} IF NOT EXISTS "idx_workflow_status_object" ON {quoted_schema}."workflow_status" ("object_name", "object_id", "created_at") INCLUDE ("application_name") WHERE "object_name" IS NOT NULL'
+    return f'CREATE INDEX {c} IF NOT EXISTS "idx_workflow_status_object" ON {quoted_schema}."workflow_status" ("object_name", "created_at") INCLUDE ("application_name") WHERE "object_name" IS NOT NULL'
 
 
 def get_dbos_migration_hundredfortyone(quoted_schema: str, is_cockroach: bool) -> str:
@@ -1786,7 +1786,7 @@ ALTER FUNCTION {quoted_schema}.enqueue_workflow(
 
 
 def get_dbos_migration_hundredfortytwo(quoted_schema: str, is_cockroach: bool) -> str:
-    # Lists workflows by object ID alone, whatever the object's type.
+    # Lists workflows by object ID, with or without the object's type.
     c = _concurrently(is_cockroach)
     return f'CREATE INDEX {c} IF NOT EXISTS "idx_workflow_status_object_id" ON {quoted_schema}."workflow_status" ("object_id", "created_at") INCLUDE ("application_name") WHERE "object_id" IS NOT NULL'
 
@@ -2401,7 +2401,7 @@ ALTER TABLE workflow_schedules ADD COLUMN "object_id" TEXT DEFAULT NULL;
 ALTER TABLE workflow_schedules ADD COLUMN "queue_partition_key" TEXT DEFAULT NULL;
 """
 
-sqlite_migration_hundredforty = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object" ON "workflow_status" ("object_name", "object_id", "created_at", "application_name") WHERE "object_name" IS NOT NULL'
+sqlite_migration_hundredforty = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object" ON "workflow_status" ("object_name", "created_at", "application_name") WHERE "object_name" IS NOT NULL'
 
 sqlite_migration_hundredfortytwo = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object_id" ON "workflow_status" ("object_id", "created_at", "application_name") WHERE "object_id" IS NOT NULL'
 
