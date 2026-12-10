@@ -7,7 +7,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import OperationalError
 
-from dbos import DBOS, DBOSConfig, SetEnqueueOptions, SetWorkflowID
+from dbos import DBOS, DBOSConfig, SetEnqueueOptions, SetWorkflowID, WorkflowHandle
 from dbos._error import (
     DBOSAwaitedWorkflowCancelledError,
     DBOSNonExistentWorkflowsError,
@@ -15,6 +15,7 @@ from dbos._error import (
 from dbos._schemas.system_database import SystemSchema
 from tests.conftest import (
     reexecute_workflow_by_id,
+    retry_until_success,
     set_workflow_status,
     using_sqlite,
 )
@@ -544,8 +545,12 @@ def test_cascade_cancel_reaches_the_caller(
     try:
         with SetWorkflowID(root):
             root_handle = DBOS.start_workflow(root_workflow)
+        # The root starts the caller, so it may not exist yet.
+        caller_handle: WorkflowHandle[str] = retry_until_success(
+            lambda: DBOS.retrieve_workflow(caller), interval=0.1, max_attempts=100
+        )
         with pytest.raises(DBOSAwaitedWorkflowCancelledError):
-            DBOS.retrieve_workflow(caller).get_result()
+            caller_handle.get_result()
     finally:
         release.set()
     with pytest.raises(DBOSAwaitedWorkflowCancelledError):
