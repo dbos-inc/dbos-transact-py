@@ -3,7 +3,7 @@ import contextlib
 import threading
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
 
 import pytest
 import sqlalchemy as sa
@@ -18,6 +18,7 @@ from dbos import (
     SetWorkflowID,
     SQLAlchemyDatasource,
 )
+from dbos import _workflow_commands as workflow_commands
 from dbos._datasource import _checkpoint_id
 from dbos._error import (
     DBOSAwaitedWorkflowCancelledError,
@@ -30,6 +31,7 @@ from dbos._sys_db import WorkflowStatusString
 from dbos._utils import INTERNAL_QUEUE_NAME
 from tests.conftest import (
     keep_datasource_checkpoints,
+    reexecute_workflow_by_id,
     retry_until_success,
     retry_until_success_async,
     set_workflow_status,
@@ -818,6 +820,92 @@ def test_rewind_drops_datasource_checkpoints(
         # The first transaction on each datasource replayed, the second ran again.
         assert table_rows(first.engine) == ["a", "c", "c"]
         assert table_rows(second.engine) == ["b", "d", "d"]
+
+
+def track_sys_db_transactions(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], bool]:
+    """Whether the calling thread has a system database transaction open."""
+    engine = dbos._sys_db.engine
+    real_begin = engine.begin
+    depth = threading.local()
+
+    @contextlib.contextmanager
+    def begin(*args: Any, **kwargs: Any) -> Iterator[sa.Connection]:
+        depth.n = getattr(depth, "n", 0) + 1
+        try:
+            with real_begin(*args, **kwargs) as c:
+                yield c
+        finally:
+            depth.n -= 1
+
+    monkeypatch.setattr(engine, "begin", begin)
+    return lambda: getattr(depth, "n", 0) > 0
+
+
+def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
+    config: DBOSConfig,
+    cleanup_test_databases: None,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """From a workflow, the checkpoints are dropped before the step's transaction, and
+    a replay of the recorded rewind neither drops them again nor checks the target,
+    which the rewind left ENQUEUED."""
+    with launched_with_datasources(config, tmp_path, 1, keep_checkpoints=True) as (
+        dbos,
+        (first,),
+    ):
+        insert_first = inserter(first)
+        in_sys_db_txn = track_sys_db_transactions(dbos, monkeypatch)
+        drops_in_txn: List[bool] = []
+        real_drop = workflow_commands._delete_datasource_checkpoints
+
+        def drop(*args: Any, **kwargs: Any) -> None:
+            drops_in_txn.append(in_sys_db_txn())
+            real_drop(*args, **kwargs)
+
+        monkeypatch.setattr(workflow_commands, "_delete_datasource_checkpoints", drop)
+
+        @DBOS.workflow()
+        def writer(name: str) -> int:
+            first.run_tx_step(None, insert_first, "a")
+            first.run_tx_step(None, insert_first, "b")
+            return run_count(name)
+
+        @DBOS.workflow()
+        def repairer(workflow_id: str) -> str:
+            DBOS.rewind_workflow(
+                workflow_id, start_step=2, queue_name="rewind_from_workflow_gate"
+            )
+            return "rewound"
+
+        workflow_id = start(writer, "from_workflow")
+        assert datasource_checkpoints(first, workflow_id) == [1, 2]
+
+        repairer_id = str(uuid.uuid4())
+        with paused_queue("rewind_from_workflow_gate"):
+            with SetWorkflowID(repairer_id):
+                assert DBOS.start_workflow(repairer, workflow_id).get_result() == (
+                    "rewound"
+                )
+            assert datasource_checkpoints(first, workflow_id) == [1]
+            assert drops_in_txn == [False]
+            assert DBOS.get_workflow_status(workflow_id).status == "ENQUEUED"  # type: ignore[union-attr]
+
+            # Replay only the repairer: recovery would also re-enqueue the gate's
+            # blocker, freeing the slot the target is waiting for.
+            assert reexecute_workflow_by_id(dbos, repairer_id).get_result() == (
+                "rewound"
+            )
+            assert DBOS.get_workflow_status(workflow_id).status == "ENQUEUED"  # type: ignore[union-attr]
+            assert [
+                s["function_name"] for s in DBOS.list_workflow_steps(repairer_id)
+            ] == ["DBOS.rewindWorkflow"]
+            assert drops_in_txn == [False]
+
+        assert DBOS.retrieve_workflow(workflow_id).get_result() == 2
+        assert table_rows(first.engine) == ["a", "b", "b"]
 
 
 def test_rewind_after_completion_reruns_transactions_past_the_cut(

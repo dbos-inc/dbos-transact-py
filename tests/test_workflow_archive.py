@@ -4,7 +4,7 @@ import asyncio
 import threading
 import time
 import uuid
-from typing import Any, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import pytest
 import sqlalchemy as sa
@@ -268,14 +268,15 @@ def test_import_archived_calls_enterprise(
 
     class FakeEnterprise:
         @staticmethod
-        def import_archived_workflow(*args: Any) -> None:
+        def read_archived_workflow(*args: Any) -> Callable[[Any], None]:
             calls.append(args)
+            return lambda conn: calls.append((conn,))
 
     monkeypatch.setattr(_enterprise, "load", lambda *a, **k: FakeEnterprise)
     archive = _FakeArchive()
     monkeypatch.setattr(dbos, "_workflow_archive", archive)
     handle = DBOS.import_archived_workflow(workflow_id, 123)
-    assert calls == [(dbos._sys_db, archive, workflow_id, 123)]
+    assert calls == [(dbos._sys_db, archive, workflow_id, 123), (None,)]
     assert handle.workflow_id == workflow_id and handle.get_result() == 5
 
 
@@ -310,8 +311,9 @@ def test_import_archived_async_reserves_both_steps_first(
 
     class SlowEnterprise:
         @staticmethod
-        def import_archived_workflow(*args: Any) -> None:
+        def read_archived_workflow(*args: Any) -> Callable[[Any], None]:
             time.sleep(0.3)
+            return lambda conn: None
 
     monkeypatch.setattr(_enterprise, "load", lambda *a, **k: SlowEnterprise)
     monkeypatch.setattr(dbos, "_workflow_archive", _FakeArchive())

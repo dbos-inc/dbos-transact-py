@@ -888,10 +888,10 @@ def test_workflow_command_transient_error_is_retried_not_recorded(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
 ) -> None:
     target_id = str(uuid.uuid4())
-    original_children = dbos._sys_db._get_direct_children
+    original_children = dbos._sys_db._direct_children_txn
     calls = {"count": 0}
 
-    def flaky_children(ids: list[str]) -> list[str]:
+    def flaky_children(c: sa.Connection, ids: list[str]) -> list[str]:
         if ids == [target_id]:
             calls["count"] += 1
             if calls["count"] == 1:
@@ -901,9 +901,9 @@ def test_workflow_command_transient_error_is_retried_not_recorded(
                     Exception("connection lost"),
                     connection_invalidated=True,
                 )
-        return original_children(ids)
+        return original_children(c, ids)
 
-    monkeypatch.setattr(dbos._sys_db, "_get_direct_children", flaky_children)
+    monkeypatch.setattr(dbos._sys_db, "_direct_children_txn", flaky_children)
 
     @DBOS.workflow()
     def canceller() -> None:

@@ -170,6 +170,14 @@ def _count_notifications(client: DBOSClient, workflow_id: str) -> int:
         return len(rows)
 
 
+def _expected_send_key(
+    app: Optional[str], wfid: str, shard_key: Optional[str], step: int, index: int
+) -> str:
+    """<app>:<sender>::<step>::<index>, a sharded sender's key length-prefixed ahead of its ID."""
+    sender = wfid if shard_key is None else f"{len(shard_key)}:{shard_key}:{wfid}"
+    return f"{app}:{sender}::{step}::{index}"
+
+
 def _message_uuids(client: DBOSClient, workflow_id: str) -> List[str]:
     with client._sys_db.engine.connect() as conn:
         rows = conn.execute(
@@ -2770,13 +2778,18 @@ def test_client_send_in_a_workflow_is_keyed_by_its_step(
     def target_workflow() -> None:
         pass
 
+    # The sender's shard key, which a sharded system database puts in the derived key.
+    sender_key: Dict[str, Optional[str]] = {}
+
     @DBOS.workflow()
     def sending_workflow(dest: str) -> None:
+        sender_key["key"] = DBOS.shard_key
         client.send(dest, "unkeyed")
         client.send(dest, "keyed", idempotency_key="caller-key")
 
     @DBOS.workflow()
     async def sending_workflow_async(dest: str) -> None:
+        sender_key["key"] = DBOS.shard_key
         await client.send_async(dest, "unkeyed")
         await client.send_async(dest, "keyed", idempotency_key="caller-key")
 
@@ -2788,11 +2801,9 @@ def test_client_send_in_a_workflow_is_keyed_by_its_step(
 
     app = dbos._sys_db.app_name
     assert app
+    key = _expected_send_key(app, handle.workflow_id, sender_key["key"], 1, 0)
     assert _message_uuids(client, dest.workflow_id) == sorted(
-        [
-            f"{app}:{handle.workflow_id}::1::0::{dest.workflow_id}",
-            f"caller-key::{dest.workflow_id}",
-        ]
+        [f"{key}::{dest.workflow_id}", f"caller-key::{dest.workflow_id}"]
     )
 
 
@@ -2858,12 +2869,16 @@ def test_client_send_bulk_in_a_workflow_keys_each_message(
             SendMessage(dest_b, "third"),
         ]
 
+    sender_key: Dict[str, Optional[str]] = {}
+
     @DBOS.workflow()
     def sending_workflow(dest_a: str, dest_b: str) -> None:
+        sender_key["key"] = DBOS.shard_key
         client.send_bulk(messages_for(dest_a, dest_b))
 
     @DBOS.workflow()
     async def sending_workflow_async(dest_a: str, dest_b: str) -> None:
+        sender_key["key"] = DBOS.shard_key
         await client.send_bulk_async(messages_for(dest_a, dest_b))
 
     dest_a = DBOS.start_workflow(target_workflow)
@@ -2875,14 +2890,15 @@ def test_client_send_bulk_in_a_workflow_keys_each_message(
     handle.get_result()
 
     app = dbos._sys_db.app_name
+    wfid, key = handle.workflow_id, sender_key["key"]
     assert _message_uuids(client, dest_a.workflow_id) == sorted(
         [
-            f"{app}:{handle.workflow_id}::1::0::{dest_a.workflow_id}",
+            f"{_expected_send_key(app, wfid, key, 1, 0)}::{dest_a.workflow_id}",
             f"caller-key::{dest_a.workflow_id}",
         ]
     )
     assert _message_uuids(client, dest_b.workflow_id) == [
-        f"{app}:{handle.workflow_id}::1::2::{dest_b.workflow_id}"
+        f"{_expected_send_key(app, wfid, key, 1, 2)}::{dest_b.workflow_id}"
     ]
 
 
@@ -2894,8 +2910,11 @@ def test_conductor_client_send_in_a_workflow_carries_the_derived_key(
     conductor.send_bulk.return_value = None
     monkeypatch.setattr(client, "_conductor", conductor)
 
+    sender_key: Dict[str, Optional[str]] = {}
+
     @DBOS.workflow()
     def sending_workflow() -> None:
+        sender_key["key"] = DBOS.shard_key
         client.send("dest", "single")
         client.send_bulk(
             [SendMessage("dest", "a"), SendMessage("dest", "b", idempotency_key="k")]
@@ -2903,6 +2922,7 @@ def test_conductor_client_send_in_a_workflow_carries_the_derived_key(
 
     @DBOS.workflow()
     async def sending_workflow_async() -> None:
+        sender_key["key"] = DBOS.shard_key
         await client.send_async("dest", "single")
         await client.send_bulk_async(
             [SendMessage("dest", "a"), SendMessage("dest", "b", idempotency_key="k")]
@@ -2913,11 +2933,11 @@ def test_conductor_client_send_in_a_workflow_carries_the_derived_key(
     handle.get_result()
 
     app = dbos._sys_db.app_name
-    wfid = handle.workflow_id
+    wfid, key = handle.workflow_id, sender_key["key"]
     sent = [c.args[0] for c in conductor.send_bulk.call_args_list]
     assert [[m.idempotency_key for m in batch] for batch in sent] == [
-        [f"{app}:{wfid}::1::0"],
-        [f"{app}:{wfid}::2::0", "k"],
+        [_expected_send_key(app, wfid, key, 1, 0)],
+        [_expected_send_key(app, wfid, key, 2, 0), "k"],
     ]
     monkeypatch.undo()
 
