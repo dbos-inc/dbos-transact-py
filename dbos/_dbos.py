@@ -174,7 +174,6 @@ from ._error import (
     DBOSInitializationError,
     DBOSNonExistentWorkflowError,
     DBOSPatchNondeterminismError,
-    DBOSWorkflowCancelledError,
 )
 from ._event_loop import BackgroundEventLoop
 from ._external_storage import (
@@ -305,7 +304,6 @@ def _write_as_step(
     op: Callable[[Optional[sa.Connection]], T],
     *,
     before: Optional[Callable[[], None]] = None,
-    record_first: bool = False,
 ) -> T:
     sys_db = _get_dbos_instance()._sys_db
 
@@ -329,32 +327,7 @@ def _write_as_step(
             function_name,
             op,
             before=before,
-            record_first=record_first,
         )
-
-
-# Cancel as a step; True when a workflow body cancelled itself, directly or through an ancestor's cascade.
-def _cancel_as_step(
-    step_ctx: Optional[DBOSContext], workflow_ids: List[str], cancel_children: bool
-) -> bool:
-    caller = _calling_workflow_id(step_ctx)
-    reached: List[bool] = []
-
-    def fn(c: Optional[sa.Connection]) -> None:
-        dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
-        reached.append(
-            _get_dbos_instance()._sys_db.cancel_workflows(
-                workflow_ids,
-                cancel_children=cancel_children,
-                caller_workflow_id=caller,
-                conn=c,
-            )
-        )
-
-    # Recorded before the cancel, which ends the caller's ownership when it targets itself.
-    _write_as_step(step_ctx, "DBOS.cancelWorkflow", fn, record_first=True)
-    in_body = step_ctx is not None and step_ctx.is_workflow()
-    return in_body and any(reached)
 
 
 RegisteredJob = Tuple[
@@ -2959,11 +2932,18 @@ class DBOS:
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             check_async("cancel_workflows")
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
-            cancelled_self = _cancel_as_step(step_ctx, workflow_ids, cancel_children)
-            if cancelled_self:
-                raise DBOSWorkflowCancelledError(
-                    f"Workflow {DBOS.workflow_id} cancelled itself"
+            caller = _calling_workflow_id(step_ctx)
+
+            def fn(c: Optional[sa.Connection]) -> None:
+                dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
+                _get_dbos_instance()._sys_db.cancel_workflows(
+                    workflow_ids,
+                    cancel_children=cancel_children,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
+
+            return _write_as_step(step_ctx, "DBOS.cancelWorkflow", fn)
 
     @classmethod
     async def cancel_workflows_async(
@@ -2979,14 +2959,21 @@ class DBOS:
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
             await cls._configure_asyncio_thread_pool()
-            cancelled_self = await asyncio.to_thread(
-                _cancel_as_step, step_ctx, workflow_ids, cancel_children
-            )
-            if cancelled_self:
-                raise DBOSWorkflowCancelledError(
-                    f"Workflow {DBOS.workflow_id} cancelled itself"
+
+            def fn(c: Optional[sa.Connection]) -> None:
+                dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
+                _get_dbos_instance()._sys_db.cancel_workflows(
+                    workflow_ids,
+                    cancel_children=cancel_children,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
+
+            return await asyncio.to_thread(
+                _write_as_step, step_ctx, "DBOS.cancelWorkflow", fn
+            )
 
     @classmethod
     def update_workflow_attributes(

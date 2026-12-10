@@ -7,18 +7,10 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import OperationalError
 
-from dbos import DBOS, DBOSConfig, SetEnqueueOptions, SetWorkflowID, WorkflowHandle
-from dbos._error import (
-    DBOSAwaitedWorkflowCancelledError,
-    DBOSNonExistentWorkflowsError,
-)
+from dbos import DBOS, DBOSConfig, SetEnqueueOptions, SetWorkflowID
+from dbos._error import DBOSNonExistentWorkflowsError
 from dbos._schemas.system_database import SystemSchema
-from tests.conftest import (
-    reexecute_workflow_by_id,
-    retry_until_success,
-    set_workflow_status,
-    using_sqlite,
-)
+from tests.conftest import reexecute_workflow_by_id, set_workflow_status, using_sqlite
 
 QUEUE = "management_steps_queue"
 
@@ -289,13 +281,15 @@ def test_cascade_cancel_from_a_workflow(
         release.set()
 
 
-@pytest.mark.parametrize("action", ["resume", "delete"])
+@pytest.mark.parametrize("action", ["cancel", "resume", "delete"])
 @pytest.mark.parametrize("where", ["workflow", "step"])
 def test_workflow_cannot_target_itself(dbos: DBOS, action: str, where: str) -> None:
     calls = {"n": 0}
 
     def act(wfid: str) -> None:
-        if action == "resume":
+        if action == "cancel":
+            DBOS.cancel_workflow(wfid)
+        elif action == "resume":
             DBOS.resume_workflow(wfid)
         else:
             DBOS.delete_workflow(wfid)
@@ -340,7 +334,11 @@ def test_workflow_cannot_target_itself(dbos: DBOS, action: str, where: str) -> N
         assert steps[0]["output"] == message
 
     # A replay re-raises the recorded refusal without calling the operation again.
-    method = {"resume": "resume_workflows", "delete": "delete_workflows"}[action]
+    method = {
+        "cancel": "cancel_workflows",
+        "resume": "resume_workflows",
+        "delete": "delete_workflows",
+    }[action]
     original = getattr(dbos._sys_db, method)
     replayed = {"n": 0}
 
@@ -364,6 +362,7 @@ async def test_async_workflow_cannot_target_itself(dbos: DBOS) -> None:
         wfid = DBOS.workflow_id or ""
         messages = []
         for call in (
+            lambda: DBOS.cancel_workflows_async([wfid]),
             lambda: DBOS.resume_workflow_async(wfid),
             lambda: DBOS.delete_workflows_async([wfid]),
         ):
@@ -377,18 +376,20 @@ async def test_async_workflow_cannot_target_itself(dbos: DBOS) -> None:
     with SetWorkflowID(wfid):
         handle = await DBOS.start_workflow_async(self_targeting)
     assert await handle.get_result() == [
+        f"Workflow {wfid} cannot cancel itself",
         f"Workflow {wfid} cannot resume itself",
         f"Workflow {wfid} cannot delete itself",
     ]
     steps = await DBOS.list_workflow_steps_async(wfid)
     assert [s["function_name"] for s in steps] == [
+        "DBOS.cancelWorkflow",
         "DBOS.resumeWorkflow",
         "DBOS.deleteWorkflow",
     ]
     assert all(isinstance(s["error"], ValueError) for s in steps)
 
 
-@pytest.mark.parametrize("action", ["delete"])
+@pytest.mark.parametrize("action", ["cancel", "delete"])
 def test_cascade_cannot_reach_the_caller(
     dbos: DBOS, action: str, skip_with_sharding: None
 ) -> None:
@@ -449,119 +450,6 @@ def test_cascade_cannot_reach_the_caller(
         "DBOS.cancelWorkflow" if action == "cancel" else "DBOS.deleteWorkflow"
     ]
     assert isinstance(steps[0]["error"], ValueError)
-
-
-@pytest.mark.parametrize("where", ["workflow", "step"])
-def test_workflow_cancels_itself(
-    dbos: DBOS, where: str, skip_with_sharding: None
-) -> None:
-    after = {"ran": False}
-
-    @DBOS.step()
-    def in_step() -> None:
-        DBOS.cancel_workflow(DBOS.workflow_id or "")
-
-    @DBOS.workflow()
-    def self_cancelling() -> str:
-        if where == "step":
-            in_step()
-        else:
-            DBOS.cancel_workflow(DBOS.workflow_id or "")
-        after["ran"] = True
-        return "finished"
-
-    wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid):
-        handle = DBOS.start_workflow(self_cancelling)
-    with pytest.raises(DBOSAwaitedWorkflowCancelledError):
-        handle.get_result()
-    assert _status(dbos, wfid) == "CANCELLED"
-    assert dbos._sys_db.get_workflow_owner(wfid) is None
-    assert not after["ran"]
-    if where == "workflow":
-        # Recorded in the cancel's own transaction, ahead of the cancel.
-        steps = DBOS.list_workflow_steps(wfid)
-        assert [(s["function_name"], s["error"]) for s in steps] == [
-            ("DBOS.cancelWorkflow", None)
-        ]
-
-
-@pytest.mark.asyncio
-async def test_async_workflow_cancels_itself(
-    dbos: DBOS, skip_with_sharding: None
-) -> None:
-    after = {"ran": False}
-
-    @DBOS.workflow()
-    async def self_cancelling() -> str:
-        await DBOS.cancel_workflows_async([DBOS.workflow_id or ""])
-        after["ran"] = True
-        return "finished"
-
-    wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid):
-        handle = await DBOS.start_workflow_async(self_cancelling)
-    with pytest.raises(DBOSAwaitedWorkflowCancelledError):
-        await handle.get_result()
-    assert _status(dbos, wfid) == "CANCELLED"
-    assert not after["ran"]
-    steps = await DBOS.list_workflow_steps_async(wfid)
-    assert [s["function_name"] for s in steps] == ["DBOS.cancelWorkflow"]
-
-
-def test_cascade_cancel_reaches_the_caller(
-    dbos: DBOS, skip_with_sharding: None
-) -> None:
-    release = threading.Event()
-    sibling_started = threading.Event()
-    root, sibling, caller = (str(uuid.uuid4()) for _ in range(3))
-    after = {"ran": False}
-
-    @DBOS.step()
-    def wait() -> None:
-        assert release.wait(30)
-
-    @DBOS.workflow()
-    def sibling_workflow() -> str:
-        sibling_started.set()
-        wait()
-        return "sibling"
-
-    @DBOS.workflow()
-    def caller_workflow() -> str:
-        DBOS.cancel_workflow(root, cancel_children=True)
-        after["ran"] = True
-        return "caller"
-
-    @DBOS.workflow()
-    def root_workflow() -> None:
-        with SetWorkflowID(sibling):
-            DBOS.start_workflow(sibling_workflow)
-        assert sibling_started.wait(10)
-        with SetWorkflowID(caller):
-            DBOS.start_workflow(caller_workflow)
-        wait()
-
-    try:
-        with SetWorkflowID(root):
-            root_handle = DBOS.start_workflow(root_workflow)
-        # The root starts the caller, so it may not exist yet.
-        caller_handle: WorkflowHandle[str] = retry_until_success(
-            lambda: DBOS.retrieve_workflow(caller), interval=0.1, max_attempts=100
-        )
-        with pytest.raises(DBOSAwaitedWorkflowCancelledError):
-            caller_handle.get_result()
-    finally:
-        release.set()
-    with pytest.raises(DBOSAwaitedWorkflowCancelledError):
-        root_handle.get_result()
-    # The whole tree, the caller included, was cancelled in the caller's step.
-    for wfid in (root, sibling, caller):
-        assert _status(dbos, wfid) == "CANCELLED"
-    assert not after["ran"]
-    assert [s["function_name"] for s in DBOS.list_workflow_steps(caller)] == [
-        "DBOS.cancelWorkflow"
-    ]
 
 
 def test_update_missing_workflow_attributes_is_recorded(dbos: DBOS) -> None:

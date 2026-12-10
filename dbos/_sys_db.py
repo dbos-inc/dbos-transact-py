@@ -2027,9 +2027,7 @@ class SystemDatabase(ABC):
         *,
         caller_workflow_id: Optional[str] = None,
         conn: Optional[sa.Connection] = None,
-    ) -> bool:
-        """Returns whether the cancelled workflows include caller_workflow_id."""
-
+    ) -> None:
         def _cancel_workflows(c: sa.Connection, ids: list[str]) -> None:
             now_ms = self._now_ms_sql()
             # Set the workflows' status to CANCELLED, keeping their queue for a later
@@ -2064,28 +2062,33 @@ class SystemDatabase(ABC):
             rows = c.execute(update.returning(*returning)).fetchall()
             self._wake_result_waiters_txn(c, list(rows))
 
-        def _do(c: sa.Connection) -> bool:
+        def _do(c: sa.Connection) -> None:
             # Cascade level by level in one transaction, cancelling each level before reading its children.
             visited: set[str] = set(workflow_ids)
             frontier: list[str] = list(workflow_ids)
+            descendant = False
             while frontier:
+                refuse_self_target(
+                    caller_workflow_id, frontier, "cancel", descendant=descendant
+                )
                 _cancel_workflows(c, frontier)
                 if not cancel_children:
-                    break
+                    return
                 children = self._direct_children_txn(c, frontier)
                 frontier = [child for child in children if child not in visited]
                 visited.update(frontier)
-            return caller_workflow_id is not None and caller_workflow_id in visited
+                descendant = True
 
         if conn is not None:
-            return _do(conn)
+            _do(conn)
+            return
 
         @db_retry(sys_db=self)
-        def _standalone() -> bool:
+        def _standalone() -> None:
             with self.engine.begin() as c:
-                return _do(c)
+                _do(c)
 
-        return _standalone()
+        _standalone()
 
     def resume_workflows(
         self,
@@ -8225,7 +8228,6 @@ class SystemDatabase(ABC):
         op: Callable[[sa.Connection], T],
         *,
         before: Optional[Callable[[], None]] = None,
-        record_first: bool = False,
     ) -> T:
         start_time = int(time.time() * 1000)
         if before is not None:
@@ -8258,35 +8260,25 @@ class SystemDatabase(ABC):
                 )
                 if recorded is not None:
                     return recorded, None
-
-                def record(result: Any) -> None:
-                    serval, serialization = serialize_value(
-                        result, None, self.serializer
-                    )
-                    output: OperationResultInternal = {
-                        "workflow_uuid": workflow_uuid,
-                        "function_id": function_id,
-                        "function_name": function_name,
-                        "started_at_epoch_ms": start_time,
-                        "output": serval,
-                        "serialization": serialization,
-                        "error": None,
-                        "child_workflow_id": None,
-                    }
-                    self._record_operation_result_txn(
-                        output, int(time.time() * 1000), conn=c
-                    )
-
-                # Recorded ahead of an op that returns None and may end the caller's ownership, which the record checks.
-                if record_first:
-                    record(None)
                 try:
                     result = op(c)
                 except Exception as e:
                     op_error = e
                     raise
-                if not record_first:
-                    record(result)
+                serval, serialization = serialize_value(result, None, self.serializer)
+                output: OperationResultInternal = {
+                    "workflow_uuid": workflow_uuid,
+                    "function_id": function_id,
+                    "function_name": function_name,
+                    "started_at_epoch_ms": start_time,
+                    "output": serval,
+                    "serialization": serialization,
+                    "error": None,
+                    "child_workflow_id": None,
+                }
+                self._record_operation_result_txn(
+                    output, int(time.time() * 1000), conn=c
+                )
                 return None, result
 
         try:
