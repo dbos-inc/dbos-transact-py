@@ -3,7 +3,7 @@ import contextlib
 import threading
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, Iterator, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
 
 import pytest
 import sqlalchemy as sa
@@ -18,6 +18,7 @@ from dbos import (
     SetWorkflowID,
     SQLAlchemyDatasource,
 )
+from dbos import _workflow_commands as workflow_commands
 from dbos._datasource import _checkpoint_id
 from dbos._error import (
     DBOSAwaitedWorkflowCancelledError,
@@ -820,8 +821,32 @@ def test_rewind_drops_datasource_checkpoints(
         assert table_rows(second.engine) == ["b", "d", "d"]
 
 
+def track_sys_db_transactions(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], bool]:
+    """Whether the calling thread has a system database transaction open."""
+    engine = dbos._sys_db.engine
+    real_begin = engine.begin
+    depth = threading.local()
+
+    @contextlib.contextmanager
+    def begin(*args: Any, **kwargs: Any) -> Iterator[sa.Connection]:
+        depth.n = getattr(depth, "n", 0) + 1
+        try:
+            with real_begin(*args, **kwargs) as c:
+                yield c
+        finally:
+            depth.n -= 1
+
+    monkeypatch.setattr(engine, "begin", begin)
+    return lambda: getattr(depth, "n", 0) > 0
+
+
 def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
-    config: DBOSConfig, cleanup_test_databases: None, tmp_path: Any
+    config: DBOSConfig,
+    cleanup_test_databases: None,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """From a workflow, the checkpoints are dropped before the step's transaction, and
     a replay of the recorded rewind neither drops them again nor checks the target,
@@ -831,6 +856,15 @@ def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
         (first,),
     ):
         insert_first = inserter(first)
+        in_sys_db_txn = track_sys_db_transactions(dbos, monkeypatch)
+        drops_in_txn: List[bool] = []
+        real_drop = workflow_commands._delete_datasource_checkpoints
+
+        def drop(*args: Any, **kwargs: Any) -> None:
+            drops_in_txn.append(in_sys_db_txn())
+            real_drop(*args, **kwargs)
+
+        monkeypatch.setattr(workflow_commands, "_delete_datasource_checkpoints", drop)
 
         @DBOS.workflow()
         def writer(name: str) -> int:
@@ -855,6 +889,7 @@ def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
                     "rewound"
                 )
             assert datasource_checkpoints(first, workflow_id) == [1]
+            assert drops_in_txn == [False]
             assert DBOS.get_workflow_status(workflow_id).status == "ENQUEUED"  # type: ignore[union-attr]
 
             # Recover the repairer while its target is still ENQUEUED.
@@ -869,6 +904,7 @@ def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
             assert [
                 s["function_name"] for s in DBOS.list_workflow_steps(repairer_id)
             ] == ["DBOS.rewindWorkflow"]
+            assert drops_in_txn == [False]
 
         assert DBOS.retrieve_workflow(workflow_id).get_result() == 2
         assert table_rows(first.engine) == ["a", "b", "b"]

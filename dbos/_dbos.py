@@ -50,6 +50,7 @@ from dbos._serialization import (
 from dbos._sys_db import SystemDatabase, WorkflowStatus
 from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, check_async, generate_uuid
 from dbos._workflow_commands import (
+    drop_rewound_datasource_checkpoints,
     fork_workflow,
     rewind_workflow,
     rewind_workflows,
@@ -173,6 +174,7 @@ from ._error import (
     DBOSInitializationError,
     DBOSNonExistentWorkflowError,
     DBOSPatchNondeterminismError,
+    DBOSWorkflowCancelledError,
 )
 from ._event_loop import BackgroundEventLoop
 from ._external_storage import (
@@ -189,7 +191,7 @@ from ._logger import (
     teardown_logger,
 )
 from ._shard_keys import bind_shard_keys
-from ._workflow_archive import WorkflowArchive, import_archived_workflow
+from ._workflow_archive import WorkflowArchive, read_archived_workflow
 from ._workflow_commands import (
     BACKGROUND_JOBS_THREAD_NAME,
     BackgroundLease,
@@ -301,17 +303,58 @@ def _write_as_step(
     step_ctx: Optional[DBOSContext],
     function_name: str,
     op: Callable[[Optional[sa.Connection]], T],
+    *,
+    before: Optional[Callable[[], None]] = None,
+    record_first: bool = False,
 ) -> T:
     sys_db = _get_dbos_instance()._sys_db
-    if step_ctx is None or not step_ctx.is_workflow():
+
+    def standalone() -> T:
+        if before is not None:
+            before()
         return op(None)
+
+    if step_ctx is None or not step_ctx.is_workflow():
+        return standalone()
     if sys_db.sharded:
-        # One transaction cannot span shard keys, so the step is recorded in its own.
-        return sys_db.call_function_as_step(lambda: op(None), function_name, step_ctx)
+        # One transaction cannot span shard keys, so the step is recorded in its own;
+        # retried whole, as a transient failure must not become the recorded answer.
+        return sys_db.call_function_as_step(
+            db_retry(sys_db=sys_db)(standalone), function_name, step_ctx
+        )
     with EnterDBOSStepCtx({"name": function_name}, step_ctx, traced=False) as step:
         return sys_db.call_txn_as_step(
-            step.workflow_id, step.curr_step_function_id, function_name, op
+            step.workflow_id,
+            step.curr_step_function_id,
+            function_name,
+            op,
+            before=before,
+            record_first=record_first,
         )
+
+
+# Cancel as a step; True when a workflow body cancelled itself, directly or through an ancestor's cascade.
+def _cancel_as_step(
+    step_ctx: Optional[DBOSContext], workflow_ids: List[str], cancel_children: bool
+) -> bool:
+    caller = _calling_workflow_id(step_ctx)
+    reached: List[bool] = []
+
+    def fn(c: Optional[sa.Connection]) -> None:
+        dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
+        reached.append(
+            _get_dbos_instance()._sys_db.cancel_workflows(
+                workflow_ids,
+                cancel_children=cancel_children,
+                caller_workflow_id=caller,
+                conn=c,
+            )
+        )
+
+    # Recorded before the cancel, which ends the caller's ownership when it targets itself.
+    _write_as_step(step_ctx, "DBOS.cancelWorkflow", fn, record_first=True)
+    in_body = step_ctx is not None and step_ctx.is_workflow()
+    return in_body and any(reached)
 
 
 RegisteredJob = Tuple[
@@ -1501,7 +1544,7 @@ class DBOS:
             elif on_conflict == "never_update":
                 update_existing = False
             else:
-                latest = dbos._sys_db.get_latest_application_version()
+                latest = dbos._sys_db.get_latest_application_version(conn=c)
                 update_existing = latest["version_name"] == GlobalParams.app_version
 
             inserted = dbos._sys_db.upsert_queue(
@@ -2883,8 +2926,7 @@ class DBOS:
         cancel_children: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        """Cancel a workflow by ID. A workflow cannot cancel itself, nor, with
-        cancel_children, an ancestor: that raises ValueError."""
+        """Cancel a workflow by ID."""
         with bind_shard_keys({workflow_id: shard_key}):
             cls.cancel_workflows([workflow_id], cancel_children=cancel_children)
 
@@ -2896,8 +2938,7 @@ class DBOS:
         cancel_children: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        """Cancel a workflow by ID. A workflow cannot cancel itself, nor, with
-        cancel_children, an ancestor: that raises ValueError."""
+        """Cancel a workflow by ID."""
         with bind_shard_keys({workflow_id: shard_key}):
             await cls.cancel_workflows_async(
                 [workflow_id], cancel_children=cancel_children
@@ -2914,26 +2955,15 @@ class DBOS:
         """Cancel multiple workflows by ID.
 
         If cancel_children is True, also cancels all child workflows recursively.
-
-        A workflow cannot cancel itself: called from a workflow or one of its steps,
-        this raises ValueError if the workflows to cancel, or with cancel_children
-        their descendants, include the calling workflow.
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             check_async("cancel_workflows")
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
-            caller = _calling_workflow_id(step_ctx)
-
-            def fn(c: Optional[sa.Connection]) -> None:
-                dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
-                _get_dbos_instance()._sys_db.cancel_workflows(
-                    workflow_ids,
-                    cancel_children=cancel_children,
-                    caller_workflow_id=caller,
-                    conn=c,
+            cancelled_self = _cancel_as_step(step_ctx, workflow_ids, cancel_children)
+            if cancelled_self:
+                raise DBOSWorkflowCancelledError(
+                    f"Workflow {DBOS.workflow_id} cancelled itself"
                 )
-
-            return _write_as_step(step_ctx, "DBOS.cancelWorkflow", fn)
 
     @classmethod
     async def cancel_workflows_async(
@@ -2946,28 +2976,17 @@ class DBOS:
         """Cancel multiple workflows by ID.
 
         If cancel_children is True, also cancels all child workflows recursively.
-
-        A workflow cannot cancel itself: called from a workflow or one of its steps,
-        this raises ValueError if the workflows to cancel, or with cancel_children
-        their descendants, include the calling workflow.
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
-            caller = _calling_workflow_id(step_ctx)
             await cls._configure_asyncio_thread_pool()
-
-            def fn(c: Optional[sa.Connection]) -> None:
-                dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
-                _get_dbos_instance()._sys_db.cancel_workflows(
-                    workflow_ids,
-                    cancel_children=cancel_children,
-                    caller_workflow_id=caller,
-                    conn=c,
-                )
-
-            return await asyncio.to_thread(
-                _write_as_step, step_ctx, "DBOS.cancelWorkflow", fn
+            cancelled_self = await asyncio.to_thread(
+                _cancel_as_step, step_ctx, workflow_ids, cancel_children
             )
+            if cancelled_self:
+                raise DBOSWorkflowCancelledError(
+                    f"Workflow {DBOS.workflow_id} cancelled itself"
+                )
 
     @classmethod
     def update_workflow_attributes(
@@ -3362,7 +3381,6 @@ class DBOS:
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
-        conn: Optional[sa.Connection] = None,
     ) -> None:
         rewind_workflow(
             self._sys_db,
@@ -3373,7 +3391,17 @@ class DBOS:
             queue_name=queue_name,
             queue_partition_key=queue_partition_key,
             run_coroutine=self._background_event_loop.submit_coroutine,
-            conn=conn,
+        )
+
+    def _drop_rewound_datasource_checkpoints(
+        self, workflow_id: str, start_step: int
+    ) -> None:
+        drop_rewound_datasource_checkpoints(
+            self._sys_db,
+            self._registry.datasources,
+            workflow_id,
+            start_step,
+            self._background_event_loop.submit_coroutine,
         )
 
     def _rewind_workflows(
@@ -3414,11 +3442,16 @@ class DBOS:
             check_async("rewind_workflow")
             step = 1 if start_step is None else start_step
 
-            # Datasource checkpoints live outside the system database: they are dropped
-            # first, and only the system database rewind joins the step's transaction.
-            def fn(c: Optional[sa.Connection]) -> None:
+            # Datasource checkpoints live outside the system database, so they are
+            # dropped before the system database rewind's transaction opens.
+            def drop_checkpoints() -> None:
                 dbos_logger.info(f"Rewinding workflow: {workflow_id} to step {step}")
-                _get_dbos_instance()._rewind_workflow(
+                _get_dbos_instance()._drop_rewound_datasource_checkpoints(
+                    workflow_id, step
+                )
+
+            def fn(c: Optional[sa.Connection]) -> None:
+                _get_dbos_instance()._sys_db.rewind_workflow(
                     workflow_id,
                     step,
                     application_version=application_version,
@@ -3428,7 +3461,10 @@ class DBOS:
                 )
 
             _write_as_step(
-                snapshot_step_context(reserve_sleep_id=False), "DBOS.rewindWorkflow", fn
+                snapshot_step_context(reserve_sleep_id=False),
+                "DBOS.rewindWorkflow",
+                fn,
+                before=drop_checkpoints,
             )
             # The resolved key, so the handle also works outside this binding.
             return WorkflowHandlePolling(
@@ -3455,11 +3491,16 @@ class DBOS:
             await cls._configure_asyncio_thread_pool()
             step = 1 if start_step is None else start_step
 
-            # Datasource checkpoints live outside the system database: they are dropped
-            # first, and only the system database rewind joins the step's transaction.
-            def fnres(c: Optional[sa.Connection]) -> None:
+            # Datasource checkpoints live outside the system database, so they are
+            # dropped before the system database rewind's transaction opens.
+            def drop_checkpoints() -> None:
                 dbos_logger.info(f"Rewinding workflow: {workflow_id} to step {step}")
-                _get_dbos_instance()._rewind_workflow(
+                _get_dbos_instance()._drop_rewound_datasource_checkpoints(
+                    workflow_id, step
+                )
+
+            def fnres(c: Optional[sa.Connection]) -> None:
+                _get_dbos_instance()._sys_db.rewind_workflow(
                     workflow_id,
                     step,
                     application_version=application_version,
@@ -3469,7 +3510,11 @@ class DBOS:
                 )
 
             await asyncio.to_thread(
-                _write_as_step, step_ctx_res, "DBOS.rewindWorkflow", fnres
+                _write_as_step,
+                step_ctx_res,
+                "DBOS.rewindWorkflow",
+                fnres,
+                before=drop_checkpoints,
             )
             # The resolved key, so the handle also works outside this binding.
             return WorkflowHandleAsyncPolling(
@@ -3599,17 +3644,26 @@ class DBOS:
         """
         check_async("import_archived_workflow")
 
-        def fn(c: Optional[sa.Connection]) -> None:
+        # The snapshot is read before the import's transaction opens.
+        insert: List[Callable[[Optional[sa.Connection]], None]] = []
+
+        def read() -> None:
             dbos = _get_dbos_instance()
             dbos_logger.info(f"Importing archived workflow: {workflow_id}")
-            import_archived_workflow(
-                dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at, conn=c
+            insert.append(
+                read_archived_workflow(
+                    dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at
+                )
             )
+
+        def fn(c: Optional[sa.Connection]) -> None:
+            insert[-1](c)
 
         _write_as_step(
             snapshot_step_context(reserve_sleep_id=False),
             "DBOS.importArchivedWorkflow",
             fn,
+            before=read,
         )
         return cls.retrieve_workflow(workflow_id)
 
@@ -3636,15 +3690,27 @@ class DBOS:
         step_ctx_status = snapshot_step_context(reserve_sleep_id=False)
         await cls._configure_asyncio_thread_pool()
 
-        def fn(c: Optional[sa.Connection]) -> None:
+        # The snapshot is read before the import's transaction opens.
+        insert: List[Callable[[Optional[sa.Connection]], None]] = []
+
+        def read() -> None:
             dbos = _get_dbos_instance()
             dbos_logger.info(f"Importing archived workflow: {workflow_id}")
-            import_archived_workflow(
-                dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at, conn=c
+            insert.append(
+                read_archived_workflow(
+                    dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at
+                )
             )
 
+        def fn(c: Optional[sa.Connection]) -> None:
+            insert[-1](c)
+
         await asyncio.to_thread(
-            _write_as_step, step_ctx_import, "DBOS.importArchivedWorkflow", fn
+            _write_as_step,
+            step_ctx_import,
+            "DBOS.importArchivedWorkflow",
+            fn,
+            before=read,
         )
 
         def fnret() -> Optional[WorkflowStatus]:
