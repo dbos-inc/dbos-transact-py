@@ -289,6 +289,31 @@ def _retried_as_step(
     return fn
 
 
+# The workflow a management call is made from, in its body or one of its steps; None outside any.
+def _calling_workflow_id(step_ctx: Optional[DBOSContext]) -> Optional[str]:
+    if step_ctx is None or not step_ctx.is_within_workflow():
+        return None
+    return step_ctx.workflow_id
+
+
+# Run a management write, as a step whose record commits in its transaction when called from a workflow body.
+def _write_as_step(
+    step_ctx: Optional[DBOSContext],
+    function_name: str,
+    op: Callable[[Optional[sa.Connection]], T],
+) -> T:
+    sys_db = _get_dbos_instance()._sys_db
+    if step_ctx is None or not step_ctx.is_workflow():
+        return op(None)
+    if sys_db.sharded:
+        # One transaction cannot span shard keys, so the step is recorded in its own.
+        return sys_db.call_function_as_step(lambda: op(None), function_name, step_ctx)
+    with EnterDBOSStepCtx({"name": function_name}, step_ctx, traced=False) as step:
+        return sys_db.call_txn_as_step(
+            step.workflow_id, step.curr_step_function_id, function_name, op
+        )
+
+
 RegisteredJob = Tuple[
     threading.Event, Callable[..., Any], Tuple[Any, ...], dict[str, Any]
 ]
@@ -1470,7 +1495,7 @@ class DBOS:
         """Upsert a validated queue, as a step when called from a workflow."""
         dbos = _get_dbos_instance()
 
-        def fn() -> Dict[str, Any]:
+        def fn(c: Optional[sa.Connection]) -> Dict[str, Any]:
             if on_conflict == "always_update":
                 update_existing = True
             elif on_conflict == "never_update":
@@ -1497,8 +1522,9 @@ class DBOS:
                 ),
                 polling_interval_sec=polling_interval_sec,
                 update_existing=update_existing,
+                conn=c,
             )
-            queue = dbos._sys_db.get_queue(name)
+            queue = dbos._sys_db.get_queue(name, conn=c)
             assert queue is not None, f"Queue {name} missing from database after upsert"
             if inserted:
                 listening = (
@@ -1513,11 +1539,7 @@ class DBOS:
             return queue._to_checkpoint()
 
         return Queue._from_checkpoint(
-            dbos._sys_db.call_function_as_step(
-                _retried_as_step(dbos._sys_db, step_ctx, fn),
-                "DBOS.registerQueue",
-                step_ctx,
-            )
+            _write_as_step(step_ctx, "DBOS.registerQueue", fn)
         )
 
     @classmethod
@@ -1553,10 +1575,8 @@ class DBOS:
     @classmethod
     def _delete_queue(cls, step_ctx: Optional[DBOSContext], name: str) -> None:
         sys_db = _get_dbos_instance()._sys_db
-        sys_db.call_function_as_step(
-            _retried_as_step(sys_db, step_ctx, lambda: sys_db.delete_queue(name)),
-            "DBOS.deleteQueue",
-            step_ctx,
+        _write_as_step(
+            step_ctx, "DBOS.deleteQueue", lambda c: sys_db.delete_queue(name, conn=c)
         )
 
     @classmethod
@@ -2863,7 +2883,8 @@ class DBOS:
         cancel_children: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        """Cancel a workflow by ID."""
+        """Cancel a workflow by ID. A workflow cannot cancel itself, nor, with
+        cancel_children, an ancestor: that raises ValueError."""
         with bind_shard_keys({workflow_id: shard_key}):
             cls.cancel_workflows([workflow_id], cancel_children=cancel_children)
 
@@ -2875,7 +2896,8 @@ class DBOS:
         cancel_children: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        """Cancel a workflow by ID."""
+        """Cancel a workflow by ID. A workflow cannot cancel itself, nor, with
+        cancel_children, an ancestor: that raises ValueError."""
         with bind_shard_keys({workflow_id: shard_key}):
             await cls.cancel_workflows_async(
                 [workflow_id], cancel_children=cancel_children
@@ -2892,19 +2914,26 @@ class DBOS:
         """Cancel multiple workflows by ID.
 
         If cancel_children is True, also cancels all child workflows recursively.
+
+        A workflow cannot cancel itself: called from a workflow or one of its steps,
+        this raises ValueError if the workflows to cancel, or with cancel_children
+        their descendants, include the calling workflow.
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             check_async("cancel_workflows")
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
                 _get_dbos_instance()._sys_db.cancel_workflows(
-                    workflow_ids, cancel_children=cancel_children
+                    workflow_ids,
+                    cancel_children=cancel_children,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
-            return _get_dbos_instance()._sys_db.call_function_as_step(
-                fn, "DBOS.cancelWorkflow", snapshot_step_context(reserve_sleep_id=False)
-            )
+            return _write_as_step(step_ctx, "DBOS.cancelWorkflow", fn)
 
     @classmethod
     async def cancel_workflows_async(
@@ -2917,22 +2946,27 @@ class DBOS:
         """Cancel multiple workflows by ID.
 
         If cancel_children is True, also cancels all child workflows recursively.
+
+        A workflow cannot cancel itself: called from a workflow or one of its steps,
+        this raises ValueError if the workflows to cancel, or with cancel_children
+        their descendants, include the calling workflow.
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
             await cls._configure_asyncio_thread_pool()
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Cancelling workflow(s): {workflow_ids}")
                 _get_dbos_instance()._sys_db.cancel_workflows(
-                    workflow_ids, cancel_children=cancel_children
+                    workflow_ids,
+                    cancel_children=cancel_children,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
             return await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fn,
-                "DBOS.cancelWorkflow",
-                step_ctx,
+                _write_as_step, step_ctx, "DBOS.cancelWorkflow", fn
             )
 
     @classmethod
@@ -2958,16 +2992,16 @@ class DBOS:
         with bind_shard_keys({workflow_id: shard_key}):
             check_async("update_workflow_attributes")
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Updating attributes of workflow: {workflow_id}")
                 _get_dbos_instance()._sys_db.update_workflow_attributes(
-                    workflow_id, attributes, merge=merge
+                    workflow_id, attributes, merge=merge, conn=c
                 )
 
-            return _get_dbos_instance()._sys_db.call_function_as_step(
-                fn,
-                "DBOS.updateWorkflowAttributes",
+            return _write_as_step(
                 snapshot_step_context(reserve_sleep_id=False),
+                "DBOS.updateWorkflowAttributes",
+                fn,
             )
 
     @classmethod
@@ -2994,17 +3028,14 @@ class DBOS:
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
             await cls._configure_asyncio_thread_pool()
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Updating attributes of workflow: {workflow_id}")
                 _get_dbos_instance()._sys_db.update_workflow_attributes(
-                    workflow_id, attributes, merge=merge
+                    workflow_id, attributes, merge=merge, conn=c
                 )
 
             return await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fn,
-                "DBOS.updateWorkflowAttributes",
-                step_ctx,
+                _write_as_step, step_ctx, "DBOS.updateWorkflowAttributes", fn
             )
 
     @classmethod
@@ -3015,7 +3046,9 @@ class DBOS:
         delete_children: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        """Delete a workflow and all its associated data by ID."""
+        """Delete a workflow and all its associated data by ID. A workflow cannot
+        delete itself, nor, with delete_children, an ancestor: that raises ValueError.
+        """
         with bind_shard_keys({workflow_id: shard_key}):
             cls.delete_workflows([workflow_id], delete_children=delete_children)
 
@@ -3027,7 +3060,9 @@ class DBOS:
         delete_children: bool = False,
         shard_key: Optional[str] = None,
     ) -> None:
-        """Delete a workflow and all its associated data by ID."""
+        """Delete a workflow and all its associated data by ID. A workflow cannot
+        delete itself, nor, with delete_children, an ancestor: that raises ValueError.
+        """
         with bind_shard_keys({workflow_id: shard_key}):
             await cls.delete_workflows_async(
                 [workflow_id], delete_children=delete_children
@@ -3044,19 +3079,27 @@ class DBOS:
         """Delete multiple workflows and all their associated data by ID.
 
         If delete_children is True, also deletes all child workflows recursively.
+
+        A workflow cannot delete itself: called from a workflow or one of its steps,
+        this raises ValueError if the workflows to delete, or with delete_children
+        their descendants, include the calling workflow.
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             check_async("delete_workflows")
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Deleting workflow(s): {workflow_ids}")
                 delete_workflow(
-                    _get_dbos_instance(), workflow_ids, delete_children=delete_children
+                    _get_dbos_instance(),
+                    workflow_ids,
+                    delete_children=delete_children,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
-            return _get_dbos_instance()._sys_db.call_function_as_step(
-                fn, "DBOS.deleteWorkflow", snapshot_step_context(reserve_sleep_id=False)
-            )
+            return _write_as_step(step_ctx, "DBOS.deleteWorkflow", fn)
 
     @classmethod
     async def delete_workflows_async(
@@ -3069,22 +3112,28 @@ class DBOS:
         """Delete multiple workflows and all their associated data by ID.
 
         If delete_children is True, also deletes all child workflows recursively.
+
+        A workflow cannot delete itself: called from a workflow or one of its steps,
+        this raises ValueError if the workflows to delete, or with delete_children
+        their descendants, include the calling workflow.
         """
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
             await cls._configure_asyncio_thread_pool()
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Deleting workflow(s): {workflow_ids}")
                 delete_workflow(
-                    _get_dbos_instance(), workflow_ids, delete_children=delete_children
+                    _get_dbos_instance(),
+                    workflow_ids,
+                    delete_children=delete_children,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
             return await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fn,
-                "DBOS.deleteWorkflow",
-                step_ctx,
+                _write_as_step, step_ctx, "DBOS.deleteWorkflow", fn
             )
 
     @classmethod
@@ -3112,21 +3161,24 @@ class DBOS:
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
     ) -> WorkflowHandle[Any]:
-        """Resume a workflow by ID."""
+        """Resume a workflow by ID. A workflow cannot resume itself: that raises
+        ValueError."""
         with bind_shard_keys({workflow_id: shard_key}):
             check_async("resume_workflow")
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Resuming workflow: {workflow_id}")
                 _get_dbos_instance()._sys_db.resume_workflows(
                     [workflow_id],
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
-            _get_dbos_instance()._sys_db.call_function_as_step(
-                fn, "DBOS.resumeWorkflow", snapshot_step_context(reserve_sleep_id=False)
-            )
+            _write_as_step(step_ctx, "DBOS.resumeWorkflow", fn)
             # The resolved key, so the handle also works outside this binding.
             return WorkflowHandlePolling(
                 workflow_id,
@@ -3143,24 +3195,25 @@ class DBOS:
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
     ) -> WorkflowHandleAsync[Any]:
-        """Resume a workflow by ID."""
+        """Resume a workflow by ID. A workflow cannot resume itself: that raises
+        ValueError."""
         with bind_shard_keys({workflow_id: shard_key}):
             step_ctx_res = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx_res)
             await cls._configure_asyncio_thread_pool()
 
-            def fnres() -> None:
+            def fnres(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Resuming workflow: {workflow_id}")
                 _get_dbos_instance()._sys_db.resume_workflows(
                     [workflow_id],
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
             await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fnres,
-                "DBOS.resumeWorkflow",
-                step_ctx_res,
+                _write_as_step, step_ctx_res, "DBOS.resumeWorkflow", fnres
             )
             # The resolved key, so the handle also works outside this binding.
             return WorkflowHandleAsyncPolling(
@@ -3178,21 +3231,25 @@ class DBOS:
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
     ) -> List[WorkflowHandle[Any]]:
-        """Resume multiple workflows by ID."""
+        """Resume multiple workflows by ID. A workflow cannot resume itself: called
+        from a workflow or one of its steps, this raises ValueError if workflow_ids
+        includes the calling workflow."""
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             check_async("resume_workflows")
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx)
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Resuming workflows: {workflow_ids}")
                 _get_dbos_instance()._sys_db.resume_workflows(
                     workflow_ids,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
-            _get_dbos_instance()._sys_db.call_function_as_step(
-                fn, "DBOS.resumeWorkflow", snapshot_step_context(reserve_sleep_id=False)
-            )
+            _write_as_step(step_ctx, "DBOS.resumeWorkflow", fn)
             return [
                 WorkflowHandlePolling(wfid, _get_dbos_instance(), shard_key=shard_key)
                 for wfid in workflow_ids
@@ -3207,24 +3264,26 @@ class DBOS:
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
     ) -> List[WorkflowHandleAsync[Any]]:
-        """Resume multiple workflows by ID."""
+        """Resume multiple workflows by ID. A workflow cannot resume itself: called
+        from a workflow or one of its steps, this raises ValueError if workflow_ids
+        includes the calling workflow."""
         with bind_shard_keys({wid: shard_key for wid in workflow_ids}):
             step_ctx_res = snapshot_step_context(reserve_sleep_id=False)
+            caller = _calling_workflow_id(step_ctx_res)
             await cls._configure_asyncio_thread_pool()
 
-            def fnres() -> None:
+            def fnres(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Resuming workflows: {workflow_ids}")
                 _get_dbos_instance()._sys_db.resume_workflows(
                     workflow_ids,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    caller_workflow_id=caller,
+                    conn=c,
                 )
 
             await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fnres,
-                "DBOS.resumeWorkflow",
-                step_ctx_res,
+                _write_as_step, step_ctx_res, "DBOS.resumeWorkflow", fnres
             )
 
             return [
@@ -3251,17 +3310,18 @@ class DBOS:
         with bind_shard_keys({workflow_id: shard_key}):
             check_async("set_workflow_delay")
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 _get_dbos_instance()._sys_db.set_workflow_delay(
                     workflow_id,
                     delay_seconds=delay_seconds,
                     delay_until_epoch_ms=delay_until_epoch_ms,
+                    conn=c,
                 )
 
-            _get_dbos_instance()._sys_db.call_function_as_step(
-                fn,
-                "DBOS.setWorkflowDelay",
+            _write_as_step(
                 snapshot_step_context(reserve_sleep_id=False),
+                "DBOS.setWorkflowDelay",
+                fn,
             )
 
     @classmethod
@@ -3282,18 +3342,16 @@ class DBOS:
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
             await cls._configure_asyncio_thread_pool()
 
-            def fn() -> None:
+            def fn(c: Optional[sa.Connection]) -> None:
                 _get_dbos_instance()._sys_db.set_workflow_delay(
                     workflow_id,
                     delay_seconds=delay_seconds,
                     delay_until_epoch_ms=delay_until_epoch_ms,
+                    conn=c,
                 )
 
             await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fn,
-                "DBOS.setWorkflowDelay",
-                step_ctx,
+                _write_as_step, step_ctx, "DBOS.setWorkflowDelay", fn
             )
 
     def _rewind_workflow(
@@ -3304,6 +3362,7 @@ class DBOS:
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> None:
         rewind_workflow(
             self._sys_db,
@@ -3314,6 +3373,7 @@ class DBOS:
             queue_name=queue_name,
             queue_partition_key=queue_partition_key,
             run_coroutine=self._background_event_loop.submit_coroutine,
+            conn=conn,
         )
 
     def _rewind_workflows(
@@ -3354,7 +3414,9 @@ class DBOS:
             check_async("rewind_workflow")
             step = 1 if start_step is None else start_step
 
-            def fn() -> None:
+            # Datasource checkpoints live outside the system database: they are dropped
+            # first, and only the system database rewind joins the step's transaction.
+            def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Rewinding workflow: {workflow_id} to step {step}")
                 _get_dbos_instance()._rewind_workflow(
                     workflow_id,
@@ -3362,10 +3424,11 @@ class DBOS:
                     application_version=application_version,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    conn=c,
                 )
 
-            _get_dbos_instance()._sys_db.call_function_as_step(
-                fn, "DBOS.rewindWorkflow", snapshot_step_context(reserve_sleep_id=False)
+            _write_as_step(
+                snapshot_step_context(reserve_sleep_id=False), "DBOS.rewindWorkflow", fn
             )
             # The resolved key, so the handle also works outside this binding.
             return WorkflowHandlePolling(
@@ -3392,7 +3455,9 @@ class DBOS:
             await cls._configure_asyncio_thread_pool()
             step = 1 if start_step is None else start_step
 
-            def fnres() -> None:
+            # Datasource checkpoints live outside the system database: they are dropped
+            # first, and only the system database rewind joins the step's transaction.
+            def fnres(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Rewinding workflow: {workflow_id} to step {step}")
                 _get_dbos_instance()._rewind_workflow(
                     workflow_id,
@@ -3400,13 +3465,11 @@ class DBOS:
                     application_version=application_version,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    conn=c,
                 )
 
             await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fnres,
-                "DBOS.rewindWorkflow",
-                step_ctx_res,
+                _write_as_step, step_ctx_res, "DBOS.rewindWorkflow", fnres
             )
             # The resolved key, so the handle also works outside this binding.
             return WorkflowHandleAsyncPolling(
@@ -3433,7 +3496,7 @@ class DBOS:
             check_async("fork_workflow")
             forked_workflow_id = take_fork_workflow_id()
 
-            def fn() -> str:
+            def fn(c: Optional[sa.Connection]) -> str:
                 dbos_logger.info(
                     f"Forking workflow: {workflow_id} from step {start_step}"
                 )
@@ -3447,10 +3510,11 @@ class DBOS:
                     replacement_children=replacement_children,
                     timeout_seconds=timeout_seconds,
                     forked_workflow_id=forked_workflow_id,
+                    conn=c,
                 )
 
-            new_id = _get_dbos_instance()._sys_db.call_function_as_step(
-                fn, "DBOS.forkWorkflow", snapshot_step_context(reserve_sleep_id=False)
+            new_id = _write_as_step(
+                snapshot_step_context(reserve_sleep_id=False), "DBOS.forkWorkflow", fn
             )
             # A fork lives under its original's shard key, however the caller supplied it.
             fork_key = _get_dbos_instance()._sys_db._key_hint(workflow_id)
@@ -3476,7 +3540,7 @@ class DBOS:
             forked_workflow_id = take_fork_workflow_id()
             await cls._configure_asyncio_thread_pool()
 
-            def fn() -> str:
+            def fn(c: Optional[sa.Connection]) -> str:
                 dbos_logger.info(
                     f"Forking workflow: {workflow_id} from step {start_step}"
                 )
@@ -3490,13 +3554,11 @@ class DBOS:
                     replacement_children=replacement_children,
                     timeout_seconds=timeout_seconds,
                     forked_workflow_id=forked_workflow_id,
+                    conn=c,
                 )
 
             new_id = await asyncio.to_thread(
-                _get_dbos_instance()._sys_db.call_function_as_step,
-                fn,
-                "DBOS.forkWorkflow",
-                step_ctx_res,
+                _write_as_step, step_ctx_res, "DBOS.forkWorkflow", fn
             )
 
             def fnret() -> Optional[WorkflowStatus]:
@@ -3537,17 +3599,17 @@ class DBOS:
         """
         check_async("import_archived_workflow")
 
-        def fn() -> None:
+        def fn(c: Optional[sa.Connection]) -> None:
             dbos = _get_dbos_instance()
             dbos_logger.info(f"Importing archived workflow: {workflow_id}")
             import_archived_workflow(
-                dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at
+                dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at, conn=c
             )
 
-        _get_dbos_instance()._sys_db.call_function_as_step(
-            fn,
-            "DBOS.importArchivedWorkflow",
+        _write_as_step(
             snapshot_step_context(reserve_sleep_id=False),
+            "DBOS.importArchivedWorkflow",
+            fn,
         )
         return cls.retrieve_workflow(workflow_id)
 
@@ -3574,18 +3636,15 @@ class DBOS:
         step_ctx_status = snapshot_step_context(reserve_sleep_id=False)
         await cls._configure_asyncio_thread_pool()
 
-        def fn() -> None:
+        def fn(c: Optional[sa.Connection]) -> None:
             dbos = _get_dbos_instance()
             dbos_logger.info(f"Importing archived workflow: {workflow_id}")
             import_archived_workflow(
-                dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at
+                dbos._sys_db, dbos._workflow_archive, workflow_id, completed_at, conn=c
             )
 
         await asyncio.to_thread(
-            _get_dbos_instance()._sys_db.call_function_as_step,
-            fn,
-            "DBOS.importArchivedWorkflow",
-            step_ctx_import,
+            _write_as_step, step_ctx_import, "DBOS.importArchivedWorkflow", fn
         )
 
         def fnret() -> Optional[WorkflowStatus]:

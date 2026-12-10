@@ -38,6 +38,8 @@ from ._logger import dbos_logger
 from ._utils import GlobalParams
 
 if TYPE_CHECKING:
+    import sqlalchemy as sa
+
     from ._dbos import DBOS
     from ._enqueue_options import EnqueueOptions
     from ._external_storage import ExternalObjectRef, ExternalStore
@@ -369,6 +371,8 @@ class ArchivedWorkflowImporter(Protocol):
         archive: "WorkflowArchive",
         workflow_id: str,
         completed_at: int,
+        *,
+        conn: Optional[sa.Connection] = None,
     ) -> None: ...
 
 

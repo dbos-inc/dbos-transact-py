@@ -13,6 +13,8 @@ from typing import (
     Union,
 )
 
+import sqlalchemy as sa
+
 from dbos._context import DBOSContext, take_assigned_workflow_id
 from dbos._datasource import AsyncSQLAlchemyDatasource, SQLAlchemyDatasource
 from dbos._error import DBOSException
@@ -65,6 +67,7 @@ def fork_workflow(
     replacement_children: Optional[dict[str, str]] = None,
     timeout_seconds: Optional[float] = None,
     forked_workflow_id: Optional[str] = None,
+    conn: Optional[sa.Connection] = None,
 ) -> str:
     if timeout_seconds is not None and not timeout_seconds > 0:
         raise Exception(
@@ -85,18 +88,29 @@ def fork_workflow(
         queue_partition_key=queue_partition_key,
         replacement_children=replacement_children,
         workflow_timeout_ms=workflow_timeout_ms,
+        conn=conn,
     )
     return forked_workflow_id
 
 
 def delete_workflow(
-    dbos: "DBOS", workflow_ids: list[str], *, delete_children: bool
+    dbos: "DBOS",
+    workflow_ids: list[str],
+    *,
+    delete_children: bool,
+    caller_workflow_id: Optional[str] = None,
+    conn: Optional[sa.Connection] = None,
 ) -> None:
     """Delete workflows and all their associated data.
 
     If delete_children is True, also deletes all child workflows recursively.
     """
-    dbos._sys_db.delete_workflows(workflow_ids, delete_children=delete_children)
+    dbos._sys_db.delete_workflows(
+        workflow_ids,
+        delete_children=delete_children,
+        caller_workflow_id=caller_workflow_id,
+        conn=conn,
+    )
 
 
 # Most workflows one sweep transaction cancels; a full batch sweeps again at once.
@@ -297,12 +311,14 @@ def rewind_workflow(
     queue_name: Optional[str] = None,
     queue_partition_key: Optional[str] = None,
     run_coroutine: Optional[CoroutineRunner] = None,
+    conn: Optional[sa.Connection] = None,
 ) -> None:
     """Drop the datasources' checkpoints from start_step on, then rewind the
     workflow in the system database. Best effort: if a step fails the workflow is
     left as it was and the rewind can be retried, which is safe because the
     system database checkpoints are touched last. An async datasource needs
-    run_coroutine to bridge to a loop."""
+    run_coroutine to bridge to a loop. With conn, only the system database
+    rewind joins conn's transaction."""
     _require_coroutine_runner(datasources, run_coroutine)
     if datasources:
         _check_rewindable(sys_db, workflow_id, start_step)
@@ -313,6 +329,7 @@ def rewind_workflow(
         application_version=application_version,
         queue_name=queue_name,
         queue_partition_key=queue_partition_key,
+        conn=conn,
     )
 
 

@@ -268,8 +268,9 @@ def test_import_archived_calls_enterprise(
 
     class FakeEnterprise:
         @staticmethod
-        def import_archived_workflow(*args: Any) -> None:
+        def import_archived_workflow(*args: Any, **kwargs: Any) -> None:
             calls.append(args)
+            assert kwargs == {"conn": None}
 
     monkeypatch.setattr(_enterprise, "load", lambda *a, **k: FakeEnterprise)
     archive = _FakeArchive()
@@ -310,7 +311,7 @@ def test_import_archived_async_reserves_both_steps_first(
 
     class SlowEnterprise:
         @staticmethod
-        def import_archived_workflow(*args: Any) -> None:
+        def import_archived_workflow(*args: Any, **kwargs: Any) -> None:
             time.sleep(0.3)
 
     monkeypatch.setattr(_enterprise, "load", lambda *a, **k: SlowEnterprise)

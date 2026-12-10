@@ -820,6 +820,60 @@ def test_rewind_drops_datasource_checkpoints(
         assert table_rows(second.engine) == ["b", "d", "d"]
 
 
+def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
+    config: DBOSConfig, cleanup_test_databases: None, tmp_path: Any
+) -> None:
+    """From a workflow, the checkpoints are dropped before the step's transaction, and
+    a replay of the recorded rewind neither drops them again nor checks the target,
+    which the rewind left ENQUEUED."""
+    with launched_with_datasources(config, tmp_path, 1, keep_checkpoints=True) as (
+        dbos,
+        (first,),
+    ):
+        insert_first = inserter(first)
+
+        @DBOS.workflow()
+        def writer(name: str) -> int:
+            first.run_tx_step(None, insert_first, "a")
+            first.run_tx_step(None, insert_first, "b")
+            return run_count(name)
+
+        @DBOS.workflow()
+        def repairer(workflow_id: str) -> str:
+            DBOS.rewind_workflow(
+                workflow_id, start_step=2, queue_name="rewind_from_workflow_gate"
+            )
+            return "rewound"
+
+        workflow_id = start(writer, "from_workflow")
+        assert datasource_checkpoints(first, workflow_id) == [1, 2]
+
+        repairer_id = str(uuid.uuid4())
+        with paused_queue("rewind_from_workflow_gate"):
+            with SetWorkflowID(repairer_id):
+                assert DBOS.start_workflow(repairer, workflow_id).get_result() == (
+                    "rewound"
+                )
+            assert datasource_checkpoints(first, workflow_id) == [1]
+            assert DBOS.get_workflow_status(workflow_id).status == "ENQUEUED"  # type: ignore[union-attr]
+
+            # Recover the repairer while its target is still ENQUEUED.
+            set_workflow_status(dbos._sys_db, repairer_id, "PENDING")
+            handles = [
+                h
+                for h in DBOS._recover_pending_workflows()
+                if h.workflow_id == repairer_id
+            ]
+            assert len(handles) == 1
+            assert handles[0].get_result() == "rewound"
+            assert [
+                s["function_name"] for s in DBOS.list_workflow_steps(repairer_id)
+            ] == ["DBOS.rewindWorkflow"]
+
+        assert DBOS.retrieve_workflow(workflow_id).get_result() == 2
+        assert table_rows(first.engine) == ["a", "b", "b"]
+
+
 def test_rewind_after_completion_reruns_transactions_past_the_cut(
     config: DBOSConfig, cleanup_test_databases: None, tmp_path: Any
 ) -> None:

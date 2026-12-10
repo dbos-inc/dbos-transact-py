@@ -7,6 +7,8 @@ from . import _enterprise
 from ._error import DBOSWorkflowArchiveNotConfiguredError
 
 if TYPE_CHECKING:
+    import sqlalchemy as sa
+
     from ._sys_db import SystemDatabase
 
 
@@ -24,10 +26,12 @@ def import_archived_workflow(
     archive: Optional[WorkflowArchive],
     workflow_id: str,
     completed_at: int,
+    *,
+    conn: Optional["sa.Connection"] = None,
 ) -> None:
     """Copy the archived snapshot (workflow_id, completed_at) back into sys_db."""
     if archive is None:
         raise DBOSWorkflowArchiveNotConfiguredError()
     _enterprise.load(_enterprise.WORKFLOW_ARCHIVE.description).import_archived_workflow(
-        sys_db, archive, workflow_id, completed_at
+        sys_db, archive, workflow_id, completed_at, conn=conn
     )
