@@ -124,6 +124,26 @@ def test_schedule_crud(dbos: DBOS) -> None:
     assert len(DBOS.list_schedules(schedule_name_prefix=["test-", "other-"])) == 2
     assert len(DBOS.list_schedules(schedule_name_prefix="nonexistent-")) == 0
 
+    # schedule_name_prefix is case-sensitive
+    DBOS.create_schedule(
+        schedule_name="Batch-1",
+        workflow_fn=other_workflow,
+        schedule="0 0 * * *",
+    )
+    DBOS.create_schedule(
+        schedule_name="batch-2",
+        workflow_fn=other_workflow,
+        schedule="0 0 * * *",
+    )
+    assert [
+        s["schedule_name"] for s in DBOS.list_schedules(schedule_name_prefix="Batch-")
+    ] == ["Batch-1"]
+    assert [
+        s["schedule_name"] for s in DBOS.list_schedules(schedule_name_prefix="batch-")
+    ] == ["batch-2"]
+    DBOS.delete_schedule("Batch-1")
+    DBOS.delete_schedule("batch-2")
+
     # Combine filters
     assert len(DBOS.list_schedules(status="ACTIVE", schedule_name_prefix="test-")) == 1
     assert len(DBOS.list_schedules(status="PAUSED", schedule_name_prefix="test-")) == 0
