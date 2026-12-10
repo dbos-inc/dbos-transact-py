@@ -31,6 +31,7 @@ from dbos._sys_db import WorkflowStatusString
 from dbos._utils import INTERNAL_QUEUE_NAME
 from tests.conftest import (
     keep_datasource_checkpoints,
+    reexecute_workflow_by_id,
     retry_until_success,
     retry_until_success_async,
     set_workflow_status,
@@ -892,15 +893,12 @@ def test_rewind_from_a_workflow_drops_datasource_checkpoints_once(
             assert drops_in_txn == [False]
             assert DBOS.get_workflow_status(workflow_id).status == "ENQUEUED"  # type: ignore[union-attr]
 
-            # Recover the repairer while its target is still ENQUEUED.
-            set_workflow_status(dbos._sys_db, repairer_id, "PENDING")
-            handles = [
-                h
-                for h in DBOS._recover_pending_workflows()
-                if h.workflow_id == repairer_id
-            ]
-            assert len(handles) == 1
-            assert handles[0].get_result() == "rewound"
+            # Replay only the repairer: recovery would also re-enqueue the gate's
+            # blocker, freeing the slot the target is waiting for.
+            assert reexecute_workflow_by_id(dbos, repairer_id).get_result() == (
+                "rewound"
+            )
+            assert DBOS.get_workflow_status(workflow_id).status == "ENQUEUED"  # type: ignore[union-attr]
             assert [
                 s["function_name"] for s in DBOS.list_workflow_steps(repairer_id)
             ] == ["DBOS.rewindWorkflow"]

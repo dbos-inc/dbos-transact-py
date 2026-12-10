@@ -5,11 +5,17 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
 from dbos import DBOS, DBOSConfig, SetEnqueueOptions, SetWorkflowID
-from dbos._error import DBOSNonExistentWorkflowsError
+from dbos import _dbos as dbos_module
+from dbos._error import (
+    DBOSNonExistentWorkflowsError,
+    DBOSWorkflowArchiveNotConfiguredError,
+)
 from dbos._schemas.system_database import SystemSchema
+from dbos._workflow_archive import read_archived_workflow
 from tests.conftest import reexecute_workflow_by_id, set_workflow_status, using_sqlite
 
 QUEUE = "management_steps_queue"
@@ -74,8 +80,9 @@ def _delayed(fn: Any) -> str:
         return DBOS.enqueue_workflow(QUEUE, fn).workflow_id
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
 def test_fork_commits_with_its_step(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, mode: str, skip_with_sharding: None
 ) -> None:
     @DBOS.step()
     def one() -> int:
@@ -93,10 +100,14 @@ def test_fork_commits_with_its_step(
     def forker() -> str:
         return DBOS.fork_workflow(target_id, 2).workflow_id
 
+    @DBOS.workflow()
+    async def forker_async() -> str:
+        return (await DBOS.fork_workflow_async(target_id, 2)).workflow_id
+
     _fail_record_once(dbos, monkeypatch, "DBOS.forkWorkflow")
     wfid = str(uuid.uuid4())
     with SetWorkflowID(wfid):
-        handle = DBOS.start_workflow(forker)
+        handle = DBOS.start_workflow(forker if mode == "sync" else forker_async)
     with pytest.raises(RuntimeError, match="crash before checkpoint commit"):
         handle.get_result()
     # The failed record rolled the fork back with it.
@@ -145,10 +156,17 @@ def test_resume_commits_with_its_step(
     assert _steps(wfid) == [(1, "DBOS.resumeWorkflow")]
     assert runs["n"] == 1
 
-    # A replay does not resume the target again.
-    DBOS.cancel_workflow(target_id)
+    # A replay returns the recorded resume without resuming the target again.
+    original = dbos._sys_db.resume_workflows
+    replayed = {"n": 0}
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        replayed["n"] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dbos._sys_db, "resume_workflows", counting)
     reexecute_workflow_by_id(dbos, wfid).get_result()
-    assert _status(dbos, target_id) == "SUCCESS"
+    assert replayed["n"] == 0
     assert runs["n"] == 1
 
 
@@ -226,6 +244,103 @@ def test_transient_error_in_the_transaction_is_retried(
     if operation == "fork":
         assert _forks_of(dbos, target_id) == [result_id]
     assert DBOS.retrieve_workflow(result_id).get_result() == "target"
+
+
+def test_a_lost_commit_acknowledgement_replays_the_recorded_step(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
+) -> None:
+    """The fork and its step commit, then the connection drops before the commit is
+    acknowledged: the retry finds the recorded step and returns it, forking once."""
+
+    @DBOS.workflow()
+    def target() -> str:
+        return "target"
+
+    target_id = str(uuid.uuid4())
+    with SetWorkflowID(target_id):
+        assert target() == "target"
+
+    original_record = dbos._sys_db._record_operation_result_txn
+    recorded = threading.local()
+    fired = {"n": 0}
+
+    def record(*args: Any, **kwargs: Any) -> Any:
+        if args[0]["function_name"] == "DBOS.forkWorkflow":
+            recorded.fork = True
+        return original_record(*args, **kwargs)
+
+    engine = dbos._sys_db.engine
+    real_begin = engine.begin
+
+    @contextlib.contextmanager
+    def begin(*args: Any, **kwargs: Any) -> Iterator[sa.Connection]:
+        recorded.fork = False
+        with real_begin(*args, **kwargs) as c:
+            yield c
+        # Committed: lose the acknowledgement once.
+        if getattr(recorded, "fork", False) and fired["n"] == 0:
+            fired["n"] += 1
+            raise _transient_error()
+
+    monkeypatch.setattr(dbos._sys_db, "_record_operation_result_txn", record)
+    monkeypatch.setattr(engine, "begin", begin)
+
+    @DBOS.workflow()
+    def forker() -> str:
+        return DBOS.fork_workflow(target_id, 1).workflow_id
+
+    handle = DBOS.start_workflow(forker)
+    fork_id = handle.get_result()
+    assert fired["n"] == 1
+    assert _forks_of(dbos, target_id) == [fork_id]
+    steps = DBOS.list_workflow_steps(handle.workflow_id)
+    assert steps[0]["function_name"] == "DBOS.forkWorkflow"
+    assert steps[0]["error"] is None
+    assert DBOS.retrieve_workflow(fork_id).get_result() == "target"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_a_failing_before_hook_is_recorded_and_replayed(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Work run ahead of the step's transaction (here the archive read, which fails with
+    no archive configured) is the step's recorded error; a replay re-raises it unrun."""
+    reads = {"n": 0}
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        reads["n"] += 1
+        return read_archived_workflow(*args, **kwargs)
+
+    monkeypatch.setattr(dbos_module, "read_archived_workflow", counting)
+
+    @DBOS.workflow()
+    def importer() -> str:
+        try:
+            DBOS.import_archived_workflow("never-archived", 1)
+        except DBOSWorkflowArchiveNotConfiguredError as e:
+            return type(e).__name__
+        return "imported"
+
+    @DBOS.workflow()
+    async def importer_async() -> str:
+        try:
+            await DBOS.import_archived_workflow_async("never-archived", 1)
+        except DBOSWorkflowArchiveNotConfiguredError as e:
+            return type(e).__name__
+        return "imported"
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        handle = DBOS.start_workflow(importer if mode == "sync" else importer_async)
+    assert handle.get_result() == "DBOSWorkflowArchiveNotConfiguredError"
+    assert reads["n"] == 1
+    steps = DBOS.list_workflow_steps(wfid)
+    assert [s["function_name"] for s in steps] == ["DBOS.importArchivedWorkflow"]
+    assert isinstance(steps[0]["error"], DBOSWorkflowArchiveNotConfiguredError)
+
+    result = reexecute_workflow_by_id(dbos, wfid).get_result()
+    assert result == "DBOSWorkflowArchiveNotConfiguredError"
+    assert reads["n"] == 1
 
 
 def test_cascade_cancel_from_a_workflow(
@@ -595,26 +710,40 @@ def test_management_calls_open_no_second_transaction(
     sync_setup, async_setup = _management_workflow(dbos)
     manager, targets = (sync_setup if variant == "sync" else async_setup)()
 
+    # Counts real pool checkouts, so a second connection through begin() or connect() shows.
     engine = dbos._sys_db.engine
-    real_begin = engine.begin
-    depth = threading.local()
+    held = threading.local()
     nested: List[str] = []
 
-    @contextlib.contextmanager
-    def begin(*args: Any, **kwargs: Any) -> Iterator[sa.Connection]:
-        if getattr(depth, "n", 0) > 0:
-            nested.append(threading.current_thread().name)
-        depth.n = getattr(depth, "n", 0) + 1
-        try:
-            with real_begin(*args, **kwargs) as c:
-                yield c
-        finally:
-            depth.n -= 1
+    def on_checkout(*_: Any) -> None:
+        if getattr(held, "in_step", False):
+            if getattr(held, "n", 0) > 0:
+                nested.append(threading.current_thread().name)
+            held.n = getattr(held, "n", 0) + 1
 
-    monkeypatch.setattr(engine, "begin", begin)
-    wfid = str(uuid.uuid4())
-    with SetWorkflowID(wfid):
-        DBOS.start_workflow(manager, targets).get_result()
+    def on_checkin(*_: Any) -> None:
+        if getattr(held, "in_step", False):
+            held.n = max(getattr(held, "n", 0) - 1, 0)
+
+    real_call = dbos._sys_db.call_txn_as_step
+
+    def call_txn_as_step(*args: Any, **kwargs: Any) -> Any:
+        held.in_step, held.n = True, 0
+        try:
+            return real_call(*args, **kwargs)
+        finally:
+            held.in_step = False
+
+    monkeypatch.setattr(dbos._sys_db, "call_txn_as_step", call_txn_as_step)
+    event.listen(engine, "checkout", on_checkout)
+    event.listen(engine, "checkin", on_checkin)
+    try:
+        wfid = str(uuid.uuid4())
+        with SetWorkflowID(wfid):
+            DBOS.start_workflow(manager, targets).get_result()
+    finally:
+        event.remove(engine, "checkout", on_checkout)
+        event.remove(engine, "checkin", on_checkin)
     assert _steps(wfid) == PINNED_STEPS
     assert nested == []
 
@@ -642,7 +771,8 @@ def test_concurrent_register_queue_with_a_small_pool(
         def run(name: str) -> None:
             results[name] = DBOS.start_workflow(registrar, name).get_result()
 
-        threads = [threading.Thread(target=run, args=(n,)) for n in names]
+        # Daemon, so a hang fails the test without blocking pytest's exit.
+        threads = [threading.Thread(target=run, args=(n,), daemon=True) for n in names]
         for t in threads:
             t.start()
         for t in threads:

@@ -170,6 +170,14 @@ def _count_notifications(client: DBOSClient, workflow_id: str) -> int:
         return len(rows)
 
 
+def _expected_send_key(
+    app: Optional[str], wfid: str, shard_key: Optional[str], step: int, index: int
+) -> str:
+    """<app>:<sender>::<step>::<index>, a sharded sender's key length-prefixed ahead of its ID."""
+    sender = wfid if shard_key is None else f"{len(shard_key)}:{shard_key}:{wfid}"
+    return f"{app}:{sender}::{step}::{index}"
+
+
 def _message_uuids(client: DBOSClient, workflow_id: str) -> List[str]:
     with client._sys_db.engine.connect() as conn:
         rows = conn.execute(
@@ -2793,7 +2801,7 @@ def test_client_send_in_a_workflow_is_keyed_by_its_step(
 
     app = dbos._sys_db.app_name
     assert app
-    key = _send_idempotency_key(app, handle.workflow_id, sender_key["key"], 1, 0)
+    key = _expected_send_key(app, handle.workflow_id, sender_key["key"], 1, 0)
     assert _message_uuids(client, dest.workflow_id) == sorted(
         [f"{key}::{dest.workflow_id}", f"caller-key::{dest.workflow_id}"]
     )
@@ -2885,12 +2893,12 @@ def test_client_send_bulk_in_a_workflow_keys_each_message(
     wfid, key = handle.workflow_id, sender_key["key"]
     assert _message_uuids(client, dest_a.workflow_id) == sorted(
         [
-            f"{_send_idempotency_key(app, wfid, key, 1, 0)}::{dest_a.workflow_id}",
+            f"{_expected_send_key(app, wfid, key, 1, 0)}::{dest_a.workflow_id}",
             f"caller-key::{dest_a.workflow_id}",
         ]
     )
     assert _message_uuids(client, dest_b.workflow_id) == [
-        f"{_send_idempotency_key(app, wfid, key, 1, 2)}::{dest_b.workflow_id}"
+        f"{_expected_send_key(app, wfid, key, 1, 2)}::{dest_b.workflow_id}"
     ]
 
 
@@ -2928,8 +2936,8 @@ def test_conductor_client_send_in_a_workflow_carries_the_derived_key(
     wfid, key = handle.workflow_id, sender_key["key"]
     sent = [c.args[0] for c in conductor.send_bulk.call_args_list]
     assert [[m.idempotency_key for m in batch] for batch in sent] == [
-        [_send_idempotency_key(app, wfid, key, 1, 0)],
-        [_send_idempotency_key(app, wfid, key, 2, 0), "k"],
+        [_expected_send_key(app, wfid, key, 1, 0)],
+        [_expected_send_key(app, wfid, key, 2, 0), "k"],
     ]
     monkeypatch.undo()
 
