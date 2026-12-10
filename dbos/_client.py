@@ -96,7 +96,6 @@ from dbos._workflow_archive import WorkflowArchive, import_archived_workflow
 from dbos._workflow_commands import (
     fork_workflow,
     get_workflow,
-    rewind_workflow,
     take_fork_workflow_id,
 )
 
@@ -1752,9 +1751,7 @@ class DBOSClient:
             )
             return handle
         with bind_shard_keys({workflow_id: shard_key}):
-            rewind_workflow(
-                self._sys_db,
-                [],
+            self._sys_db.rewind_workflow(
                 workflow_id,
                 1 if start_step is None else start_step,
                 application_version=application_version,
@@ -1794,9 +1791,7 @@ class DBOSClient:
             return handle
         with bind_shard_keys({workflow_id: shard_key}):
             await asyncio.to_thread(
-                rewind_workflow,
-                self._sys_db,
-                [],
+                self._sys_db.rewind_workflow,
                 workflow_id,
                 1 if start_step is None else start_step,
                 application_version=application_version,

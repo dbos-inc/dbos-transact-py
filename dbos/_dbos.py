@@ -52,7 +52,6 @@ from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, check_async, generate
 from dbos._workflow_commands import (
     drop_rewound_datasource_checkpoints,
     fork_workflow,
-    rewind_workflow,
     rewind_workflows,
     take_fork_workflow_id,
 )
@@ -3369,15 +3368,14 @@ class DBOS:
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
     ) -> None:
-        rewind_workflow(
-            self._sys_db,
-            self._registry.datasources,
+        # The system database is rewound last, so a failed rewind can be retried.
+        self._drop_rewound_datasource_checkpoints(workflow_id, start_step)
+        self._sys_db.rewind_workflow(
             workflow_id,
             start_step,
             application_version=application_version,
             queue_name=queue_name,
             queue_partition_key=queue_partition_key,
-            run_coroutine=self._background_event_loop.submit_coroutine,
         )
 
     def _drop_rewound_datasource_checkpoints(

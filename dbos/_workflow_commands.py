@@ -301,34 +301,6 @@ async def delete_completed_datasource_checkpoints_async(
             return
 
 
-def rewind_workflow(
-    sys_db: SystemDatabase,
-    datasources: Sequence[Datasource],
-    workflow_id: str,
-    start_step: int,
-    *,
-    application_version: Optional[str] = None,
-    queue_name: Optional[str] = None,
-    queue_partition_key: Optional[str] = None,
-    run_coroutine: Optional[CoroutineRunner] = None,
-) -> None:
-    """Drop the datasources' checkpoints from start_step on, then rewind the
-    workflow in the system database. Best effort: if a step fails the workflow is
-    left as it was and the rewind can be retried, which is safe because the
-    system database checkpoints are touched last. An async datasource needs
-    run_coroutine to bridge to a loop."""
-    drop_rewound_datasource_checkpoints(
-        sys_db, datasources, workflow_id, start_step, run_coroutine
-    )
-    sys_db.rewind_workflow(
-        workflow_id,
-        start_step,
-        application_version=application_version,
-        queue_name=queue_name,
-        queue_partition_key=queue_partition_key,
-    )
-
-
 def drop_rewound_datasource_checkpoints(
     sys_db: SystemDatabase,
     datasources: Sequence[Datasource],
@@ -353,7 +325,7 @@ def rewind_workflows(
     queue_partition_key: Optional[str] = None,
     run_coroutine: Optional[CoroutineRunner] = None,
 ) -> None:
-    """rewind_workflow for many workflows, all or nothing in the system database.
+    """Rewind many workflows, all or nothing in the system database.
     Every workflow is checked before any datasource checkpoint is deleted, because
     those deletions can't be rolled back."""
     targets = rewind_targets(workflow_ids, start_steps)
