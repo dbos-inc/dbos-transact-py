@@ -3,13 +3,13 @@ import random
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, NoReturn, Optional, cast
+from typing import Any, Callable, NoReturn, Optional, cast
 
 import pytest
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
-from dbos import DBOS, DBOSConfig, KafkaMessage
-from dbos._error import DBOSInitializationError
+from dbos import DBOS, DBOSConfig, DurableObject, KafkaMessage
+from dbos._error import DBOSException, DBOSInitializationError
 from dbos._kafka import (
     _describe_kafka_error,
     _make_error_cb,
@@ -595,6 +595,46 @@ def test_kafka_duplicate_group_validation(dbos: DBOS) -> None:
         @DBOS.workflow()
         def consumer_two(msg: KafkaMessage) -> None:
             pass
+
+
+def test_kafka_consumer_refuses_durable_object_method(dbos: DBOS) -> None:
+    # A consumer calls its workflow with no object, so an object method would fail every message.
+    config = {"bootstrap.servers": "localhost:9092", "group.id": "dbos-test-object"}
+    # Loosely typed: the checkers already reject a method here, which is the misuse under test.
+    consume: Callable[[Callable[..., Any]], Callable[..., Any]] = DBOS.kafka_consumer(
+        dict(config), ["dbos-test-object-topic"]
+    )
+
+    # Decorated in the class body: refused when the class becomes a durable object.
+    with pytest.raises(DBOSException, match="is a Kafka consumer"):
+
+        @DBOS.durable_object("KafkaInbox")
+        class KafkaInbox(DurableObject):
+            @consume
+            @DBOS.workflow()
+            def receive(self, msg: KafkaMessage) -> None:
+                pass
+
+    assert "KafkaInbox" not in dbos._registry.durable_object_map
+    assert not any(
+        r.func_name.endswith("KafkaInbox.receive")
+        for r in dbos._registry.kafka_registrations
+    )
+
+    @DBOS.durable_object("Mailbox")
+    class Mailbox(DurableObject):
+        @DBOS.workflow()
+        def receive(self, msg: KafkaMessage) -> None:
+            pass
+
+    # Decorated after registration: refused before the consumer registers anything.
+    registered = len(dbos._registry.kafka_registrations)
+    consume_later: Any = DBOS.kafka_consumer(
+        {**config, "group.id": "dbos-test-object-2"}, ["dbos-test-object-topic"]
+    )
+    with pytest.raises(DBOSInitializationError, match="is a durable object method"):
+        consume_later(Mailbox.receive)
+    assert len(dbos._registry.kafka_registrations) == registered
 
 
 def test_kafka_two_groups_same_topic(dbos: DBOS) -> None:

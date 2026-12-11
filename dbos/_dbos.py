@@ -485,8 +485,23 @@ class DBOSRegistry:
                         f"Durable object {name} inherits workflow {base.__qualname__}.{attr_name}, "
                         "which must be an instance method to be a workflow"
                     )
+        consumers = {reg.func_name: reg for reg in self.kafka_registrations}
         # Static and class-method steps need no object; such workflows would run without theirs.
         for attr_name, attribute in cls.__dict__.items():
+            # A consumer runs its workflow without an object, so it would drop every message.
+            consumer = (
+                consumers.get(getattr(attribute, "dbos_function_name", ""))
+                if isinstance(attribute, FunctionType)
+                else None
+            )
+            if consumer is not None:
+                # The method's decorator already registered, and maybe started, the consumer: stop it too.
+                consumer.stop_event.set()
+                self.kafka_registrations.remove(consumer)
+                raise DBOSException(
+                    f"Durable object {name} method {attr_name} is a Kafka consumer, which would run it "
+                    "without its object; consume with a plain workflow that calls the object"
+                )
             if is_static_workflow(attribute):
                 raise DBOSException(
                     f"Durable object {name} method {attr_name} must be an instance "
