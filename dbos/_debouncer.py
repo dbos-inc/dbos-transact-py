@@ -46,6 +46,8 @@ from dbos._registrations import (
     get_dbos_func_name,
     get_func_info,
     get_object_identity,
+    object_class,
+    workflow_serialization_type,
 )
 from dbos._serialization import PortableWorkflowError, serialize_args
 from dbos._sys_db import DebounceIdentity, DebounceResult
@@ -280,7 +282,9 @@ class Debouncer(Generic[P, R]):
         _refuse_partitioned_queue_without_key(queue, identity)
         # Serialize new inputs with the workflow's format so a bounce stays consistent with the initial enqueue.
         fi = get_func_info(func)
-        serialization_type = fi.serialization_type if fi is not None else None
+        serialization_type = workflow_serialization_type(
+            fi, object_class(fi, args) if stored_args_skip_target else None
+        )
         # Like the initial enqueue, never store the instance or object a method runs on.
         stored_args = args[1:] if stored_args_skip_target else args
         inputs, serialization = serialize_args(

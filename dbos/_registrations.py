@@ -30,6 +30,8 @@ class DBOSClassInfo:
 
 # Attribute holding a durable object class's DurableObjectInfo, read from the class's own __dict__.
 DURABLE_OBJECT_INFO_ATTR = "dbos_durable_object_info"
+# The serialization format a durable object type sets for its workflows and state; inherited by subclasses.
+DURABLE_OBJECT_SERIALIZATION_ATTR = "_dbos_serialization_type"
 
 # Set on a class by @DBOS.dbos_class itself; @DBOS.default_required_roles also creates class info, but not this.
 DBOS_CLASS_MARKER_ATTR = "dbos_class_decorated"
@@ -164,6 +166,31 @@ def get_object_identity(
             "instance obtained with ref(object_id)"
         )
     return object_name, object_id
+
+
+def object_class(fi: Optional["DBOSFuncInfo"], args: Tuple[Any, ...]) -> Optional[type]:
+    """The durable object type a method call runs on, or None if it runs on no object."""
+    if fi is None or fi.durable_object is None or len(args) == 0:
+        return None
+    return type(args[0])
+
+
+def workflow_serialization_type(
+    fi: Optional["DBOSFuncInfo"], object_cls: Optional[type]
+) -> WorkflowSerializationFormat:
+    """The method's own format, else that of the durable object type it runs on, else the default."""
+    own = fi.serialization_type if fi is not None else None
+    if own is not None and own != WorkflowSerializationFormat.DEFAULT:
+        return own
+    if object_cls is not None:
+        return object_serialization_type(object_cls)
+    return WorkflowSerializationFormat.DEFAULT
+
+
+def object_serialization_type(object_cls: type) -> WorkflowSerializationFormat:
+    """The format set on a durable object type or its nearest registered base, else the default."""
+    flag = getattr(object_cls, DURABLE_OBJECT_SERIALIZATION_ATTR, None)
+    return WorkflowSerializationFormat.DEFAULT if flag is None else flag
 
 
 def get_config_name(

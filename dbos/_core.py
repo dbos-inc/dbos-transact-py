@@ -101,8 +101,10 @@ from ._registrations import (
     get_func_info,
     get_object_identity,
     get_or_create_func_info,
+    object_class,
     set_dbos_func_name,
     set_func_info,
+    workflow_serialization_type,
 )
 from ._roles import check_required_roles
 from ._serialization import (
@@ -874,9 +876,7 @@ def prepare_enqueued_workflow(
             "<NONE>",
             f"{func.__name__} is not a registered workflow function",
         )
-    serialization_type = fi.serialization_type
-    if serialization_type is None:
-        serialization_type = WorkflowSerializationFormat.DEFAULT
+    serialization_type = workflow_serialization_type(fi, object_class(fi, args))
 
     func = cast("Workflow[P, R]", func.__orig_func)  # type: ignore
 
@@ -1613,8 +1613,8 @@ def execute_dequeued_workflow(
             ctx = DBOSContext.create_start_workflow_child(get_local_dbos_context())
             ctx.owner_xid = owner_xid
             # The row is authoritative: a workflow enqueued under another serializer must replay under it.
-            serialization_type = (
-                fi.serialization_type or WorkflowSerializationFormat.DEFAULT
+            serialization_type = workflow_serialization_type(
+                fi, object_target.object_cls if object_target is not None else None
             )
             if status["serialization"] == DBOSPortableJSON.name():
                 serialization_type = WorkflowSerializationFormat.PORTABLE
@@ -1686,9 +1686,7 @@ def start_workflow(
             "<NONE>",
             f"{func.__name__} is not a registered workflow function",
         )
-    serialization_type = fi.serialization_type
-    if serialization_type is None:
-        serialization_type = WorkflowSerializationFormat.DEFAULT
+    serialization_type = workflow_serialization_type(fi, object_class(fi, args))
 
     func = cast("Workflow[P, R]", func.__orig_func)  # type: ignore
 
@@ -1807,9 +1805,7 @@ async def start_workflow_async(
             "<NONE>",
             f"{func.__name__} is not a registered workflow function",
         )
-    serialization_type = fi.serialization_type
-    if serialization_type is None:
-        serialization_type = WorkflowSerializationFormat.DEFAULT
+    serialization_type = workflow_serialization_type(fi, object_class(fi, args))
 
     func = cast("Workflow[P, R]", func.__orig_func)  # type: ignore
 
@@ -2309,7 +2305,9 @@ def workflow_wrapper(
                 workflow_timeout_ms=workflow_timeout_ms,
                 workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
                 enqueue_options=None,
-                serialization_type=fi.serialization_type,
+                serialization_type=workflow_serialization_type(
+                    fi, object_class(fi, args)
+                ),
                 child_workflow_id=child_wfid,
                 child_start_time_ms=child_start_time,
                 workflow_id_reuse_policy=reuse_policy,
@@ -2320,9 +2318,7 @@ def workflow_wrapper(
             child_shard_key = status["shard_key"]
             # The body writes events, streams, and messages in this format; without it a directly
             # invoked workflow would write them under the default while its own row says otherwise.
-            serialization_type = fi.serialization_type
-            if serialization_type is None:
-                serialization_type = WorkflowSerializationFormat.DEFAULT
+            serialization_type = workflow_serialization_type(fi, object_class(fi, args))
             # The row is authoritative: a workflow enqueued under another serializer must replay under it.
             if status["serialization"] == DBOSPortableJSON.name():
                 serialization_type = WorkflowSerializationFormat.PORTABLE

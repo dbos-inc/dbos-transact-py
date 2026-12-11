@@ -15,6 +15,7 @@ from dbos import (
     DBOS,
     DBOSClient,
     DBOSConfiguredInstance,
+    Debouncer,
     DurableObject,
     SetEnqueueOptions,
     SetWorkflowID,
@@ -24,6 +25,7 @@ from dbos import (
 from dbos._error import DBOSException
 from dbos._registrations import get_func_info
 from dbos._schemas.system_database import SystemSchema
+from dbos._serialization import DBOSDefaultSerializer
 from tests.conftest import (
     explain_with_index_scans_only,
     reexecute_workflow_by_id,
@@ -667,6 +669,91 @@ def test_listing_by_object_id_uses_its_index(dbos: DBOS) -> None:
             dbos, "workflow_status", statement, parameters
         )
     assert any("idx_workflow_status_object_id" in d for d in details), details
+
+
+def test_object_serialization_flag(dbos: DBOS) -> None:
+    portable = WorkflowSerializationFormat.PORTABLE
+    native = WorkflowSerializationFormat.NATIVE
+
+    @DBOS.durable_object("PortableBox", serialization_type=portable)
+    class PortableBox(DurableObject):
+        @DBOS.workflow()
+        def put(self, value: int) -> int:
+            self.state.set("v", value)
+            self.state.set("n", value, serialization_type=native)
+            return value
+
+        @DBOS.workflow(serialization_type=native)
+        def put_native(self, value: int) -> int:
+            return value
+
+    # A subclass inherits its registered base's format unless it sets its own.
+    @DBOS.durable_object("PortableChild")
+    class PortableChild(PortableBox):
+        pass
+
+    @DBOS.durable_object("NativeChild", serialization_type=native)
+    class NativeChild(PortableBox):
+        pass
+
+    queue = DBOS.register_queue("serialization_flag_queue")
+    assert PortableBox.ref("direct").put(1) == 1
+    assert DBOS.start_workflow(PortableBox.ref("started").put, 2).get_result() == 2
+    assert queue.enqueue(PortableBox.ref("queued").put, 3).get_result() == 3
+    assert PortableBox.ref("own-flag").put_native(4) == 4
+    assert PortableChild.ref("child").put(5) == 5
+    assert NativeChild.ref("native-child").put(6) == 6
+    debouncer = Debouncer.create(PortableBox.put, queue=queue)
+    assert (
+        debouncer.debounce("k", 0.1, PortableBox.ref("debounced"), 7).get_result() == 7
+    )
+    # Outside a workflow too, a write takes the object's format.
+    PortableBox.ref("outside").state.set("v", 8)
+
+    ws, st = SystemSchema.workflow_status, SystemSchema.durable_object_state
+    with dbos._sys_db.engine.begin() as c:
+        workflows = {
+            row[0]: row[1]
+            for row in c.execute(
+                sa.select(ws.c.object_id, ws.c.serialization).where(
+                    ws.c.object_name.in_(
+                        ["PortableBox", "PortableChild", "NativeChild"]
+                    )
+                )
+            )
+        }
+        state = {
+            (row[0], row[1]): row[2]
+            for row in c.execute(
+                sa.select(st.c.object_id, st.c.key, st.c.serialization)
+            )
+        }
+    native_name = DBOSDefaultSerializer.name()
+    assert workflows == {
+        "direct": "portable_json",
+        "started": "portable_json",
+        "queued": "portable_json",
+        "own-flag": native_name,
+        "child": "portable_json",
+        "native-child": native_name,
+        "debounced": "portable_json",
+    }
+    assert state[("direct", "v")] == "portable_json"
+    assert state[("direct", "n")] == native_name
+    assert state[("child", "v")] == "portable_json"
+    assert state[("native-child", "v")] == native_name
+    assert state[("outside", "v")] == "portable_json"
+    assert PortableBox.ref("direct").state.get("v") == 1
+
+    # A portable object's state can't hold a ref.
+    with pytest.raises(TypeError):
+        PortableBox.ref("refs").state.set("peer", PortableBox.ref("direct"))
+
+    with pytest.raises(DBOSException, match="invalid serialization_type"):
+
+        @DBOS.durable_object("BadFlag", serialization_type="xml")  # type: ignore[arg-type]
+        class BadFlag(DurableObject):
+            pass
 
 
 def test_fork_keeps_the_object(dbos: DBOS) -> None:

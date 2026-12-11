@@ -3,7 +3,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Type, Ty
 
 from ._context import DBOSContext, EnterDBOSStepCtx, snapshot_step_context
 from ._error import DBOSException
-from ._registrations import DURABLE_OBJECT_INFO_ATTR, DurableObjectInfo
+from ._registrations import (
+    DURABLE_OBJECT_INFO_ATTR,
+    DurableObjectInfo,
+    object_serialization_type,
+)
 from ._serialization import WorkflowSerializationFormat
 from ._utils import check_async
 
@@ -20,9 +24,16 @@ class DurableObjectState:
     """One durable object's key/value state. In a workflow each call is a step that commits
     with its checkpoint in one transaction; elsewhere it is a plain read or write."""
 
-    def __init__(self, object_name: str, object_id: str) -> None:
+    def __init__(
+        self,
+        object_name: str,
+        object_id: str,
+        serialization_type: WorkflowSerializationFormat = WorkflowSerializationFormat.DEFAULT,
+    ) -> None:
         self._object_name = object_name
         self._object_id = object_id
+        # The object's format, for a write that names none.
+        self._serialization_type = serialization_type
 
     def get(self, key: str, default: Any = None) -> Any:
         """Return the value stored under key, or default if none is."""
@@ -229,6 +240,11 @@ class DurableObjectState:
     ) -> None:
         from ._dbos import _get_dbos_instance
 
+        if (
+            serialization_type is None
+            or serialization_type == WorkflowSerializationFormat.DEFAULT
+        ):
+            serialization_type = self._serialization_type
         sys_db = _get_dbos_instance()._sys_db
         if ctx is not None and ctx.is_workflow():
             with EnterDBOSStepCtx({"name": function_name}, ctx) as step_ctx:
@@ -309,7 +325,9 @@ class DurableObject:
         obj = object.__new__(cls)
         obj._dbos_object_name = info.object_name
         obj._dbos_object_id = object_id
-        obj._dbos_state = DurableObjectState(info.object_name, object_id)
+        obj._dbos_state = DurableObjectState(
+            info.object_name, object_id, object_serialization_type(cls)
+        )
         cls.__init__(obj)
         return obj
 

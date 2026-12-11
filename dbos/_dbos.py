@@ -108,6 +108,7 @@ from ._registrations import (
     DBOS_CLASS_MARKER_ATTR,
     DEFAULT_MAX_RECOVERY_ATTEMPTS,
     DURABLE_OBJECT_INFO_ATTR,
+    DURABLE_OBJECT_SERIALIZATION_ATTR,
     DBOSClassInfo,
     DBOSFuncType,
     DurableObjectInfo,
@@ -428,9 +429,21 @@ class DBOSRegistry:
         self.register_class(cls, ci)
         return cls
 
-    def register_durable_object(self, cls: Type[T], name: str) -> Type[T]:
+    def register_durable_object(
+        self,
+        cls: Type[T],
+        name: str,
+        serialization_type: Optional[WorkflowSerializationFormat] = None,
+    ) -> Type[T]:
         if not isinstance(name, str) or name == "":
             raise DBOSException("A durable object name must be a non-empty string")
+        if serialization_type is not None:
+            try:
+                serialization_type = WorkflowSerializationFormat(serialization_type)
+            except ValueError:
+                raise DBOSException(
+                    f"Durable object {name} has an invalid serialization_type {serialization_type!r}"
+                ) from None
         if not (isinstance(cls, type) and issubclass(cls, DurableObject)):
             raise DBOSException(
                 f"@DBOS.durable_object can only decorate a DurableObject subclass, not {cls!r}"
@@ -483,6 +496,12 @@ class DBOSRegistry:
             _refuse_durable_objects_if_sharded(self.dbos)
 
         info = DurableObjectInfo(object_name=name)
+        # Unset inherits the nearest registered base's format.
+        if (
+            serialization_type is not None
+            and serialization_type != WorkflowSerializationFormat.DEFAULT
+        ):
+            setattr(cls, DURABLE_OBJECT_SERIALIZATION_ATTR, serialization_type)
         for attribute in cls.__dict__.values():
             if not isinstance(attribute, FunctionType):
                 continue
@@ -1866,12 +1885,19 @@ class DBOS:
         return register_class
 
     @classmethod
-    def durable_object(cls, name: str) -> Callable[[Type[T]], Type[T]]:
+    def durable_object(
+        cls,
+        name: str,
+        *,
+        serialization_type: Optional[WorkflowSerializationFormat] = None,
+    ) -> Callable[[Type[T]], Type[T]]:
         """Register a DurableObject subclass as the durable object ``name``, whose instances
         come from ``ref(object_id)``."""
 
         def register(target: Type[T]) -> Type[T]:
-            return _get_or_create_dbos_registry().register_durable_object(target, name)
+            return _get_or_create_dbos_registry().register_durable_object(
+                target, name, serialization_type
+            )
 
         return register
 
