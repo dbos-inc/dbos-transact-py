@@ -3,13 +3,13 @@ import random
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, NoReturn, Optional, cast
+from typing import Any, Callable, NoReturn, Optional, cast
 
 import pytest
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
-from dbos import DBOS, DBOSConfig, KafkaMessage
-from dbos._error import DBOSInitializationError
+from dbos import DBOS, DBOSConfig, DurableObject, KafkaMessage
+from dbos._error import DBOSException, DBOSInitializationError
 from dbos._kafka import (
     _describe_kafka_error,
     _make_error_cb,
@@ -514,7 +514,7 @@ def test_kafka_listen_queues_excludes_custom_consumer_queue(
     assert seen == set()
 
 
-# Asserts a throughput floor, which other workers competing for the CPU push it under.
+# Reports a throughput, which other workers competing for the CPU would distort.
 @pytest.mark.serial
 def test_kafka_throughput(
     dbos: DBOS,
@@ -522,7 +522,7 @@ def test_kafka_throughput(
     skip_with_sqlite: None,
     skip_with_sharding: None,
 ) -> None:
-    # Ingest throughput: batched enqueue must far exceed the old one-txn-per-message path.
+    # Ingest is batched: messages are inserted many per transaction, not one each as before.
     server = "localhost:9092"
     topic = f"dbos-kafka-bench-{random.randrange(1_000_000_000)}"
     num_messages = 1000
@@ -533,13 +533,15 @@ def test_kafka_throughput(
     assert producer.flush(10) == 0, f"undelivered messages to {topic}"
 
     inserted_total = 0
+    insert_calls = 0
     first_insert_at: Optional[float] = None
     last_insert_at: Optional[float] = None
     done = threading.Event()
     original_init_workflows = dbos._sys_db.init_workflows
 
     def counting_init_workflows(statuses: Any) -> Any:
-        nonlocal inserted_total, first_insert_at, last_insert_at
+        nonlocal inserted_total, insert_calls, first_insert_at, last_insert_at
+        insert_calls += 1
         if first_insert_at is None:
             first_insert_at = time.monotonic()
         result = original_init_workflows(statuses)
@@ -568,11 +570,11 @@ def test_kafka_throughput(
     elapsed = max(last_insert_at - first_insert_at, 0.001)
     rate = num_messages / elapsed
     print(
-        f"Kafka ingest throughput: {rate:.0f} msg/s ({num_messages} in {elapsed:.2f}s)"
+        f"Kafka ingest throughput: {rate:.0f} msg/s ({num_messages} in {elapsed:.2f}s, "
+        f"{insert_calls} inserts)"
     )
-    # Conservative floor: the pre-redesign serial path measured ~315 msg/s on a
-    # local database, and batching should exceed that
-    assert rate > 500
+    # Checks the batching itself: a rate floor fails on slow runners whatever the code does.
+    assert insert_calls <= num_messages // 10, f"{insert_calls} inserts"
 
 
 def test_kafka_duplicate_group_validation(dbos: DBOS) -> None:
@@ -593,6 +595,52 @@ def test_kafka_duplicate_group_validation(dbos: DBOS) -> None:
         @DBOS.workflow()
         def consumer_two(msg: KafkaMessage) -> None:
             pass
+
+
+def test_kafka_consumer_refuses_durable_object_method(dbos: DBOS) -> None:
+    # A consumer calls its workflow with no object, so an object method would fail every message.
+    config = {"bootstrap.servers": "localhost:9092", "group.id": "dbos-test-object"}
+    # Loosely typed: the checkers already reject a method here, which is the misuse under test.
+    consume: Callable[[Callable[..., Any]], Callable[..., Any]] = DBOS.kafka_consumer(
+        dict(config), ["dbos-test-object-topic"]
+    )
+    consume_too: Callable[[Callable[..., Any]], Callable[..., Any]] = (
+        DBOS.kafka_consumer(
+            {**config, "group.id": "dbos-test-object-1"}, ["dbos-test-object-topic"]
+        )
+    )
+
+    # Decorated in the class body: refused when the class becomes a durable object.
+    with pytest.raises(DBOSException, match="is a Kafka consumer"):
+
+        @DBOS.durable_object("KafkaInbox")
+        class KafkaInbox(DurableObject):
+            @consume
+            @consume_too
+            @DBOS.workflow()
+            def receive(self, msg: KafkaMessage) -> None:
+                pass
+
+    assert "KafkaInbox" not in dbos._registry.durable_object_map
+    assert not any(
+        r.func_name.endswith("KafkaInbox.receive")
+        for r in dbos._registry.kafka_registrations
+    )
+
+    @DBOS.durable_object("Mailbox")
+    class Mailbox(DurableObject):
+        @DBOS.workflow()
+        def receive(self, msg: KafkaMessage) -> None:
+            pass
+
+    # Decorated after registration: refused before the consumer registers anything.
+    registered = len(dbos._registry.kafka_registrations)
+    consume_later: Any = DBOS.kafka_consumer(
+        {**config, "group.id": "dbos-test-object-2"}, ["dbos-test-object-topic"]
+    )
+    with pytest.raises(DBOSInitializationError, match="is a durable object method"):
+        consume_later(Mailbox.receive)
+    assert len(dbos._registry.kafka_registrations) == registered
 
 
 def test_kafka_two_groups_same_topic(dbos: DBOS) -> None:

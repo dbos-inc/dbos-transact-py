@@ -4,7 +4,7 @@ from enum import Enum
 from types import FunctionType
 from typing import Any, Callable, List, Optional, Tuple, Type
 
-from dbos._error import DBOSWorkflowFunctionNotFoundError
+from dbos._error import DBOSException, DBOSWorkflowFunctionNotFoundError
 from dbos._serialization import WorkflowSerializationFormat
 
 DEFAULT_MAX_RECOVERY_ATTEMPTS = 100
@@ -26,6 +26,20 @@ def set_dbos_func_name(f: Any, name: str) -> None:
 class DBOSClassInfo:
     registered_name: str
     def_required_roles: Optional[List[str]] = None
+
+
+# Attribute holding a durable object class's DurableObjectInfo, read from the class's own __dict__.
+DURABLE_OBJECT_INFO_ATTR = "dbos_durable_object_info"
+# The serialization format a durable object type sets for its workflows and state; inherited by subclasses.
+DURABLE_OBJECT_SERIALIZATION_ATTR = "_dbos_serialization_type"
+
+# Set on a class by @DBOS.dbos_class itself; @DBOS.default_required_roles also creates class info, but not this.
+DBOS_CLASS_MARKER_ATTR = "dbos_class_decorated"
+
+
+@dataclass
+class DurableObjectInfo:
+    object_name: str
 
 
 class DBOSFuncType(Enum):
@@ -50,6 +64,8 @@ class DBOSFuncInfo:
     auto_upgrade: Optional[bool] = None
     serialization_type: Optional["WorkflowSerializationFormat"] = None
     validate_args: Optional[ValidateArgsCallable] = None
+    # Set on the methods of a class decorated with @DBOS.durable_object.
+    durable_object: Optional[DurableObjectInfo] = None
 
 
 def get_or_create_class_info(
@@ -135,9 +151,53 @@ def get_class_info_for_func(fi: Optional[DBOSFuncInfo]) -> Optional[DBOSClassInf
     return None
 
 
+def get_object_identity(
+    fi: Optional[DBOSFuncInfo], args: Tuple[Any, ...]
+) -> Tuple[Optional[str], Optional[str]]:
+    """The (object_name, object_id) a durable object method runs on, or (None, None)."""
+    if fi is None or fi.durable_object is None:
+        return None, None
+    target = args[0] if len(args) > 0 else None
+    object_name = getattr(target, "_dbos_object_name", None)
+    object_id = getattr(target, "_dbos_object_id", None)
+    if not isinstance(object_name, str) or not isinstance(object_id, str):
+        raise DBOSException(
+            f"Durable object method of '{fi.durable_object.object_name}' must be called on an "
+            "instance obtained with ref(object_id)"
+        )
+    return object_name, object_id
+
+
+def object_class(fi: Optional["DBOSFuncInfo"], args: Tuple[Any, ...]) -> Optional[type]:
+    """The durable object type a method call runs on, or None if it runs on no object."""
+    if fi is None or fi.durable_object is None or len(args) == 0:
+        return None
+    return type(args[0])
+
+
+def workflow_serialization_type(
+    fi: Optional["DBOSFuncInfo"], object_cls: Optional[type]
+) -> WorkflowSerializationFormat:
+    """The method's own format, else that of the durable object type it runs on, else the default."""
+    own = fi.serialization_type if fi is not None else None
+    if own is not None and own != WorkflowSerializationFormat.DEFAULT:
+        return own
+    if object_cls is not None:
+        return object_serialization_type(object_cls)
+    return WorkflowSerializationFormat.DEFAULT
+
+
+def object_serialization_type(object_cls: type) -> WorkflowSerializationFormat:
+    """The format set on a durable object type or its nearest registered base, else the default."""
+    flag = getattr(object_cls, DURABLE_OBJECT_SERIALIZATION_ATTR, None)
+    return WorkflowSerializationFormat.DEFAULT if flag is None else flag
+
+
 def get_config_name(
     fi: Optional[DBOSFuncInfo], func: Callable[..., Any], args: Tuple[Any, ...]
 ) -> Optional[str]:
+    if fi is not None and fi.durable_object is not None:
+        return None
     if fi and fi.func_type != DBOSFuncType.Unknown and len(args) > 0:
         if fi.func_type == DBOSFuncType.Instance:
             first_arg = args[0]
@@ -182,6 +242,8 @@ def _class_fqn(cls: type) -> str:
 def get_dbos_class_name(
     fi: Optional[DBOSFuncInfo], func: Callable[..., Any], args: Tuple[Any, ...]
 ) -> Optional[str]:
+    if fi is not None and fi.durable_object is not None:
+        return None
     if fi and fi.func_type != DBOSFuncType.Unknown and len(args) > 0:
         if fi.func_type == DBOSFuncType.Instance:
             first_arg = args[0]

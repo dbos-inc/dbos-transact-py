@@ -2,28 +2,38 @@ import threading
 import time
 import types
 import uuid
-from typing import Any
+from typing import Any, Optional
 
 import pytest
+import sqlalchemy as sa
 
 from dbos import (
     DBOS,
     DBOSClient,
+    DBOSConfiguredInstance,
     Debouncer,
     DebouncerClient,
+    DurableObject,
     SetWorkflowID,
     WorkflowHandle,
     WorkflowHandleAsync,
 )
 from dbos._client import EnqueueOptions
 from dbos._context import SetEnqueueOptions, SetWorkflowTimeout
-from dbos._debouncer import _classify_bounce
+from dbos._debouncer import _classify_bounce, debounce_deduplication_id
 from dbos._debug_trigger import DebugAction, DebugTriggers
 from dbos._error import DBOSException, DBOSQueueDeduplicatedError
 from dbos._queue import Queue
 from dbos._registrations import get_dbos_func_name
+from dbos._schemas.system_database import SystemSchema
+from dbos._sys_db import DebounceIdentity
 from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams
-from tests.conftest import set_workflow_status, using_sharding
+from tests.conftest import (
+    reexecute_workflow_by_id,
+    retry_until_success,
+    set_workflow_status,
+    using_sharding,
+)
 
 pytestmark = pytest.mark.skipif(
     using_sharding(), reason="Debouncing is not supported on a sharded system database"
@@ -238,7 +248,7 @@ def test_debouncer_queue(dbos: DBOS) -> None:
     assert handle.get_result() == first_value
     assert handle.get_status().queue_name == queue.name
 
-    # SetEnqueueOptions app_version passes through (deduplication_id/delay/priority/partition key are rejected, see test_debounce_rejects_*).
+    # SetEnqueueOptions app_version passes through (deduplication_id/delay/priority are rejected, see test_debounce_rejects_*).
     test_version = "test_version"
     GlobalParams.app_version = test_version
     with SetEnqueueOptions(app_version=test_version):
@@ -643,7 +653,7 @@ def test_debounce_retries_replayed_portable_dedup_error(
 def test_debounce_rejects_caller_dedup_and_delay(
     dbos: DBOS, client: DBOSClient
 ) -> None:
-    # A debounce owns the workflow's deduplication ID and delay, and priority/partition keys cannot apply to a debounced enqueue, so a caller that sets any of them must fail loudly rather than have it silently ignored or break later.
+    # A debounce owns the workflow's deduplication ID and delay, and priority cannot apply to a debounced enqueue, so a caller that sets any of them must fail loudly rather than have it silently ignored or break later.
 
     @DBOS.workflow()
     def workflow(x: int) -> int:
@@ -664,11 +674,6 @@ def test_debounce_rejects_caller_dedup_and_delay(
     # Local: a caller-set priority is rejected.
     with pytest.raises(DBOSException, match="priority"):
         with SetEnqueueOptions(priority=1):
-            debouncer.debounce("k", 1.0, 1)
-
-    # Local: a caller-set partition key is rejected.
-    with pytest.raises(DBOSException, match="partition key"):
-        with SetEnqueueOptions(queue_partition_key="caller-partition"):
             debouncer.debounce("k", 1.0, 1)
 
     # No conflicting option left a workflow behind.
@@ -711,18 +716,6 @@ def test_debounce_rejects_caller_dedup_and_delay(
     )
     with pytest.raises(DBOSException, match="priority"):
         priority_client.debounce("k", 1.0, 1)
-
-    # Client: a partition key in the workflow options is rejected.
-    partition_client = DebouncerClient(
-        client,
-        {
-            "workflow_name": workflow.__qualname__,
-            "queue_name": "reject-queue",
-            "queue_partition_key": "caller-partition",
-        },
-    )
-    with pytest.raises(DBOSException, match="partition key"):
-        partition_client.debounce("k", 1.0, 1)
 
 
 def test_debounce_bounce_path_does_not_leak_pinned_id(dbos: DBOS) -> None:
@@ -869,6 +862,7 @@ def test_debounce_ownership_across_applications(dbos: DBOS, config: Any) -> None
                     "holder_is_debounced": True,
                     "holder_workflow_name": "shared_wf",
                     "holder_application_name": "app-a",
+                    "holder_identity_matches": True,
                 },
                 "shared_wf",
                 "app-b",
@@ -1086,3 +1080,288 @@ def test_debounce_bounce_checkpoint_survives_post_commit_crash(dbos: DBOS) -> No
     assert status["delay_until_epoch_ms"] == delay_after_crash
 
     DBOS.cancel_workflow(w_handle.workflow_id)
+
+
+def _identity(
+    partition: Optional[str] = None,
+    config: Optional[str] = None,
+    object_name: Optional[str] = None,
+    object_id: Optional[str] = None,
+) -> DebounceIdentity:
+    return {
+        "queue_partition_key": partition,
+        "config_name": config,
+        "object_name": object_name,
+        "object_id": object_id,
+    }
+
+
+def test_debounce_deduplication_id_format() -> None:
+    # Shared across SDKs, so pinned literally; JSON is encoded as JavaScript's JSON.stringify would.
+    assert debounce_deduplication_id("wf", "k", _identity()) == "wf-k"
+    assert (
+        debounce_deduplication_id("wf", "k", _identity(partition="p"))
+        == 'wf-["p",null,null,null,"k"]'
+    )
+    assert (
+        debounce_deduplication_id("wf", "k-1", _identity(config="c"))
+        == 'wf-[null,"c",null,null,"k-1"]'
+    )
+    assert (
+        debounce_deduplication_id(
+            "wf",
+            'k"é',
+            _identity(partition="a-1", object_name="Agent", object_id="x\n"),
+        )
+        == 'wf-["a-1",null,"Agent","x\\n","k\\"é"]'
+    )
+
+
+def test_debounce_on_partitioned_queue(dbos: DBOS, client: DBOSClient) -> None:
+    @DBOS.workflow()
+    def partitioned_workflow(x: int) -> int:
+        return x
+
+    queue = DBOS.register_queue("debounce_partitioned", partition_concurrency=1)
+    debouncer = Debouncer.create(partitioned_workflow, queue=queue)
+    period = 2
+
+    # The same key coalesces within a partition and stays separate across partitions.
+    with SetEnqueueOptions(queue_partition_key="a"):
+        a1 = debouncer.debounce("k", period, 1)
+        a2 = debouncer.debounce("k", period, 2)
+    with SetEnqueueOptions(queue_partition_key="b"):
+        b1 = debouncer.debounce("k", period, 3)
+    assert a1.workflow_id == a2.workflow_id
+    assert b1.workflow_id != a1.workflow_id
+    assert (a1.get_result(), b1.get_result()) == (2, 3)
+    assert a1.get_status().queue_partition_key == "a"
+    assert b1.get_status().queue_partition_key == "b"
+
+    # The client takes its key from the workflow options.
+    options: EnqueueOptions = {
+        "workflow_name": get_dbos_func_name(partitioned_workflow),
+        "queue_name": queue.name,
+        "queue_partition_key": "a",
+    }
+    client_debouncer = DebouncerClient(client, options)
+    c1: WorkflowHandle[int] = client_debouncer.debounce("kc", period, 5)
+    c2: WorkflowHandle[int] = client_debouncer.debounce("kc", period, 6)
+    assert c1.workflow_id == c2.workflow_id
+    assert c1.get_result() == 6
+    assert c1.get_status().queue_partition_key == "a"
+
+    # On a plain queue, a key only scopes the debounce.
+    plain = Debouncer.create(partitioned_workflow)
+    with SetEnqueueOptions(queue_partition_key="p1"):
+        p1 = plain.debounce("k", period, 7)
+    with SetEnqueueOptions(queue_partition_key="p2"):
+        p2 = plain.debounce("k", period, 8)
+    assert p1.workflow_id != p2.workflow_id
+    assert (p1.get_result(), p2.get_result()) == (7, 8)
+
+
+def test_debounced_runs_respect_partition_limits(dbos: DBOS) -> None:
+    started = {tag: threading.Event() for tag in ["a1", "a2", "b1"]}
+    release = threading.Event()
+
+    @DBOS.workflow()
+    def blocking_workflow(tag: str) -> str:
+        started[tag].set()
+        release.wait()
+        return tag
+
+    queue = DBOS.register_queue("debounce_partition_limits", partition_concurrency=1)
+    debouncer = Debouncer.create(blocking_workflow, queue=queue)
+    handles = {}
+    for partition, key, tag in [
+        ("a", "k1", "a1"),
+        ("a", "k2", "a2"),
+        ("b", "k1", "b1"),
+    ]:
+        with SetEnqueueOptions(queue_partition_key=partition):
+            handles[tag] = debouncer.debounce(key, 0.1, tag)
+
+    # Once promoted, partition a runs one debounced workflow at a time, alongside partition b.
+    assert started["b1"].wait(10)
+
+    def one_running_in_a() -> None:
+        statuses = sorted(handles[t].get_status().status for t in ["a1", "a2"])
+        assert statuses == ["ENQUEUED", "PENDING"]
+
+    retry_until_success(one_running_in_a)
+    release.set()
+    assert {t: h.get_result() for t, h in handles.items()} == {
+        "a1": "a1",
+        "a2": "a2",
+        "b1": "b1",
+    }
+
+
+def test_debounce_configured_instance_methods(dbos: DBOS, client: DBOSClient) -> None:
+    @DBOS.dbos_class("DebouncedCounter")
+    class Counter(DBOSConfiguredInstance):
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+
+        @DBOS.workflow()
+        def add(self, x: int) -> str:
+            return f"{self.config_name}:{x}"
+
+    a, b = Counter("deb-a"), Counter("deb-b")
+    queue = DBOS.register_queue("debounce_instances")
+    debouncer = Debouncer.create(Counter.add, queue=queue)
+    period = 2
+
+    # A bounce stores no instance, and the same key on another instance is its own run.
+    a1 = debouncer.debounce("k", period, a, 1)
+    a2 = debouncer.debounce("k", period, a, 2)
+    b1 = debouncer.debounce("k", period, b, 3)
+    assert a1.workflow_id == a2.workflow_id
+    assert b1.workflow_id != a1.workflow_id
+    assert (a1.get_result(), b1.get_result()) == ("deb-a:2", "deb-b:3")
+
+    # The client takes the instance from the workflow options.
+    client_debouncer = DebouncerClient(
+        client,
+        {
+            "workflow_name": get_dbos_func_name(Counter.add),
+            "queue_name": queue.name,
+            "class_name": "DebouncedCounter",
+            "instance_name": "deb-b",
+        },
+    )
+    c1: WorkflowHandle[str] = client_debouncer.debounce("kc", period, 4)
+    c2: WorkflowHandle[str] = client_debouncer.debounce("kc", period, 5)
+    assert c1.workflow_id == c2.workflow_id
+    assert c1.get_result() == "deb-b:5"
+
+
+def test_debounce_durable_object_methods(dbos: DBOS, client: DBOSClient) -> None:
+    busy_started, release = threading.Event(), threading.Event()
+
+    @DBOS.durable_object("DebouncedAgent")
+    class Agent(DurableObject):
+        @DBOS.workflow()
+        def on_message(self, text: str) -> str:
+            return f"{self.object_id}:{text}"
+
+        @DBOS.workflow()
+        def busy(self) -> None:
+            busy_started.set()
+            release.wait()
+
+    mailbox = DBOS.register_queue("debounced_mailbox", partition_concurrency=1)
+    debouncer = Debouncer.create(Agent.on_message, queue=mailbox)
+    a, b = Agent.ref("a"), Agent.ref("b")
+    period = 2
+
+    # Occupy a's mailbox, so its debounced call waits its turn once promoted.
+    with SetEnqueueOptions(queue_partition_key="a"):
+        busy = mailbox.enqueue(a.busy)
+    assert busy_started.wait(10)
+
+    with SetEnqueueOptions(queue_partition_key="a"):
+        a1 = debouncer.debounce("k", period, a, "1")
+        a2 = debouncer.debounce("k", period, a, "2")
+    with SetEnqueueOptions(queue_partition_key="b"):
+        b1 = debouncer.debounce("k", period, b, "3")
+    assert a1.workflow_id == a2.workflow_id
+    assert b1.workflow_id != a1.workflow_id
+    assert b1.get_result() == "b:3"
+    status = a1.get_status()
+    assert (status.object_name, status.object_id) == ("DebouncedAgent", "a")
+
+    def waits_behind_busy() -> None:
+        assert a1.get_status().status == "ENQUEUED"
+
+    retry_until_success(waits_behind_busy)
+    release.set()
+    busy.get_result()
+    assert a1.get_result() == "a:2"
+
+    # The client takes the object from the workflow options.
+    client_debouncer = DebouncerClient(
+        client,
+        {
+            "workflow_name": get_dbos_func_name(Agent.on_message),
+            "queue_name": mailbox.name,
+            "queue_partition_key": "c",
+            "object_name": "DebouncedAgent",
+            "object_id": "c",
+        },
+    )
+    c1: WorkflowHandle[str] = client_debouncer.debounce("kc", period, "4")
+    c2: WorkflowHandle[str] = client_debouncer.debounce("kc", period, "5")
+    assert c1.workflow_id == c2.workflow_id
+    assert c1.get_result() == "c:5"
+
+
+def test_debounce_identity_in_workflows(dbos: DBOS) -> None:
+    @DBOS.durable_object("ReplayedAgent")
+    class Agent(DurableObject):
+        @DBOS.workflow()
+        def on_message(self, text: str) -> str:
+            return f"{self.object_id}:{text}"
+
+    mailbox = DBOS.register_queue("replayed_mailbox", partition_concurrency=1)
+    debouncer = Debouncer.create(Agent.on_message, queue=mailbox)
+
+    @DBOS.workflow()
+    def sender(text: str) -> str:
+        with SetEnqueueOptions(queue_partition_key="r"):
+            return debouncer.debounce("k", 2, Agent.ref("r"), text).workflow_id
+
+    # A replay returns the recorded debounce rather than starting another run.
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        debounced_id = sender("1")
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == debounced_id
+    assert DBOS.retrieve_workflow(debounced_id).get_result() == "r:1"
+
+
+@pytest.mark.asyncio
+async def test_debounce_async_keeps_identity(dbos: DBOS) -> None:
+    @DBOS.durable_object("AsyncAgent")
+    class Agent(DurableObject):
+        @DBOS.workflow()
+        async def on_message(self, text: str) -> str:
+            return f"{self.object_id}:{text}"
+
+    mailbox = await DBOS.register_queue_async("async_mailbox", partition_concurrency=1)
+    debouncer = Debouncer.create_async(Agent.on_message, queue=mailbox)
+
+    # debounce_async keeps the ambient partition key across its thread hop.
+    with SetEnqueueOptions(queue_partition_key="r"):
+        h1 = await debouncer.debounce_async("k", 2, Agent.ref("r"), "1")
+        h2 = await debouncer.debounce_async("k", 2, Agent.ref("r"), "2")
+    assert h1.workflow_id == h2.workflow_id
+    assert await h1.get_result() == "r:2"
+    status = await h1.get_status()
+    assert (status.queue_partition_key, status.object_id) == ("r", "r")
+
+
+def test_debounce_never_moves_a_run(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def pinned_workflow(x: int) -> int:
+        return x
+
+    queue = DBOS.register_queue("debounce_backstop", partition_concurrency=1)
+    debouncer = Debouncer.create(pinned_workflow, queue=queue)
+    with SetEnqueueOptions(queue_partition_key="a"):
+        holder = debouncer.debounce("k", 600, 1)
+
+    # A holder with a matching ID in another partition is a conflict, never rewritten.
+    ws = SystemSchema.workflow_status
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(ws)
+            .where(ws.c.workflow_uuid == holder.workflow_id)
+            .values(queue_partition_key="b")
+        )
+    with SetEnqueueOptions(queue_partition_key="a"):
+        with pytest.raises(DBOSQueueDeduplicatedError):
+            debouncer.debounce("k", 600, 2)
+    status = holder.get_status()
+    assert (status.status, status.queue_partition_key) == ("DELAYED", "b")
+    DBOS.cancel_workflow(holder.workflow_id)

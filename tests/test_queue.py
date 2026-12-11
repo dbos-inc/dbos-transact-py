@@ -2689,23 +2689,93 @@ async def test_priority_queue_async(dbos: DBOS) -> None:
     assert queue_entries_are_cleaned_up(dbos)
 
 
-@pytest.mark.asyncio
-async def test_enqueue_async_validation(dbos: DBOS) -> None:
-    """Enqueue-time validation rules. Only checks that need no queue
-    configuration run here; partitioning would cost a per-enqueue round trip."""
+def test_partitioned_queue_deduplication(
+    dbos: DBOS, client: DBOSClient, skip_with_sharding: None
+) -> None:
+    # A deduplication ID spans every partition of its queue; per-partition dedup means prefixing the partition key.
+    holder_started, holder_release = threading.Event(), threading.Event()
+    reused_started, reused_release = threading.Event(), threading.Event()
 
     @DBOS.workflow()
-    async def noop_workflow() -> None:
-        return
+    def holder_workflow() -> Optional[str]:
+        holder_started.set()
+        holder_release.wait()
+        return DBOS.workflow_id
 
-    queue = await DBOS.register_queue_async(f"async_validation_{uuid.uuid4()}")
+    @DBOS.workflow()
+    def reused_workflow() -> Optional[str]:
+        reused_started.set()
+        reused_release.wait()
+        return DBOS.workflow_id
 
-    # Deduplication is not supported for partitioned queues
-    with pytest.raises(
-        Exception, match="Deduplication is not supported for partitioned queues"
+    @DBOS.workflow()
+    def normal_workflow() -> Optional[str]:
+        return DBOS.workflow_id
+
+    queue = DBOS.register_queue(
+        f"partition_dedup_{uuid.uuid4()}", partition_concurrency=1
+    )
+    dedup_id = "partition-dedup-key"
+
+    # The holder of the key starts on partition A and blocks there.
+    with SetEnqueueOptions(queue_partition_key="dedup-a", deduplication_id=dedup_id):
+        holder = queue.enqueue(holder_workflow)
+    assert holder_started.wait(10)
+    status = holder.get_status()
+    assert status.status == WorkflowStatusString.PENDING.value
+    assert (status.queue_partition_key, status.deduplication_id) == (
+        "dedup-a",
+        dedup_id,
+    )
+
+    # The same key on a different partition collides, through every enqueue path.
+    with pytest.raises(DBOSQueueDeduplicatedError):
+        with SetEnqueueOptions(
+            queue_partition_key="dedup-b", deduplication_id=dedup_id
+        ):
+            queue.enqueue(normal_workflow)
+    options: EnqueueOptions = {
+        "queue_name": queue.name,
+        "workflow_name": normal_workflow.__qualname__,
+        "queue_partition_key": "dedup-b",
+        "deduplication_id": dedup_id,
+    }
+    with pytest.raises(DBOSQueueDeduplicatedError):
+        DBOS.enqueue_workflow_with_options(options)
+    with pytest.raises(DBOSQueueDeduplicatedError):
+        client.enqueue(options)
+
+    # Under 'return-existing', a caller on partition B is handed the partition-A holder.
+    with SetEnqueueOptions(
+        queue_partition_key="dedup-b",
+        deduplication_id=dedup_id,
+        duplication_policy="return-existing",
     ):
-        with SetEnqueueOptions(queue_partition_key="key", deduplication_id="dedupe"):
-            await queue.enqueue_async(noop_workflow)
+        existing = queue.enqueue(normal_workflow)
+    assert existing.workflow_id == holder.workflow_id
+    assert existing.get_status().queue_partition_key == "dedup-a"
+
+    # A different key on partition B is unaffected by the held key and runs to completion.
+    with SetEnqueueOptions(
+        queue_partition_key="dedup-b", deduplication_id=f"{dedup_id}-other"
+    ):
+        other = queue.enqueue(normal_workflow)
+    assert other.get_result() == other.workflow_id
+
+    # Once the holder reaches a terminal state, the key is released for any partition.
+    holder_release.set()
+    assert holder.get_result() == holder.workflow_id
+    with SetEnqueueOptions(queue_partition_key="dedup-b", deduplication_id=dedup_id):
+        reused = queue.enqueue(reused_workflow)
+    assert reused_started.wait(10)
+    assert reused.workflow_id != holder.workflow_id
+    status = reused.get_status()
+    assert (status.queue_partition_key, status.deduplication_id) == (
+        "dedup-b",
+        dedup_id,
+    )
+    reused_release.set()
+    assert reused.get_result() == reused.workflow_id
 
 
 def test_worker_concurrency_across_versions(dbos: DBOS, client: DBOSClient) -> None:
@@ -5507,18 +5577,22 @@ def test_enqueue_with_options_ambient_context(dbos: DBOS) -> None:
     assert ambient_status.priority == 5
     DBOS.cancel_workflow(ambient.get_workflow_id())
 
-    # An ambient partition key reaches the row too, where it is rejected
-    # alongside an explicit deduplication ID.
-    with pytest.raises(DBOSException):
-        with SetEnqueueOptions(queue_partition_key="tenant-1"):
-            DBOS.enqueue_workflow_with_options(
-                {
-                    "workflow_name": "with_options_ctx_target",
-                    "queue_name": "with_options_ctx_queue",
-                    "deduplication_id": "never-written",
-                },
-                4,
-            )
+    # An ambient partition key reaches the row too, alongside an explicit deduplication ID.
+    partitioned_opts: EnqueueOptions = {
+        "workflow_name": "with_options_ctx_target",
+        "queue_name": "with_options_ctx_queue",
+    }
+    partitioned_dedup = None if using_sharding() else "partitioned-dedup"
+    if partitioned_dedup is not None:
+        partitioned_opts["deduplication_id"] = partitioned_dedup
+    with SetEnqueueOptions(queue_partition_key="tenant-1", delay_seconds=3600):
+        partitioned: WorkflowHandle[int] = DBOS.enqueue_workflow_with_options(
+            partitioned_opts, 4
+        )
+    partitioned_status = partitioned.get_status()
+    assert partitioned_status.queue_partition_key == "tenant-1"
+    assert partitioned_status.deduplication_id == partitioned_dedup
+    DBOS.cancel_workflow(partitioned.get_workflow_id())
 
     # Ambient authentication is inherited when the options do not set it.
     with DBOSContextSetAuth("bob", ["auditor"]):

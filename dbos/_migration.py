@@ -42,6 +42,8 @@ _ONLINE_MIGRATIONS = {
     128,
     129,
     135,
+    140,
+    142,
 }
 
 # From this index on, every SDK defines the same migration at the same index.
@@ -1619,6 +1621,176 @@ def get_dbos_migration_hundredthirtysix(quoted_schema: str) -> str:
     return f"""ALTER TABLE {quoted_schema}."workflow_status" ADD COLUMN IF NOT EXISTS "result_waiter_ids" TEXT[] DEFAULT NULL;"""
 
 
+def get_dbos_migration_hundredthirtyseven(quoted_schema: str) -> str:
+    # Durable object a workflow method runs on.
+    return f"""
+ALTER TABLE {quoted_schema}."workflow_status" ADD COLUMN IF NOT EXISTS "object_name" TEXT DEFAULT NULL;
+ALTER TABLE {quoted_schema}."workflow_status" ADD COLUMN IF NOT EXISTS "object_id" TEXT DEFAULT NULL;
+"""
+
+
+def get_dbos_migration_hundredthirtyeight(quoted_schema: str) -> str:
+    # Durable object state; no foreign key, so deleting workflows never touches it.
+    return f"""
+CREATE TABLE IF NOT EXISTS {quoted_schema}."durable_object_state" (
+    "application_name" TEXT NOT NULL,
+    "object_name" TEXT NOT NULL,
+    "object_id" TEXT NOT NULL,
+    "key" TEXT NOT NULL,
+    "value" TEXT NOT NULL,
+    "serialization" TEXT,
+    "updated_at" BIGINT NOT NULL DEFAULT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000.0)::bigint,
+    PRIMARY KEY ("application_name", "object_name", "object_id", "key")
+);
+"""
+
+
+def get_dbos_migration_hundredthirtynine(quoted_schema: str) -> str:
+    # Schedules targeting a durable object's method, and the partition their runs are enqueued under.
+    return f"""
+ALTER TABLE {quoted_schema}."workflow_schedules" ADD COLUMN IF NOT EXISTS "object_name" TEXT DEFAULT NULL;
+ALTER TABLE {quoted_schema}."workflow_schedules" ADD COLUMN IF NOT EXISTS "object_id" TEXT DEFAULT NULL;
+ALTER TABLE {quoted_schema}."workflow_schedules" ADD COLUMN IF NOT EXISTS "queue_partition_key" TEXT DEFAULT NULL;
+"""
+
+
+def get_dbos_migration_hundredforty(quoted_schema: str, is_cockroach: bool) -> str:
+    # Lists one type of durable object's workflows by date; ordinary workflows add no entries.
+    c = _concurrently(is_cockroach)
+    return f'CREATE INDEX {c} IF NOT EXISTS "idx_workflow_status_object" ON {quoted_schema}."workflow_status" ("object_name", "created_at") INCLUDE ("application_name") WHERE "object_name" IS NOT NULL'
+
+
+def get_dbos_migration_hundredfortyone(quoted_schema: str, is_cockroach: bool) -> str:
+    # enqueue_workflow gains object_name and object_id; drop the old signature so no ambiguous overload remains.
+    migration = f"""
+DROP FUNCTION IF EXISTS {quoted_schema}.enqueue_workflow(
+    TEXT, TEXT, JSON[], JSON, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, TEXT, INT4, TEXT, TEXT, TEXT, BIGINT, TEXT
+);
+
+CREATE OR REPLACE FUNCTION {quoted_schema}.enqueue_workflow(
+    workflow_name TEXT,
+    queue_name TEXT,
+    positional_args JSON[] DEFAULT ARRAY[]::JSON[],
+    named_args JSON DEFAULT '{{}}'::JSON,
+    class_name TEXT DEFAULT NULL,
+    config_name TEXT DEFAULT NULL,
+    workflow_id TEXT DEFAULT NULL,
+    app_version TEXT DEFAULT NULL,
+    timeout_ms BIGINT DEFAULT NULL,
+    deadline_epoch_ms BIGINT DEFAULT NULL,
+    deduplication_id TEXT DEFAULT NULL,
+    priority INT4 DEFAULT NULL,
+    queue_partition_key TEXT DEFAULT NULL,
+    authenticated_user TEXT DEFAULT NULL,
+    authenticated_roles TEXT DEFAULT NULL,
+    delay_until_epoch_ms BIGINT DEFAULT NULL,
+    application_name TEXT DEFAULT NULL,
+    object_name TEXT DEFAULT NULL,
+    object_id TEXT DEFAULT NULL
+) RETURNS TEXT AS $$
+DECLARE
+    v_workflow_id TEXT;
+    v_serialized_inputs TEXT;
+    v_owner_xid TEXT;
+    v_recovery_attempts INT4 := 0;
+    v_priority INT4;
+    v_status TEXT;
+BEGIN
+
+    -- Validate required parameters
+    IF workflow_name IS NULL OR workflow_name = '' THEN
+        RAISE EXCEPTION 'Workflow name cannot be null or empty';
+    END IF;
+    IF queue_name IS NULL OR queue_name = '' THEN
+        RAISE EXCEPTION 'Queue name cannot be null or empty';
+    END IF;
+    IF named_args IS NOT NULL AND jsonb_typeof(named_args::jsonb) != 'object' THEN
+        RAISE EXCEPTION 'Named args must be a JSON object';
+    END IF;
+    IF workflow_id IS NOT NULL AND workflow_id = '' THEN
+        RAISE EXCEPTION 'Workflow ID cannot be an empty string if provided.';
+    END IF;
+    IF delay_until_epoch_ms IS NOT NULL AND delay_until_epoch_ms < 0 THEN
+        RAISE EXCEPTION 'delay_until_epoch_ms must be >= 0';
+    END IF;
+    IF (object_name IS NULL) != (object_id IS NULL) THEN
+        RAISE EXCEPTION 'object_name and object_id must be given together';
+    END IF;
+    IF object_name = '' OR object_id = '' THEN
+        RAISE EXCEPTION 'object_name and object_id cannot be empty strings';
+    END IF;
+    IF object_name IS NOT NULL AND (class_name IS NOT NULL OR config_name IS NOT NULL) THEN
+        RAISE EXCEPTION 'object_name and object_id cannot be combined with class_name or config_name';
+    END IF;
+
+    v_workflow_id := COALESCE(workflow_id, gen_random_uuid()::TEXT);
+    v_owner_xid := gen_random_uuid()::TEXT;
+    v_priority := COALESCE(priority, 0);
+    v_serialized_inputs := json_build_object(
+        'positionalArgs', positional_args,
+        'namedArgs', named_args
+    )::TEXT;
+    v_status := CASE WHEN delay_until_epoch_ms IS NULL THEN 'ENQUEUED' ELSE 'DELAYED' END;
+
+    INSERT INTO {quoted_schema}.workflow_status (
+        workflow_uuid, status,
+        name, class_name, config_name,
+        queue_name, deduplication_id, priority, queue_partition_key,
+        application_version,
+        recovery_attempts,
+        workflow_timeout_ms, workflow_deadline_epoch_ms,
+        parent_workflow_id, owner_xid, serialization,
+        authenticated_user, authenticated_roles,
+        delay_until_epoch_ms, application_name,
+        object_name, object_id
+    ) VALUES (
+        v_workflow_id, v_status,
+        workflow_name, class_name, config_name,
+        queue_name, deduplication_id, v_priority, queue_partition_key,
+        app_version,
+        v_recovery_attempts,
+        timeout_ms, deadline_epoch_ms,
+        NULL, v_owner_xid, 'portable_json',
+        authenticated_user, authenticated_roles,
+        delay_until_epoch_ms, application_name,
+        object_name, object_id
+    )
+    ON CONFLICT (workflow_uuid)
+    DO UPDATE SET
+        updated_at = EXCLUDED.updated_at;
+
+    INSERT INTO {quoted_schema}.workflow_input (
+        workflow_uuid, inputs
+    ) VALUES (
+        v_workflow_id, v_serialized_inputs
+    )
+    ON CONFLICT (workflow_uuid) DO NOTHING;
+
+    RETURN v_workflow_id;
+
+EXCEPTION
+    WHEN unique_violation THEN
+        RAISE EXCEPTION 'DBOS queue duplicated'
+            USING DETAIL = format('Workflow %s with queue %s and deduplication ID %s already exists', v_workflow_id, queue_name, deduplication_id),
+                ERRCODE = 'unique_violation';
+END;
+$$ LANGUAGE plpgsql;
+"""
+    if not is_cockroach:
+        migration += f"""
+ALTER FUNCTION {quoted_schema}.enqueue_workflow(
+    TEXT, TEXT, JSON[], JSON, TEXT, TEXT, TEXT, TEXT, BIGINT, BIGINT, TEXT, INT4, TEXT, TEXT, TEXT, BIGINT, TEXT, TEXT, TEXT
+) SET search_path = pg_catalog, pg_temp;
+"""
+    return migration
+
+
+def get_dbos_migration_hundredfortytwo(quoted_schema: str, is_cockroach: bool) -> str:
+    # Lists workflows by object ID, with or without the object's type.
+    c = _concurrently(is_cockroach)
+    return f'CREATE INDEX {c} IF NOT EXISTS "idx_workflow_status_object_id" ON {quoted_schema}."workflow_status" ("object_id", "created_at") INCLUDE ("application_name") WHERE "object_id" IS NOT NULL'
+
+
 def get_dbos_migrations(
     schema: str, use_listen_notify: bool, is_cockroach: bool = False
 ) -> list[str]:
@@ -1712,6 +1884,12 @@ def get_dbos_migrations(
         get_dbos_migration_hundredthirtyfour(quoted_schema),
         get_dbos_migration_hundredthirtyfive(quoted_schema, is_cockroach),
         get_dbos_migration_hundredthirtysix(quoted_schema),
+        get_dbos_migration_hundredthirtyseven(quoted_schema),
+        get_dbos_migration_hundredthirtyeight(quoted_schema),
+        get_dbos_migration_hundredthirtynine(quoted_schema),
+        get_dbos_migration_hundredforty(quoted_schema, is_cockroach),
+        get_dbos_migration_hundredfortyone(quoted_schema, is_cockroach),
+        get_dbos_migration_hundredfortytwo(quoted_schema, is_cockroach),
     ]
 
 
@@ -2199,6 +2377,34 @@ sqlite_migration_hundredthirtysix = (
     """ALTER TABLE workflow_status ADD COLUMN "result_waiter_ids" TEXT DEFAULT NULL;"""
 )
 
+sqlite_migration_hundredthirtyseven = """
+ALTER TABLE workflow_status ADD COLUMN "object_name" TEXT DEFAULT NULL;
+ALTER TABLE workflow_status ADD COLUMN "object_id" TEXT DEFAULT NULL;
+"""
+
+sqlite_migration_hundredthirtyeight = f"""
+CREATE TABLE IF NOT EXISTS "durable_object_state" (
+    "application_name" TEXT NOT NULL,
+    "object_name" TEXT NOT NULL,
+    "object_id" TEXT NOT NULL,
+    "key" TEXT NOT NULL,
+    "value" TEXT NOT NULL,
+    "serialization" TEXT,
+    "updated_at" INTEGER NOT NULL DEFAULT {get_sqlite_timestamp_expr()},
+    PRIMARY KEY ("application_name", "object_name", "object_id", "key")
+);
+"""
+
+sqlite_migration_hundredthirtynine = """
+ALTER TABLE workflow_schedules ADD COLUMN "object_name" TEXT DEFAULT NULL;
+ALTER TABLE workflow_schedules ADD COLUMN "object_id" TEXT DEFAULT NULL;
+ALTER TABLE workflow_schedules ADD COLUMN "queue_partition_key" TEXT DEFAULT NULL;
+"""
+
+sqlite_migration_hundredforty = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object" ON "workflow_status" ("object_name", "created_at", "application_name") WHERE "object_name" IS NOT NULL'
+
+sqlite_migration_hundredfortytwo = 'CREATE INDEX IF NOT EXISTS "idx_workflow_status_object_id" ON "workflow_status" ("object_id", "created_at", "application_name") WHERE "object_id" IS NOT NULL'
+
 sqlite_migrations = [
     *_pad_to_shared_base(_sqlite_history),
     sqlite_migration_hundred,
@@ -2243,4 +2449,11 @@ sqlite_migrations = [
     sqlite_migration_hundredthirtyfour,
     sqlite_migration_hundredthirtyfive,
     sqlite_migration_hundredthirtysix,
+    sqlite_migration_hundredthirtyseven,
+    sqlite_migration_hundredthirtyeight,
+    sqlite_migration_hundredthirtynine,
+    sqlite_migration_hundredforty,
+    # Postgres migration 141 rewrites a stored function; SQLite has none.
+    "",
+    sqlite_migration_hundredfortytwo,
 ]

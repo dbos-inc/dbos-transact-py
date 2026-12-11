@@ -84,6 +84,7 @@ from ._pg_driver import prepare_engine
 from ._schemas import SCHEMA_PLACEHOLDER
 from ._schemas.system_database import SystemSchema
 from ._serialization import (
+    DBOSDefaultSerializer,
     DBOSPortableJSON,
     Serializer,
     WorkflowInputs,
@@ -307,6 +308,9 @@ class WorkflowStatus:
     schedule_name: Optional[str]
     # Owning application; None if unclaimed, in which case any application may run it.
     application_name: Optional[str]
+    # The durable object this workflow method runs on, if any
+    object_name: Optional[str] = None
+    object_id: Optional[str] = None
     # The shard key the workflow lives under; None on an unsharded database.
     shard_key: Optional[str] = None
     # The parent workflow's shard key; None on an unsharded database.
@@ -359,6 +363,9 @@ class WorkflowStatusInternal(TypedDict):
     application_name: Optional[str]
     # Shard key the workflow lives under; None on an unsharded database.
     shard_key: Optional[str]
+    # Durable object a workflow method runs on; None for every other workflow.
+    object_name: Optional[str]
+    object_id: Optional[str]
 
 
 class EnqueueOptionsInternal(TypedDict):
@@ -380,6 +387,15 @@ class EnqueueOptionsInternal(TypedDict):
     application_name: Optional[str]
 
 
+class DebounceIdentity(TypedDict):
+    """Where a debounced workflow runs; debounces coalesce only when all of it matches."""
+
+    queue_partition_key: Optional[str]
+    config_name: Optional[str]
+    object_name: Optional[str]
+    object_id: Optional[str]
+
+
 class DebounceResult(TypedDict):
     # The winner's workflow ID if an existing debounced DELAYED workflow was extended; None if no bounce occurred.
     bounced_workflow_id: Optional[str]
@@ -391,6 +407,8 @@ class DebounceResult(TypedDict):
     holder_workflow_name: Optional[str]
     # The holder's owning application; a mismatch means the collision is across applications.
     holder_application_name: Optional[str]
+    # Whether the holder runs on the caller's partition, instance and object.
+    holder_identity_matches: bool
 
 
 class RecordedResult(TypedDict):
@@ -442,6 +460,11 @@ class WorkflowSchedule(TypedDict):
     application_name: Optional[str]
     # Shard key the schedule's workflows run under; None on an unsharded database.
     shard_key: Optional[str]
+    # Durable object the scheduled method runs on; None for other workflows.
+    object_name: Optional[str]
+    object_id: Optional[str]
+    # Partition key the schedule's runs are enqueued under.
+    queue_partition_key: Optional[str]
 
 
 class ClientScheduleInput(TypedDict, total=False):
@@ -457,6 +480,11 @@ class ClientScheduleInput(TypedDict, total=False):
     application_name: Optional[str]
     # Shard key the schedule's workflows run under; required on a sharded system database.
     shard_key: Optional[str]
+    # Durable object the scheduled method runs on; given together, never with workflow_class_name.
+    object_name: Optional[str]
+    object_id: Optional[str]
+    # Partition key the schedule's runs are enqueued under; requires queue_name.
+    queue_partition_key: Optional[str]
 
 
 class VersionInfo(TypedDict):
@@ -480,6 +508,7 @@ class ApplicationRowCounts(TypedDict):
     versions: int
     workflows: int
     steps: int
+    object_state: int
 
 
 class StepInfo(TypedDict):
@@ -1635,6 +1664,8 @@ class SystemDatabase(ABC):
             debounce_deadline_epoch_ms=status["debounce_deadline_epoch_ms"],
             is_debounced=status["is_debounced"],
             application_name=status["application_name"],
+            object_name=status["object_name"],
+            object_id=status["object_id"],
         )
         ws = self.tables.workflow_status
         build_status_insert = lambda: (
@@ -1651,6 +1682,8 @@ class SystemDatabase(ABC):
                 ws.c.queue_name,
                 ws.c.creator_xid,
                 ws.c.serialization,
+                ws.c.object_name,
+                ws.c.object_id,
             )
         )
 
@@ -1698,6 +1731,11 @@ class SystemDatabase(ABC):
                 err_msg = f"Workflow already exists with a different class name: {m['class_name']}, but the provided class name is: {status['class_name']}"
             elif m["config_name"] != status["config_name"]:
                 err_msg = f"Workflow already exists with a different config name: {m['config_name']}, but the provided config name is: {status['config_name']}"
+            elif (m["object_name"], m["object_id"]) != (
+                status["object_name"],
+                status["object_id"],
+            ):
+                err_msg = f"Workflow already exists on a different durable object: {m['object_name']}/{m['object_id']}, but the provided object is: {status['object_name']}/{status['object_id']}"
             elif m["queue_name"] != status["queue_name"]:
                 # This is a warning because a different queue name is not necessarily an error.
                 dbos_logger.warning(
@@ -2250,6 +2288,7 @@ class SystemDatabase(ABC):
         inputs: str,
         serialization: Optional[str],
         application_name: Optional[str],
+        identity: DebounceIdentity,
         conn: Optional[sa.Connection] = None,
     ) -> DebounceResult:
         """Extend an existing debounced DELAYED workflow's delay and update its inputs.
@@ -2257,9 +2296,10 @@ class SystemDatabase(ABC):
         Performed as a single atomic transaction. The new delay is capped at the
         workflow's debounce_deadline_epoch_ms, if one is set. Matching on
         workflow_name ensures a debounce-key collision between different workflows
-        (e.g. "a"+"b-c" vs "a-b"+"c") never overwrites another workflow's inputs.
-        The bounce acts for ``application_name``: it extends only that
-        application's holders plus unclaimed ones, claiming those for it.
+        (e.g. "a"+"b-c" vs "a-b"+"c") never overwrites another workflow's inputs;
+        matching on ``identity`` likewise never moves one to another partition,
+        instance or object. The bounce acts for ``application_name``: it extends
+        only that application's holders plus unclaimed ones, claiming those for it.
         If nothing matched, returns the current holder (or that the key is unheld)
         so the caller can decide whether to start fresh or surface a conflict.
 
@@ -2269,6 +2309,22 @@ class SystemDatabase(ABC):
 
         def _do(c: sa.Connection) -> DebounceResult:
             wsc = self.tables.workflow_status.c
+            identity_cols = [
+                wsc.queue_partition_key,
+                wsc.config_name,
+                wsc.object_name,
+                wsc.object_id,
+            ]
+            identity_values = [
+                identity["queue_partition_key"],
+                identity["config_name"],
+                identity["object_name"],
+                identity["object_id"],
+            ]
+            identity_match = [
+                col.is_(None) if value is None else col == value
+                for col, value in zip(identity_cols, identity_values)
+            ]
             # Cap the new delay at the debounce deadline, if any (CASE not LEAST/min, for Postgres/SQLite portability).
             capped_delay = sa.case(
                 (
@@ -2287,6 +2343,7 @@ class SystemDatabase(ABC):
                 .where(wsc.deduplication_id == deduplication_id)
                 .where(wsc.status == WorkflowStatusString.DELAYED.value)
                 .where(wsc.is_debounced == True)
+                .where(*identity_match)
                 # Never extend a workflow the target application doesn't own; falls through to the holder below.
                 .where(self._name_filter(wsc.application_name, application_name))
                 .values(
@@ -2319,11 +2376,16 @@ class SystemDatabase(ABC):
                     "holder_is_debounced": False,
                     "holder_workflow_name": None,
                     "holder_application_name": None,
+                    "holder_identity_matches": True,
                 }
             # Unscoped, so a holder that blocked the update above is reportable.
             holder = c.execute(
                 sa.select(
-                    wsc.workflow_uuid, wsc.is_debounced, wsc.name, wsc.application_name
+                    wsc.workflow_uuid,
+                    wsc.is_debounced,
+                    wsc.name,
+                    wsc.application_name,
+                    *identity_cols,
                 )
                 .where(*self._scoped(self.tables.workflow_status))
                 .where(wsc.queue_name == queue_name)
@@ -2336,6 +2398,7 @@ class SystemDatabase(ABC):
                     "holder_is_debounced": False,
                     "holder_workflow_name": None,
                     "holder_application_name": None,
+                    "holder_identity_matches": True,
                 }
             return {
                 "bounced_workflow_id": None,
@@ -2343,6 +2406,7 @@ class SystemDatabase(ABC):
                 "holder_is_debounced": bool(holder[1]),
                 "holder_workflow_name": holder[2],
                 "holder_application_name": holder[3],
+                "holder_identity_matches": list(holder[4:8]) == identity_values,
             }
 
         if conn is not None:
@@ -2831,6 +2895,9 @@ class SystemDatabase(ABC):
                     self.tables.workflow_status.c.queue_name,
                     self.tables.workflow_status.c.queue_partition_key,
                     self.tables.workflow_status.c.priority,
+                    # Read by position: new columns go last.
+                    self.tables.workflow_status.c.object_name,
+                    self.tables.workflow_status.c.object_id,
                 )
                 .select_from(
                     self.tables.workflow_status.outerjoin(
@@ -2865,6 +2932,8 @@ class SystemDatabase(ABC):
                         name=status[1],
                         class_name=status[2],
                         config_name=status[3],
+                        object_name=status[15],
+                        object_id=status[16],
                         application_version=application_version,
                         application_id=status[4],
                         authenticated_user=status[5],
@@ -3245,6 +3314,8 @@ class SystemDatabase(ABC):
                         ws.c.debounce_deadline_epoch_ms,
                         ws.c.is_debounced,
                         ws.c.application_name,
+                        ws.c.object_name,
+                        ws.c.object_id,
                     )
                     .select_from(
                         ws.outerjoin(
@@ -3290,6 +3361,8 @@ class SystemDatabase(ABC):
                     "is_debounced": bool(m["is_debounced"]),
                     "application_name": m["application_name"],
                     "shard_key": m["shard_key"] if key_column is not None else None,
+                    "object_name": m["object_name"],
+                    "object_id": m["object_id"],
                 }
                 for m in (row._mapping for row in rows)
             ]
@@ -3551,6 +3624,8 @@ class SystemDatabase(ABC):
         shard_key: Optional[str | list[str]] = None,
         parent_shard_key: Optional[str | list[str]] = None,
         skip_serialization: bool = False,
+        object_name: Optional[str | list[str]] = None,
+        object_id: Optional[str | list[str]] = None,
     ) -> List[WorkflowStatus]:
         """
         Retrieve a list of workflows based on the search criteria.
@@ -3578,6 +3653,8 @@ class SystemDatabase(ABC):
         schedule_name_list = _to_list(schedule_name)
         shard_key_list = _to_list(shard_key)
         parent_shard_key_list = _to_list(parent_shard_key)
+        object_name_list = _to_list(object_name)
+        object_id_list = _to_list(object_id)
 
         load_columns: List[Any] = [
             self.tables.workflow_status.c.workflow_uuid,
@@ -3609,6 +3686,8 @@ class SystemDatabase(ABC):
             self.tables.workflow_status.c.attributes,
             self.tables.workflow_status.c.schedule_name,
             self.tables.workflow_status.c.application_name,
+            self.tables.workflow_status.c.object_name,
+            self.tables.workflow_status.c.object_id,
         ]
         if load_input:
             load_columns.append(
@@ -3679,6 +3758,14 @@ class SystemDatabase(ABC):
         if schedule_name_list:
             query = query.where(
                 self.tables.workflow_status.c.schedule_name.in_(schedule_name_list)
+            )
+        if object_name_list:
+            query = query.where(
+                self.tables.workflow_status.c.object_name.in_(object_name_list)
+            )
+        if object_id_list:
+            query = query.where(
+                self.tables.workflow_status.c.object_id.in_(object_id_list)
             )
         query = query.where(
             # A workflow ID is a global address, so an ID-keyed read is an identity
@@ -3854,8 +3941,10 @@ class SystemDatabase(ABC):
             info.attributes = row[26]
             info.schedule_name = row[27]
             info.application_name = row[28]
+            info.object_name = row[29]
+            info.object_id = row[30]
 
-            idx = 29
+            idx = 31
             raw_input = row[idx] if load_input else None
             if load_input:
                 idx += 1
@@ -5364,6 +5453,244 @@ class SystemDatabase(ABC):
             _dbos_workflow_events_channel, f"{workflow_uuid}::{key}"
         )
 
+    def _object_state_owner(self) -> str:
+        # Only a launched DBOS touches object state, and every DBOS application has a name.
+        assert self.app_name is not None
+        return self.app_name
+
+    def _object_state_where(
+        self, object_name: str, object_id: str
+    ) -> List[sa.ColumnElement[bool]]:
+        """One durable object's state rows, scoped to this application."""
+        t = self.tables.durable_object_state
+        return [
+            t.c.application_name == self._object_state_owner(),
+            t.c.object_name == object_name,
+            t.c.object_id == object_id,
+        ]
+
+    def _read_object_state_txn(
+        self, c: sa.Connection, object_name: str, object_id: str, keys: List[str]
+    ) -> Tuple[Dict[str, Any], bool]:
+        """The values stored under keys, read in one statement, and whether any is stored natively."""
+        if not keys:
+            return {}, False
+        t = self.tables.durable_object_state
+        rows = c.execute(
+            sa.select(t.c.key, t.c.value, t.c.serialization).where(
+                *self._object_state_where(object_name, object_id),
+                t.c.key.in_(keys),
+            )
+        ).fetchall()
+        values = {
+            row[0]: deserialize_value(row[1], row[2], self.serializer) for row in rows
+        }
+        return values, any(row[2] == DBOSDefaultSerializer.name() for row in rows)
+
+    def _read_object_state_keys_txn(
+        self, c: sa.Connection, object_name: str, object_id: str
+    ) -> List[str]:
+        t = self.tables.durable_object_state
+        rows = c.execute(
+            sa.select(t.c.key).where(*self._object_state_where(object_name, object_id))
+        ).fetchall()
+        # Sorted in Python, so the order doesn't depend on the database's collation.
+        return sorted(row[0] for row in rows)
+
+    @db_retry()
+    def get_object_state(
+        self, object_name: str, object_id: str, keys: List[str]
+    ) -> Dict[str, Any]:
+        with self.engine.begin() as c:
+            return self._read_object_state_txn(c, object_name, object_id, keys)[0]
+
+    @db_retry()
+    def get_object_state_keys(self, object_name: str, object_id: str) -> List[str]:
+        with self.engine.begin() as c:
+            return self._read_object_state_keys_txn(c, object_name, object_id)
+
+    def get_object_state_from_workflow(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        function_name: str,
+        object_name: str,
+        object_id: str,
+        keys: List[str],
+    ) -> Dict[str, Any]:
+        """Read state and record it as the workflow's step, in one transaction."""
+        native = False
+
+        def read(c: sa.Connection) -> Dict[str, Any]:
+            nonlocal native
+            values, native = self._read_object_state_txn(
+                c, object_name, object_id, keys
+            )
+            return values
+
+        # A native value is checkpointed natively: the app's serializer may not encode what it decoded to.
+        return self.call_txn_as_step(
+            workflow_uuid,
+            function_id,
+            function_name,
+            read,
+            record_as=lambda: DBOSDefaultSerializer.name() if native else None,
+        )
+
+    def get_object_state_keys_from_workflow(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        function_name: str,
+        object_name: str,
+        object_id: str,
+    ) -> List[str]:
+        """List state keys and record them as the workflow's step, in one transaction."""
+        return self.call_txn_as_step(
+            workflow_uuid,
+            function_id,
+            function_name,
+            lambda c: self._read_object_state_keys_txn(c, object_name, object_id),
+        )
+
+    def _write_object_state_txn(
+        self,
+        c: sa.Connection,
+        object_name: str,
+        object_id: str,
+        *,
+        values: Optional[Dict[str, Tuple[Optional[str], str]]],
+        clear_keys: Optional[List[str]],
+        clear_all: bool,
+    ) -> None:
+        """Apply one state operation; values are already serialized as (value, serialization)."""
+        t = self.tables.durable_object_state
+        where = self._object_state_where(object_name, object_id)
+        if clear_all:
+            c.execute(sa.delete(t).where(*where))
+        if clear_keys:
+            c.execute(sa.delete(t).where(*where, t.c.key.in_(clear_keys)))
+        if values:
+            now = int(time.time() * 1000)
+            stmt = self.dialect.insert(t).values(
+                [
+                    {
+                        "application_name": self._object_state_owner(),
+                        "object_name": object_name,
+                        "object_id": object_id,
+                        "key": key,
+                        "value": serval,
+                        "serialization": serialization,
+                        "updated_at": now,
+                    }
+                    # In key order, so concurrent writers lock rows in one order instead of deadlocking.
+                    for key, (serval, serialization) in sorted(values.items())
+                ]
+            )
+            c.execute(
+                stmt.on_conflict_do_update(
+                    index_elements=[
+                        "application_name",
+                        "object_name",
+                        "object_id",
+                        "key",
+                    ],
+                    set_={
+                        "value": stmt.excluded.value,
+                        "serialization": stmt.excluded.serialization,
+                        "updated_at": stmt.excluded.updated_at,
+                    },
+                )
+            )
+
+    def _serialize_object_state(
+        self,
+        values: Optional[Dict[str, Any]],
+        serialization_type: WorkflowSerializationFormat,
+    ) -> Optional[Dict[str, Tuple[Optional[str], str]]]:
+        if values is None:
+            return None
+        # DEFAULT is the configured serializer, not the workflow's format: state outlives any one workflow.
+        return {
+            key: serialize_value(value, serialization_type, self.serializer)
+            for key, value in values.items()
+        }
+
+    @db_retry()
+    def write_object_state_from_workflow(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        function_name: str,
+        object_name: str,
+        object_id: str,
+        *,
+        values: Optional[Dict[str, Any]] = None,
+        clear_keys: Optional[List[str]] = None,
+        clear_all: bool = False,
+        serialization_type: WorkflowSerializationFormat = WorkflowSerializationFormat.DEFAULT,
+    ) -> None:
+        """Apply a state operation and record it as the workflow's step, in one transaction."""
+        serialized = self._serialize_object_state(values, serialization_type)
+        start_time = int(time.time() * 1000)
+        with self.engine.begin() as c:
+            recorded_output = self._check_operation_execution_txn(
+                workflow_uuid, function_id, function_name, conn=c
+            )
+            if recorded_output is not None:
+                self._raise_recorded_error(recorded_output)
+                return
+            self._write_object_state_txn(
+                c,
+                object_name,
+                object_id,
+                values=serialized,
+                clear_keys=clear_keys,
+                clear_all=clear_all,
+            )
+            output: OperationResultInternal = {
+                "workflow_uuid": workflow_uuid,
+                "function_id": function_id,
+                "function_name": function_name,
+                "started_at_epoch_ms": start_time,
+                "output": None,
+                "error": None,
+                "serialization": None,
+                "child_workflow_id": None,
+            }
+            self._record_operation_result_txn(output, int(time.time() * 1000), conn=c)
+
+    @db_retry()
+    def write_object_state(
+        self,
+        object_name: str,
+        object_id: str,
+        *,
+        values: Optional[Dict[str, Any]] = None,
+        clear_keys: Optional[List[str]] = None,
+        clear_all: bool = False,
+        serialization_type: WorkflowSerializationFormat = WorkflowSerializationFormat.DEFAULT,
+        owner_workflow_id: Optional[str] = None,
+    ) -> None:
+        """Apply a state operation outside a workflow; from a step, owner_workflow_id guards it."""
+        serialized = self._serialize_object_state(values, serialization_type)
+        owner_xid = (
+            current_owner_xid(owner_workflow_id)
+            if owner_workflow_id is not None
+            else None
+        )
+        with self.engine.begin() as c:
+            self._write_object_state_txn(
+                c,
+                object_name,
+                object_id,
+                values=serialized,
+                clear_keys=clear_keys,
+                clear_all=clear_all,
+            )
+            if owner_workflow_id is not None and owner_xid is not None:
+                self._check_owner_txn(c, owner_workflow_id, owner_xid)
+
     @db_retry()
     def get_all_events(self, workflow_id: str) -> Dict[str, Any]:
         """
@@ -6791,6 +7118,8 @@ class SystemDatabase(ABC):
                     "attributes": status["attributes"],
                     "schedule_name": status["schedule_name"],
                     "application_name": status["application_name"],
+                    "object_name": status["object_name"],
+                    "object_id": status["object_id"],
                     "created_at": created_ats[i],
                     "updated_at": created_ats[i],
                 }
@@ -7463,6 +7792,9 @@ class SystemDatabase(ABC):
                         cron_timezone=schedule.get("cron_timezone"),
                         queue_name=schedule.get("queue_name"),
                         application_name=owner,
+                        object_name=schedule.get("object_name"),
+                        object_id=schedule.get("object_id"),
+                        queue_partition_key=schedule.get("queue_partition_key"),
                     )
                 )
             except sa.exc.IntegrityError:
@@ -7506,6 +7838,9 @@ class SystemDatabase(ABC):
                     cron_timezone=schedule.get("cron_timezone"),
                     queue_name=schedule.get("queue_name"),
                     application_name=owner,
+                    object_name=schedule.get("object_name"),
+                    object_id=schedule.get("object_id"),
+                    queue_partition_key=schedule.get("queue_partition_key"),
                 )
                 .on_conflict_do_update(
                     index_elements=self._key_conflict("schedule_name"),
@@ -7518,6 +7853,9 @@ class SystemDatabase(ABC):
                         "automatic_backfill": schedule.get("automatic_backfill", False),
                         "cron_timezone": schedule.get("cron_timezone"),
                         "queue_name": schedule.get("queue_name"),
+                        "object_name": schedule.get("object_name"),
+                        "object_id": schedule.get("object_id"),
+                        "queue_partition_key": schedule.get("queue_partition_key"),
                         # Claim only an unclaimed row, so a registration landing between the check above and this write keeps the name it took.
                         "application_name": sa.func.coalesce(
                             self.tables.workflow_schedules.c.application_name, owner
@@ -7562,6 +7900,51 @@ class SystemDatabase(ABC):
             conn=conn,
         )
 
+    def _schedule_columns(
+        self, key_column: Optional[sa.ColumnElement[Any]]
+    ) -> List[sa.ColumnElement[Any]]:
+        ws = self.tables.workflow_schedules
+        return [
+            ws.c.schedule_id,
+            ws.c.schedule_name,
+            ws.c.workflow_name,
+            ws.c.workflow_class_name,
+            ws.c.schedule,
+            ws.c.status,
+            ws.c.context,
+            ws.c.last_fired_at,
+            ws.c.automatic_backfill,
+            ws.c.cron_timezone,
+            ws.c.queue_name,
+            ws.c.application_name,
+            ws.c.object_name,
+            ws.c.object_id,
+            ws.c.queue_partition_key,
+            *([key_column.label("shard_key")] if key_column is not None else []),
+        ]
+
+    @staticmethod
+    def _schedule_from_row(m: Any) -> WorkflowSchedule:
+        """Keyed by column name, so adding a column cannot shift the others."""
+        return WorkflowSchedule(
+            schedule_id=m["schedule_id"],
+            schedule_name=m["schedule_name"],
+            workflow_name=m["workflow_name"],
+            workflow_class_name=m["workflow_class_name"],
+            schedule=m["schedule"],
+            status=m["status"],
+            context=m["context"],
+            last_fired_at=m["last_fired_at"],
+            automatic_backfill=bool(m["automatic_backfill"]),
+            cron_timezone=m["cron_timezone"],
+            queue_name=m["queue_name"],
+            application_name=m["application_name"],
+            shard_key=m["shard_key"] if "shard_key" in m else None,
+            object_name=m["object_name"],
+            object_id=m["object_id"],
+            queue_partition_key=m["queue_partition_key"],
+        )
+
     def _list_schedules(
         self,
         scope: sa.ColumnElement[bool],
@@ -7574,21 +7957,9 @@ class SystemDatabase(ABC):
         key_column = self._schedule_key_column()
 
         def _do(c: sa.Connection) -> List[WorkflowSchedule]:
-            query = sa.select(
-                self.tables.workflow_schedules.c.schedule_id,
-                self.tables.workflow_schedules.c.schedule_name,
-                self.tables.workflow_schedules.c.workflow_name,
-                self.tables.workflow_schedules.c.workflow_class_name,
-                self.tables.workflow_schedules.c.schedule,
-                self.tables.workflow_schedules.c.status,
-                self.tables.workflow_schedules.c.context,
-                self.tables.workflow_schedules.c.last_fired_at,
-                self.tables.workflow_schedules.c.automatic_backfill,
-                self.tables.workflow_schedules.c.cron_timezone,
-                self.tables.workflow_schedules.c.queue_name,
-                self.tables.workflow_schedules.c.application_name,
-                *([key_column] if key_column is not None else []),
-            ).where(*self._global(self.tables.workflow_schedules), scope)
+            query = sa.select(*self._schedule_columns(key_column)).where(
+                *self._global(self.tables.workflow_schedules), scope
+            )
             if status is not None:
                 vals = [status] if isinstance(status, str) else status
                 query = query.where(self.tables.workflow_schedules.c.status.in_(vals))
@@ -7614,24 +7985,7 @@ class SystemDatabase(ABC):
                     )
                 )
             rows = c.execute(query).fetchall()
-            return [
-                WorkflowSchedule(
-                    schedule_id=row[0],
-                    schedule_name=row[1],
-                    workflow_name=row[2],
-                    workflow_class_name=row[3],
-                    schedule=row[4],
-                    status=row[5],
-                    context=row[6],
-                    last_fired_at=row[7],
-                    automatic_backfill=bool(row[8]),
-                    cron_timezone=row[9],
-                    queue_name=row[10],
-                    application_name=row[11],
-                    shard_key=row[12] if key_column is not None else None,
-                )
-                for row in rows
-            ]
+            return [self._schedule_from_row(row._mapping) for row in rows]
 
         if conn is not None:
             return _do(conn)
@@ -7645,42 +7999,14 @@ class SystemDatabase(ABC):
 
         def _do(c: sa.Connection) -> Optional[WorkflowSchedule]:
             row = c.execute(
-                sa.select(
-                    self.tables.workflow_schedules.c.schedule_id,
-                    self.tables.workflow_schedules.c.schedule_name,
-                    self.tables.workflow_schedules.c.workflow_name,
-                    self.tables.workflow_schedules.c.workflow_class_name,
-                    self.tables.workflow_schedules.c.schedule,
-                    self.tables.workflow_schedules.c.status,
-                    self.tables.workflow_schedules.c.context,
-                    self.tables.workflow_schedules.c.last_fired_at,
-                    self.tables.workflow_schedules.c.automatic_backfill,
-                    self.tables.workflow_schedules.c.cron_timezone,
-                    self.tables.workflow_schedules.c.queue_name,
-                    self.tables.workflow_schedules.c.application_name,
-                    *([key_column] if key_column is not None else []),
-                ).where(
+                sa.select(*self._schedule_columns(key_column)).where(
                     *self._global(self.tables.workflow_schedules),
                     self.tables.workflow_schedules.c.schedule_name == name,
                 )
             ).fetchone()
             if row is None:
                 return None
-            return WorkflowSchedule(
-                schedule_id=row[0],
-                schedule_name=row[1],
-                workflow_name=row[2],
-                workflow_class_name=row[3],
-                schedule=row[4],
-                status=row[5],
-                context=row[6],
-                last_fired_at=row[7],
-                automatic_backfill=bool(row[8]),
-                cron_timezone=row[9],
-                queue_name=row[10],
-                application_name=row[11],
-                shard_key=row[12] if key_column is not None else None,
-            )
+            return self._schedule_from_row(row._mapping)
 
         if conn is not None:
             return _do(conn)
@@ -8203,6 +8529,17 @@ class SystemDatabase(ABC):
                 *self._global(self.tables.application_versions),
             )
             in_flight = move(ws, ws.c.status.in_(self._RENAME_ATOMIC_STATUSES))
+            # Object state is never unclaimed: every application that writes it has a name.
+            dos = self.tables.durable_object_state
+            object_state = (
+                c.execute(
+                    sa.update(dos)
+                    .where(dos.c.application_name == old_name)
+                    .values(application_name=new_name)
+                ).rowcount
+                if old_name is not None
+                else 0
+            )
 
         # Only terminal rows are left to match, and they scope observability and GC alone, so they may lag behind the commit above.
         terminal = self._rename_rows_in_batches(
@@ -8218,6 +8555,7 @@ class SystemDatabase(ABC):
             versions=versions,
             workflows=in_flight + terminal,
             steps=steps,
+            object_state=object_state,
         )
 
     def call_txn_as_step(
@@ -8228,7 +8566,9 @@ class SystemDatabase(ABC):
         op: Callable[[sa.Connection], T],
         *,
         before: Optional[Callable[[], None]] = None,
+        record_as: Optional[Callable[[], Optional[str]]] = None,
     ) -> T:
+        # record_as names the format to checkpoint op's result in, once op has run; None means the app's.
         start_time = int(time.time() * 1000)
         if before is not None:
             # Work outside the system database runs before its transaction opens, and not on replay.
@@ -8265,7 +8605,10 @@ class SystemDatabase(ABC):
                 except Exception as e:
                     op_error = e
                     raise
-                serval, serialization = serialize_value(result, None, self.serializer)
+                record = record_as() if record_as is not None else None
+                serval, serialization = serialize_value_as(
+                    result, record or self.serializer.name(), self.serializer
+                )
                 output: OperationResultInternal = {
                     "workflow_uuid": workflow_uuid,
                     "function_id": function_id,

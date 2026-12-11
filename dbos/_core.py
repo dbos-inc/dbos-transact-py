@@ -99,9 +99,12 @@ from ._registrations import (
     get_dbos_class_name,
     get_dbos_func_name,
     get_func_info,
+    get_object_identity,
     get_or_create_func_info,
+    object_class,
     set_dbos_func_name,
     set_func_info,
+    workflow_serialization_type,
 )
 from ._roles import check_required_roles
 from ._serialization import (
@@ -592,6 +595,8 @@ def _assemble_workflow_status(
     enqueue_options: Optional[EnqueueOptionsInternal],
     serialization_type: Optional[WorkflowSerializationFormat],
     child_workflow_id: Optional[str] = None,
+    object_name: Optional[str] = None,
+    object_id: Optional[str] = None,
 ) -> WorkflowStatusInternal:
     """Build (without persisting) the status row for a new workflow."""
     # If launching child, capture ID before to_thread dispatch, so a concurrent end_workflow() on shutdown can't blank the id read here.
@@ -612,8 +617,8 @@ def _assemble_workflow_status(
             "shutdown) while the workflow was being recorded."
         )
 
-    # If we have a class name, the first arg is the instance and do not serialize
-    if class_name is not None and class_name != "":
+    # With a class name or a durable object, the first arg is the instance: do not serialize it
+    if (class_name is not None and class_name != "") or object_name is not None:
         inputs = {"args": inputs["args"][1:], "kwargs": inputs["kwargs"]}
 
     sertype: WorkflowSerializationFormat | None = serialization_type
@@ -647,6 +652,8 @@ def _assemble_workflow_status(
         "name": wf_name,
         "class_name": class_name,
         "config_name": config_name,
+        "object_name": object_name,
+        "object_id": object_id,
         "app_id": ctx.app_id,
         "app_version": (
             enqueue_options["app_version"]
@@ -735,6 +742,8 @@ def _init_workflow(
     workflow_id_reuse_policy: Optional[WorkflowIDReusePolicy] = None,
     parent_owner_xid: Optional[str] = None,
     parent_shard_key: Optional[str] = None,
+    object_name: Optional[str] = None,
+    object_id: Optional[str] = None,
 ) -> tuple[WorkflowStatusInternal, bool, Optional[str]]:
     """Persist this workflow's initial status row, and for a child its parent's step, in one transaction.
 
@@ -756,6 +765,8 @@ def _init_workflow(
         enqueue_options=enqueue_options,
         serialization_type=serialization_type,
         child_workflow_id=child_workflow_id,
+        object_name=object_name,
+        object_id=object_id,
     )
     wfid = status["workflow_uuid"]
     started_at_epoch_ms = (
@@ -865,9 +876,7 @@ def prepare_enqueued_workflow(
             "<NONE>",
             f"{func.__name__} is not a registered workflow function",
         )
-    serialization_type = fi.serialization_type
-    if serialization_type is None:
-        serialization_type = WorkflowSerializationFormat.DEFAULT
+    serialization_type = workflow_serialization_type(fi, object_class(fi, args))
 
     func = cast("Workflow[P, R]", func.__orig_func)  # type: ignore
 
@@ -882,6 +891,7 @@ def prepare_enqueued_workflow(
         is_debounced=False,
         application_name=None,
     )
+    object_name, object_id = get_object_identity(fi, args)
     return _assemble_workflow_status(
         dbos,
         DBOSContext(),  # fresh context: no parent, auth, or attributes
@@ -889,6 +899,8 @@ def prepare_enqueued_workflow(
         wf_name=get_dbos_func_name(func),
         class_name=get_dbos_class_name(fi, func, args),
         config_name=get_config_name(fi, func, args),
+        object_name=object_name,
+        object_id=object_id,
         queue=queue_name,
         workflow_timeout_ms=None,
         workflow_deadline_epoch_ms=None,
@@ -1368,6 +1380,78 @@ async def _execute_workflow_async(
                 entry.release()
 
 
+class _ObjectTarget(NamedTuple):
+    """The durable object a dequeued workflow runs on, built only where it runs."""
+
+    object_cls: Any
+    object_name: str
+    object_id: str
+
+
+def _rebuild_object(
+    dbos: "DBOS", status: WorkflowStatusInternal, target: _ObjectTarget, owner_xid: str
+) -> Any:
+    # Counted in this worker's queue load while it builds, as it will be once it runs.
+    entry = dbos._active_workflows_set.add(
+        status["workflow_uuid"],
+        status.get("queue_name"),
+        status.get("queue_partition_key"),
+    )
+    try:
+        return target.object_cls.ref(target.object_id)
+    except Exception as init_error:
+        # A failing __init__ fails the workflow, rather than leaving it PENDING and holding its partition.
+        dbos.logger.error(
+            f"Workflow {status['workflow_uuid']}: could not rebuild durable object "
+            f"'{target.object_name}' ('{target.object_id}'): {init_error}"
+        )
+        error_str = _serialize_exception_for_persistence(
+            init_error, status["serialization"], dbos._serializer
+        )
+        dbos._sys_db.update_workflow_outcome(
+            status["workflow_uuid"],
+            WorkflowStatusString.ERROR.value,
+            error=error_str,
+            owner_xid=owner_xid,
+        )
+        raise
+    finally:
+        entry.release()
+
+
+def _execute_dequeued_wthread(
+    dbos: "DBOS",
+    status: WorkflowStatusInternal,
+    func: "Callable[P, R]",
+    ctx: DBOSContext,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    otel_ctx: "Optional[OtelContext]",
+    object_target: Optional[_ObjectTarget],
+) -> R:
+    # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
+    if object_target is not None:
+        assert ctx.owner_xid is not None
+        args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
+    return _execute_workflow_wthread(dbos, status, func, ctx, args, kwargs, otel_ctx)
+
+
+async def _execute_dequeued_async(
+    dbos: "DBOS",
+    status: WorkflowStatusInternal,
+    func: "Callable[P, Coroutine[Any, Any, R]]",
+    ctx: DBOSContext,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    object_target: Optional[_ObjectTarget],
+) -> R:
+    # On the event loop that runs the workflow, so clients __init__ creates belong to it.
+    if object_target is not None:
+        assert ctx.owner_xid is not None
+        args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
+    return await _execute_workflow_async(dbos, status, func, ctx, args, kwargs)
+
+
 def execute_dequeued_workflow(
     dbos: "DBOS", status: WorkflowStatusInternal, owner_xid: str
 ) -> "WorkflowHandle[Any]":
@@ -1468,9 +1552,21 @@ def execute_dequeued_workflow(
     recovered_roles_str = status.get("authenticated_roles")
     recovered_roles = json.loads(recovered_roles_str) if recovered_roles_str else None
 
+    object_target: Optional[_ObjectTarget] = None
     with DBOSContextSetAuth(recovered_user, recovered_roles):
+        # A durable object method runs on the object its row names, rebuilt from the object's ID
+        if status["object_name"] is not None:
+            object_name = status["object_name"]
+            object_cls = dbos._registry.durable_object_map.get(object_name)
+            if object_cls is None or status["object_id"] is None:
+                raise DBOSWorkflowFunctionNotFoundError(
+                    workflow_id,
+                    f"durable object '{object_name}' is not registered",
+                )
+            # Built where the workflow runs, never here: __init__ is user code and would stall this queue's dispatch.
+            object_target = _ObjectTarget(object_cls, object_name, status["object_id"])
         # If this function belongs to a configured class, add that class instance as its first argument
-        if status["config_name"] is not None:
+        elif status["config_name"] is not None:
             config_name = status["config_name"]
             class_name = status["class_name"]
             iname = f"{class_name}/{config_name}"
@@ -1517,8 +1613,8 @@ def execute_dequeued_workflow(
             ctx = DBOSContext.create_start_workflow_child(get_local_dbos_context())
             ctx.owner_xid = owner_xid
             # The row is authoritative: a workflow enqueued under another serializer must replay under it.
-            serialization_type = (
-                fi.serialization_type or WorkflowSerializationFormat.DEFAULT
+            serialization_type = workflow_serialization_type(
+                fi, object_target.object_cls if object_target is not None else None
             )
             if status["serialization"] == DBOSPortableJSON.name():
                 serialization_type = WorkflowSerializationFormat.PORTABLE
@@ -1530,8 +1626,14 @@ def execute_dequeued_workflow(
 
                 async def start_workflow_task() -> None:
                     task = asyncio.create_task(
-                        _execute_workflow_async(
-                            dbos, status, func, ctx, inputs["args"], inputs["kwargs"]
+                        _execute_dequeued_async(
+                            dbos,
+                            status,
+                            func,
+                            ctx,
+                            inputs["args"],
+                            inputs["kwargs"],
+                            object_target,
                         )
                     )
                     # The loop keeps only weak references to tasks, and the dequeue path keeps no handle (#710).
@@ -1547,7 +1649,7 @@ def execute_dequeued_workflow(
             else:
                 # Onto the thread pool
                 future = dbos._executor.submit(
-                    cast(Callable[..., Any], _execute_workflow_wthread),
+                    cast(Callable[..., Any], _execute_dequeued_wthread),
                     dbos,
                     status,
                     func,
@@ -1555,6 +1657,7 @@ def execute_dequeued_workflow(
                     inputs["args"],
                     inputs["kwargs"],
                     _capture_otel_context(),
+                    object_target,
                 )
                 return WorkflowHandleFuture(
                     workflow_id, future, dbos, shard_key=ctx.shard_key
@@ -1583,9 +1686,7 @@ def start_workflow(
             "<NONE>",
             f"{func.__name__} is not a registered workflow function",
         )
-    serialization_type = fi.serialization_type
-    if serialization_type is None:
-        serialization_type = WorkflowSerializationFormat.DEFAULT
+    serialization_type = workflow_serialization_type(fi, object_class(fi, args))
 
     func = cast("Workflow[P, R]", func.__orig_func)  # type: ignore
 
@@ -1605,6 +1706,7 @@ def start_workflow(
     enqueue_options = _enqueue_options_internal(new_wf_ctx.start_options)
     new_child_workflow_id = new_wf_ctx.id_assigned_for_next_workflow
 
+    object_name, object_id = get_object_identity(fi, args)
     child_start_time = int(time.time() * 1000)
     if new_wf_ctx.has_parent():
         recorded_result = dbos._sys_db.check_operation_execution(
@@ -1633,6 +1735,8 @@ def start_workflow(
         wf_name=get_dbos_func_name(func),
         class_name=get_dbos_class_name(fi, func, args),
         config_name=get_config_name(fi, func, args),
+        object_name=object_name,
+        object_id=object_id,
         queue=queue_name,
         workflow_timeout_ms=workflow_timeout_ms,
         workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
@@ -1701,9 +1805,7 @@ async def start_workflow_async(
             "<NONE>",
             f"{func.__name__} is not a registered workflow function",
         )
-    serialization_type = fi.serialization_type
-    if serialization_type is None:
-        serialization_type = WorkflowSerializationFormat.DEFAULT
+    serialization_type = workflow_serialization_type(fi, object_class(fi, args))
 
     func = cast("Workflow[P, R]", func.__orig_func)  # type: ignore
 
@@ -1722,6 +1824,7 @@ async def start_workflow_async(
     enqueue_options = _enqueue_options_internal(new_wf_ctx.start_options)
     new_child_workflow_id = new_wf_ctx.id_assigned_for_next_workflow
 
+    object_name, object_id = get_object_identity(fi, args)
     child_start_time = int(time.time() * 1000)
     if new_wf_ctx.has_parent():
         recorded_result = await asyncio.to_thread(
@@ -1752,6 +1855,8 @@ async def start_workflow_async(
         wf_name=get_dbos_func_name(func),
         class_name=get_dbos_class_name(fi, func, args),
         config_name=get_config_name(fi, func, args),
+        object_name=object_name,
+        object_id=object_id,
         queue=queue_name,
         workflow_timeout_ms=workflow_timeout_ms,
         workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
@@ -1870,12 +1975,6 @@ def _build_enqueue_with_options(
         and new_wf_ctx.authenticated_roles is not None
     ):
         resolved["authenticated_roles"] = new_wf_ctx.authenticated_roles
-    if (
-        resolved.get("queue_partition_key") is not None
-        and resolved.get("deduplication_id") is not None
-    ):
-        raise DBOSException("Deduplication is not supported for partitioned queues")
-
     _, status = build_enqueue_status(resolved, dbos._serializer, args, kwargs)
 
     if status["application_name"] is None:
@@ -2192,6 +2291,7 @@ def workflow_wrapper(
                         shard_key=r["child_shard_key"] or newwfctx.shard_key,
                     )
 
+            object_name, object_id = get_object_identity(fi, args)
             status, should_execute, _ = _init_workflow(
                 dbos,
                 newwfctx,
@@ -2199,11 +2299,15 @@ def workflow_wrapper(
                 wf_name=get_dbos_func_name(func),
                 class_name=get_dbos_class_name(fi, func, args),
                 config_name=get_config_name(fi, func, args),
+                object_name=object_name,
+                object_id=object_id,
                 queue=None,
                 workflow_timeout_ms=workflow_timeout_ms,
                 workflow_deadline_epoch_ms=workflow_deadline_epoch_ms,
                 enqueue_options=None,
-                serialization_type=fi.serialization_type,
+                serialization_type=workflow_serialization_type(
+                    fi, object_class(fi, args)
+                ),
                 child_workflow_id=child_wfid,
                 child_start_time_ms=child_start_time,
                 workflow_id_reuse_policy=reuse_policy,
@@ -2214,9 +2318,7 @@ def workflow_wrapper(
             child_shard_key = status["shard_key"]
             # The body writes events, streams, and messages in this format; without it a directly
             # invoked workflow would write them under the default while its own row says otherwise.
-            serialization_type = fi.serialization_type
-            if serialization_type is None:
-                serialization_type = WorkflowSerializationFormat.DEFAULT
+            serialization_type = workflow_serialization_type(fi, object_class(fi, args))
             # The row is authoritative: a workflow enqueued under another serializer must replay under it.
             if status["serialization"] == DBOSPortableJSON.name():
                 serialization_type = WorkflowSerializationFormat.PORTABLE

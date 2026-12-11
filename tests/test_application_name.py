@@ -913,6 +913,7 @@ def test_rename_moves_every_owned_table(dbos: DBOS, skip_with_sharding: None) ->
         # Both the ENQUEUED row, moved atomically, and the terminal one, moved in batches.
         "workflows": 2,
         "steps": 1,
+        "object_state": 0,
     }
 
     # Nothing is left behind in any table.

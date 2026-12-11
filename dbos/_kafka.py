@@ -15,7 +15,7 @@ from ._core import prepare_enqueued_workflow
 from ._error import DBOSInitializationError
 from ._kafka_message import KafkaMessage
 from ._logger import dbos_logger
-from ._registrations import get_dbos_func_name
+from ._registrations import get_dbos_func_name, get_func_info
 
 _KafkaConsumerWorkflow = (
     Callable[[KafkaMessage], None] | Callable[[KafkaMessage], Coroutine[Any, Any, None]]
@@ -42,6 +42,8 @@ class KafkaConsumerRegistration:
     ordering: KafkaOrdering
     # Custom queue the consumer was registered with, or None for an internal one
     queue_name: Optional[str]
+    # Stops the consumer's poller, before or after launch
+    stop_event: threading.Event
 
 
 def safe_group_name(method_name: str, topics: list[str]) -> str:
@@ -375,6 +377,12 @@ def kafka_consumer(
 
     def decorator(func: _KafkaConsumerWorkflow) -> _KafkaConsumerWorkflow:
         func_name = get_dbos_func_name(func)
+        fi = get_func_info(func)
+        if fi is not None and fi.durable_object is not None:
+            raise DBOSInitializationError(
+                f"Error: Kafka consumer {func_name} is a durable object method, which a consumer "
+                "would run without its object; consume with a plain workflow that calls the object"
+            )
         # Validate before registering anything below, so a rejected consumer leaves no trace; a consumer declared pre-launch is validated at launch instead, once its queue is resolvable.
         if dbosreg.dbos is not None and dbosreg.dbos._launched:
             _validate_consumer_database(dbosreg.dbos, func_name)
@@ -429,6 +437,7 @@ def kafka_consumer(
                 f"{group_id} with different topics. This can cause rebalance churn; "
                 "consider using distinct group IDs."
             )
+        stop_event = threading.Event()
         dbosreg.kafka_registrations.append(
             KafkaConsumerRegistration(
                 func_name=func_name,
@@ -436,6 +445,7 @@ def kafka_consumer(
                 topics=list(topics),
                 ordering=resolved_ordering,
                 queue_name=queue_name,
+                stop_event=stop_event,
             )
         )
 
@@ -455,7 +465,6 @@ def kafka_consumer(
                 partition_concurrency=1,
             ).name
 
-        stop_event = threading.Event()
         dbosreg.register_poller(
             stop_event,
             _kafka_consumer_loop,
