@@ -514,7 +514,7 @@ def test_kafka_listen_queues_excludes_custom_consumer_queue(
     assert seen == set()
 
 
-# Asserts a throughput floor, which other workers competing for the CPU push it under.
+# Reports a throughput, which other workers competing for the CPU would distort.
 @pytest.mark.serial
 def test_kafka_throughput(
     dbos: DBOS,
@@ -522,7 +522,7 @@ def test_kafka_throughput(
     skip_with_sqlite: None,
     skip_with_sharding: None,
 ) -> None:
-    # Ingest throughput: batched enqueue must far exceed the old one-txn-per-message path.
+    # Ingest is batched: messages are inserted many per transaction, not one each as before.
     server = "localhost:9092"
     topic = f"dbos-kafka-bench-{random.randrange(1_000_000_000)}"
     num_messages = 1000
@@ -533,13 +533,15 @@ def test_kafka_throughput(
     assert producer.flush(10) == 0, f"undelivered messages to {topic}"
 
     inserted_total = 0
+    insert_calls = 0
     first_insert_at: Optional[float] = None
     last_insert_at: Optional[float] = None
     done = threading.Event()
     original_init_workflows = dbos._sys_db.init_workflows
 
     def counting_init_workflows(statuses: Any) -> Any:
-        nonlocal inserted_total, first_insert_at, last_insert_at
+        nonlocal inserted_total, insert_calls, first_insert_at, last_insert_at
+        insert_calls += 1
         if first_insert_at is None:
             first_insert_at = time.monotonic()
         result = original_init_workflows(statuses)
@@ -568,11 +570,11 @@ def test_kafka_throughput(
     elapsed = max(last_insert_at - first_insert_at, 0.001)
     rate = num_messages / elapsed
     print(
-        f"Kafka ingest throughput: {rate:.0f} msg/s ({num_messages} in {elapsed:.2f}s)"
+        f"Kafka ingest throughput: {rate:.0f} msg/s ({num_messages} in {elapsed:.2f}s, "
+        f"{insert_calls} inserts)"
     )
-    # Conservative floor: the pre-redesign serial path measured ~315 msg/s on a
-    # local database, and batching should exceed that
-    assert rate > 500
+    # Checks the batching itself: a rate floor fails on slow runners whatever the code does.
+    assert insert_calls <= num_messages // 10, f"{insert_calls} inserts"
 
 
 def test_kafka_duplicate_group_validation(dbos: DBOS) -> None:
