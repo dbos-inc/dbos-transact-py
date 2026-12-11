@@ -86,20 +86,6 @@ def debounce_deduplication_id(
     return f"{workflow_name}-{encoded}"
 
 
-def _refuse_partitioned_queue_without_key(
-    queue: Optional[Queue], identity: DebounceIdentity
-) -> None:
-    if (
-        queue is not None
-        and identity["queue_partition_key"] is None
-        and queue._has_partition_limits()
-    ):
-        raise DBOSException(
-            f"Queue '{queue.name}' is partitioned, so a debounced workflow on it needs a "
-            "queue_partition_key"
-        )
-
-
 def _is_queue_deduplicated_error(e: BaseException) -> bool:
     """True if ``e`` is a queue-deduplication error, including its replay form.
 
@@ -271,15 +257,14 @@ class Debouncer(Generic[P, R]):
         application_name: Optional[str],
         conn: Optional[sa.Connection] = None,
     ) -> DebounceResult:
-        # The queue checks read the database, so they run here: in a workflow this is inside
+        # The queue check reads the database, so it runs here: in a workflow this is inside
         # the bounce's step, and a replay returns the recorded outcome even if the queue was
-        # since changed or deleted.
-        queue = dbos._registry.internal_queue_map.get(queue_name)
-        if queue is None:
-            queue = dbos._sys_db.get_queue(queue_name, conn=conn)
-        if queue is None:
+        # since deleted.
+        if (
+            queue_name not in dbos._registry.internal_queue_map
+            and dbos._sys_db.get_queue(queue_name, conn=conn) is None
+        ):
             raise Exception(f"Invalid queue name provided to debouncer: {queue_name}")
-        _refuse_partitioned_queue_without_key(queue, identity)
         # Serialize new inputs with the workflow's format so a bounce stays consistent with the initial enqueue.
         fi = get_func_info(func)
         serialization_type = workflow_serialization_type(
@@ -527,10 +512,6 @@ class DebouncerClient:
             "object_name": self.workflow_options.get("object_name"),
             "object_id": self.workflow_options.get("object_id"),
         }
-        # A queue this database does not know is left to the enqueue, as before.
-        _refuse_partitioned_queue_without_key(
-            self.client._sys_db.get_queue(queue_name), identity
-        )
         deduplication_id = debounce_deduplication_id(
             self.debouncer_options["workflow_name"], debounce_key, identity
         )

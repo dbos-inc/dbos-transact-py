@@ -1138,18 +1138,12 @@ def test_debounce_on_partitioned_queue(dbos: DBOS, client: DBOSClient) -> None:
     assert a1.get_status().queue_partition_key == "a"
     assert b1.get_status().queue_partition_key == "b"
 
-    # A partitioned queue needs a key, in-process and through the client.
-    with pytest.raises(DBOSException, match="is partitioned"):
-        debouncer.debounce("k", period, 4)
+    # The client takes its key from the workflow options.
     options: EnqueueOptions = {
         "workflow_name": get_dbos_func_name(partitioned_workflow),
         "queue_name": queue.name,
+        "queue_partition_key": "a",
     }
-    with pytest.raises(DBOSException, match="is partitioned"):
-        DebouncerClient(client, options).debounce("k", period, 4)
-
-    # The client takes its key from the workflow options.
-    options["queue_partition_key"] = "a"
     client_debouncer = DebouncerClient(client, options)
     c1: WorkflowHandle[int] = client_debouncer.debounce("kc", period, 5)
     c2: WorkflowHandle[int] = client_debouncer.debounce("kc", period, 6)
