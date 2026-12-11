@@ -84,6 +84,7 @@ from ._pg_driver import prepare_engine
 from ._schemas import SCHEMA_PLACEHOLDER
 from ._schemas.system_database import SystemSchema
 from ._serialization import (
+    DBOSDefaultSerializer,
     DBOSPortableJSON,
     Serializer,
     WorkflowInputs,
@@ -5470,10 +5471,10 @@ class SystemDatabase(ABC):
 
     def _read_object_state_txn(
         self, c: sa.Connection, object_name: str, object_id: str, keys: List[str]
-    ) -> Dict[str, Any]:
-        """The values stored under keys, read in one statement; unset keys are omitted."""
+    ) -> Tuple[Dict[str, Any], bool]:
+        """The values stored under keys, read in one statement, and whether any is stored natively."""
         if not keys:
-            return {}
+            return {}, False
         t = self.tables.durable_object_state
         rows = c.execute(
             sa.select(t.c.key, t.c.value, t.c.serialization).where(
@@ -5481,9 +5482,10 @@ class SystemDatabase(ABC):
                 t.c.key.in_(keys),
             )
         ).fetchall()
-        return {
+        values = {
             row[0]: deserialize_value(row[1], row[2], self.serializer) for row in rows
         }
+        return values, any(row[2] == DBOSDefaultSerializer.name() for row in rows)
 
     def _read_object_state_keys_txn(
         self, c: sa.Connection, object_name: str, object_id: str
@@ -5500,7 +5502,7 @@ class SystemDatabase(ABC):
         self, object_name: str, object_id: str, keys: List[str]
     ) -> Dict[str, Any]:
         with self.engine.begin() as c:
-            return self._read_object_state_txn(c, object_name, object_id, keys)
+            return self._read_object_state_txn(c, object_name, object_id, keys)[0]
 
     @db_retry()
     def get_object_state_keys(self, object_name: str, object_id: str) -> List[str]:
@@ -5517,11 +5519,22 @@ class SystemDatabase(ABC):
         keys: List[str],
     ) -> Dict[str, Any]:
         """Read state and record it as the workflow's step, in one transaction."""
+        native = False
+
+        def read(c: sa.Connection) -> Dict[str, Any]:
+            nonlocal native
+            values, native = self._read_object_state_txn(
+                c, object_name, object_id, keys
+            )
+            return values
+
+        # A native value is checkpointed natively: the app's serializer may not encode what it decoded to.
         return self.call_txn_as_step(
             workflow_uuid,
             function_id,
             function_name,
-            lambda c: self._read_object_state_txn(c, object_name, object_id, keys),
+            read,
+            record_as=lambda: DBOSDefaultSerializer.name() if native else None,
         )
 
     def get_object_state_keys_from_workflow(
@@ -8553,7 +8566,9 @@ class SystemDatabase(ABC):
         op: Callable[[sa.Connection], T],
         *,
         before: Optional[Callable[[], None]] = None,
+        record_as: Optional[Callable[[], Optional[str]]] = None,
     ) -> T:
+        # record_as names the format to checkpoint op's result in, once op has run; None means the app's.
         start_time = int(time.time() * 1000)
         if before is not None:
             # Work outside the system database runs before its transaction opens, and not on replay.
@@ -8590,7 +8605,10 @@ class SystemDatabase(ABC):
                 except Exception as e:
                     op_error = e
                     raise
-                serval, serialization = serialize_value(result, None, self.serializer)
+                record = record_as() if record_as is not None else None
+                serval, serialization = serialize_value_as(
+                    result, record or self.serializer.name(), self.serializer
+                )
                 output: OperationResultInternal = {
                     "workflow_uuid": workflow_uuid,
                     "function_id": function_id,

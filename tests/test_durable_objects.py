@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import json
 import pickle
 import threading
 import uuid
@@ -14,9 +15,11 @@ from sqlalchemy.exc import DBAPIError
 from dbos import (
     DBOS,
     DBOSClient,
+    DBOSConfig,
     DBOSConfiguredInstance,
     Debouncer,
     DurableObject,
+    Serializer,
     SetEnqueueOptions,
     SetWorkflowID,
     WorkflowHandle,
@@ -669,6 +672,60 @@ def test_listing_by_object_id_uses_its_index(dbos: DBOS) -> None:
             dbos, "workflow_status", statement, parameters
         )
     assert any("idx_workflow_status_object_id" in d for d in details), details
+
+
+def test_native_state_read_replays_under_custom_serializer(
+    config: DBOSConfig, cleanup_test_databases: None
+) -> None:
+    # A JSON app serializer can't encode the datetime a natively stored value decodes to.
+    class JsonSerializer(Serializer):
+        def serialize(self, data: Any) -> str:
+            return json.dumps(data)
+
+        def deserialize(self, serialized_data: str) -> Any:
+            return json.loads(serialized_data)
+
+        def name(self) -> str:
+            return "custom_json"
+
+    DBOS.destroy(destroy_registry=True)
+    config["serializer"] = JsonSerializer()
+    dbos = DBOS(config=config)
+    stamp = datetime(2026, 1, 1, 12, 30)
+    portable = WorkflowSerializationFormat.PORTABLE
+
+    @DBOS.durable_object("Stamp", serialization_type=WorkflowSerializationFormat.NATIVE)
+    class Stamp(DurableObject):
+        @DBOS.workflow()
+        def read(self) -> List[Any]:
+            self.state.set("when", stamp)
+            self.state.set("label", "plain", serialization_type=portable)
+            # Compared here, as the app's serializer can't return a datetime to the caller.
+            return [
+                self.state.get("when") == stamp,
+                self.state.get_many(["when", "label"])
+                == {"when": stamp, "label": "plain"},
+                self.state.get("label"),
+            ]
+
+    DBOS.launch()
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        first = DBOS.start_workflow(Stamp.ref("s").read).get_result()
+    assert first == [True, True, "plain"]
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == first
+
+    # A read holding a native value is checkpointed natively; one without stays in the app's format.
+    ops = SystemSchema.operation_outputs
+    with dbos._sys_db.engine.connect() as c:
+        formats = c.execute(
+            sa.select(ops.c.function_name, ops.c.serialization)
+            .where(ops.c.workflow_uuid == wfid)
+            .order_by(ops.c.function_id)
+        ).fetchall()
+    reads = [ser for name, ser in formats if name.startswith("DBOS.objectState.get")]
+    native = DBOSDefaultSerializer.name()
+    assert reads == [native, native, "custom_json"]
 
 
 def test_object_serialization_flag(dbos: DBOS) -> None:
