@@ -2697,6 +2697,9 @@ class DBOSClient:
         queue_name: Optional[str] = None,
         application_name: Optional[str] = None,
         shard_key: Optional[str] = None,
+        object_name: Optional[str] = None,
+        object_id: Optional[str] = None,
+        queue_partition_key: Optional[str] = None,
     ) -> None:
         """Async version of :meth:`create_schedule`."""
         await asyncio.to_thread(
@@ -2711,6 +2714,9 @@ class DBOSClient:
             queue_name=queue_name,
             application_name=application_name,
             shard_key=shard_key,
+            object_name=object_name,
+            object_id=object_id,
+            queue_partition_key=queue_partition_key,
         )
 
     @_client_step("DBOSClient.listSchedules")

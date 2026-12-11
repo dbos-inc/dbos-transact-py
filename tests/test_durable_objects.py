@@ -833,6 +833,34 @@ def test_schedule_targets_an_object(dbos: DBOS) -> None:
     DBOS.delete_schedule("ticker-t1")
 
 
+@pytest.mark.asyncio
+async def test_async_client_schedules_an_object(dbos: DBOS, client: DBOSClient) -> None:
+    @DBOS.durable_object("AsyncTicker")
+    class AsyncTicker(DurableObject):
+        @DBOS.workflow(name="AsyncTicker.tick")
+        def tick(self, scheduled_at: datetime, context: Any) -> None:
+            pass
+
+    await DBOS.register_queue_async("async_ticker_queue", partition_concurrency=1)
+    await client.create_schedule_async(
+        schedule_name="async-ticker",
+        workflow_name="AsyncTicker.tick",
+        schedule="0 0 1 1 *",
+        queue_name="async_ticker_queue",
+        object_name="AsyncTicker",
+        object_id="t1",
+        queue_partition_key="t1",
+    )
+    sched = await client.get_schedule_async("async-ticker")
+    assert sched is not None
+    assert (sched["object_name"], sched["object_id"], sched["queue_partition_key"]) == (
+        "AsyncTicker",
+        "t1",
+        "t1",
+    )
+    await client.delete_schedule_async("async-ticker")
+
+
 def test_delete_pattern(dbos: DBOS) -> None:
     @DBOS.durable_object("Deletable")
     class Deletable(DurableObject):
