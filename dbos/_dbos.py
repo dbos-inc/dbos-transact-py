@@ -1396,7 +1396,7 @@ class DBOS:
                 # Hint the user to open the URL to register and set up Conductor
                 app_name = self._config["name"]
                 conductor_registration_url = (
-                    f"https://console.dbos.dev/self-host?appname={app_name}"
+                    f"https://console.dbos.dev/conductor/applications/{app_name}"
                 )
                 dbos_logger.info(
                     f"To view and manage workflows, connect to DBOS Conductor at: {conductor_registration_url}"
