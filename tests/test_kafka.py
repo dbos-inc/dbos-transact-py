@@ -604,6 +604,11 @@ def test_kafka_consumer_refuses_durable_object_method(dbos: DBOS) -> None:
     consume: Callable[[Callable[..., Any]], Callable[..., Any]] = DBOS.kafka_consumer(
         dict(config), ["dbos-test-object-topic"]
     )
+    consume_too: Callable[[Callable[..., Any]], Callable[..., Any]] = (
+        DBOS.kafka_consumer(
+            {**config, "group.id": "dbos-test-object-1"}, ["dbos-test-object-topic"]
+        )
+    )
 
     # Decorated in the class body: refused when the class becomes a durable object.
     with pytest.raises(DBOSException, match="is a Kafka consumer"):
@@ -611,6 +616,7 @@ def test_kafka_consumer_refuses_durable_object_method(dbos: DBOS) -> None:
         @DBOS.durable_object("KafkaInbox")
         class KafkaInbox(DurableObject):
             @consume
+            @consume_too
             @DBOS.workflow()
             def receive(self, msg: KafkaMessage) -> None:
                 pass
