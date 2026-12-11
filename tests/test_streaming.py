@@ -8,7 +8,7 @@ from typing import Any, Iterator, cast
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event as sa_event
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError
 
 # Public API
 from dbos import DBOS, DBOSConfig, SetWorkflowID
@@ -740,7 +740,7 @@ def _recorded_pg_notify(sys_db: PostgresSystemDatabase) -> Iterator[list[list[st
         executemany: bool,
     ) -> None:
         if "pg_notify" in statement:
-            batches.append(parameters["payloads"])
+            batches.append(context.compiled_parameters[0]["payloads"])
 
     sa_event.listen(sys_db.engine, "before_cursor_execute", record)
     try:
@@ -833,7 +833,9 @@ def test_stream_notifier_pushes_work_signaled_during_send(
         context: Any,
         executemany: bool,
     ) -> None:
-        if "pg_notify" in statement and parameters["payloads"] == [first]:
+        if "pg_notify" in statement and context.compiled_parameters[0]["payloads"] == [
+            first
+        ]:
             first_send_started.set()
             release_first_send.wait(timeout=5)
 
@@ -2417,7 +2419,7 @@ def test_stream_write_to_deleted_workflow_raises(dbos: DBOS) -> None:
         writer_workflow()
     DBOS.delete_workflow(wfid)
 
-    with pytest.raises(IntegrityError):
+    with pytest.raises(DBAPIError) as exc_info:
         dbos._sys_db.write_stream_from_step(
             wfid,
             0,
@@ -2425,6 +2427,7 @@ def test_stream_write_to_deleted_workflow_raises(dbos: DBOS) -> None:
             "v1",
             serialization_type=WorkflowSerializationFormat.DEFAULT,
         )
+    assert dbos._sys_db._is_foreign_key_violation(exc_info.value)
 
 
 @pytest.mark.asyncio

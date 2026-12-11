@@ -38,6 +38,8 @@ from ._logger import dbos_logger
 from ._utils import GlobalParams
 
 if TYPE_CHECKING:
+    import sqlalchemy as sa
+
     from ._dbos import DBOS
     from ._enqueue_options import EnqueueOptions
     from ._external_storage import ExternalObjectRef, ExternalStore
@@ -360,8 +362,9 @@ class ArchiverFactory(Protocol):
     def __call__(self, dbos: DBOS, archive: "WorkflowArchive") -> Archiver: ...
 
 
-class ArchivedWorkflowImporter(Protocol):
-    """Copies one archived snapshot back into the system database, completed as of now."""
+class ArchivedWorkflowReader(Protocol):
+    """Reads one archived snapshot. The returned function copies it into the system
+    database, completed as of then, in conn's transaction or, given None, its own."""
 
     def __call__(
         self,
@@ -369,7 +372,7 @@ class ArchivedWorkflowImporter(Protocol):
         archive: "WorkflowArchive",
         workflow_id: str,
         completed_at: int,
-    ) -> None: ...
+    ) -> Callable[[Optional[sa.Connection]], None]: ...
 
 
 class Enterprise(Protocol):
@@ -398,7 +401,7 @@ class Enterprise(Protocol):
     def Archiver(self) -> ArchiverFactory: ...
 
     @property
-    def import_archived_workflow(self) -> ArchivedWorkflowImporter: ...
+    def read_archived_workflow(self) -> ArchivedWorkflowReader: ...
 
 
 # What needs the package without being an entitlement, for load()'s messages.

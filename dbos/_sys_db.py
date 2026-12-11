@@ -18,6 +18,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Collection,
     Dict,
     Generator,
     List,
@@ -33,7 +34,6 @@ from typing import (
 )
 
 import sqlalchemy as sa
-from psycopg import errors as pg_errors
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
@@ -47,6 +47,7 @@ from dbos._utils import (
     retriable_sqlite_exception,
     serialization_failure,
     sqlite_has_subsec,
+    sqlstate,
 )
 
 from ._context import (
@@ -79,6 +80,7 @@ from ._error import (
 )
 from ._logger import dbos_logger
 from ._outcome import NoResult
+from ._pg_driver import prepare_engine
 from ._schemas import SCHEMA_PLACEHOLDER
 from ._schemas.system_database import SystemSchema
 from ._serialization import (
@@ -198,6 +200,24 @@ def rewind_targets(
             raise ValueError(f"start_step must be >= 1, got {start_step}")
         targets.setdefault(workflow_id, start_step)
     return dict(sorted(targets.items()))
+
+
+# A workflow acting on itself would lose the ownership its step record needs, so refuse it.
+def refuse_self_target(
+    caller_workflow_id: Optional[str],
+    workflow_ids: Collection[str],
+    action: str,
+    *,
+    descendant: bool = False,
+) -> None:
+    if caller_workflow_id is None or caller_workflow_id not in workflow_ids:
+        return
+    if descendant:
+        raise ValueError(
+            f"Workflow {caller_workflow_id} cannot {action} itself: the cascade from "
+            "an ancestor reaches it"
+        )
+    raise ValueError(f"Workflow {caller_workflow_id} cannot {action} itself")
 
 
 WorkflowStatuses = Literal[
@@ -1017,7 +1037,12 @@ class SystemDatabase(ABC):
         # Hot-path statements, compiled once; see _execute_prepared.
         self._prepared_statements: Dict[
             Tuple[str, Tuple[str, ...]],
-            Tuple[str, Dict[str, Callable[[Any], Any]], Dict[str, Any]],
+            Tuple[
+                str,
+                Dict[str, Callable[[Any], Any]],
+                Dict[str, Any],
+                Optional[List[str]],
+            ],
         ] = {}
         # Statement timeout for observability reads, in ms. Unset takes the default; non-positive disables the cap.
         _validate_observability_query_timeout_sec(observability_query_timeout_sec)
@@ -1055,7 +1080,7 @@ class SystemDatabase(ABC):
 
         self._destroyed = False
         if engine:
-            base_engine = engine
+            base_engine = prepare_engine(engine)
             self.created_engine = False
         else:
             base_engine = self._create_engine(system_database_url, engine_kwargs)
@@ -1324,13 +1349,17 @@ class SystemDatabase(ABC):
                     processors[bind_name] = processor
                 if bind_name not in values:
                     constants[bind_name] = bind.value
-            prepared = (str(compiled), processors, constants)
+            # The parameters in order, for a driver that takes them by position.
+            positions = compiled.positiontup
+            prepared = (str(compiled), processors, constants, positions)
             self._prepared_statements[key] = prepared
-        sql, processors, constants = prepared
+        sql, processors, constants, positions = prepared
         params = {
             k: processors[k](v) if k in processors else v
             for k, v in {**constants, **values}.items()
         }
+        if positions is not None:
+            return connection.exec_driver_sql(sql, tuple(params[k] for k in positions))
         return connection.exec_driver_sql(sql, params)
 
     def _key_conflict(self, *columns: Any) -> List[Any]:
@@ -2028,69 +2057,88 @@ class SystemDatabase(ABC):
             )
             return True
 
-    @db_retry()
     def cancel_workflows(
         self,
         workflow_ids: list[str],
         cancel_children: bool = False,
+        *,
+        caller_workflow_id: Optional[str] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> None:
-        def _cancel_workflows(ids: list[str]) -> None:
-            with self.engine.begin() as c:
-                now_ms = self._now_ms_sql()
-                # Set the workflows' status to CANCELLED, keeping their queue for a later
-                # resume, unless already complete or cancelled (a repeat restamps completion).
-                update = (
-                    sa.update(self.tables.workflow_status)
-                    .where(*self._wf_in(self.tables.workflow_status, ids))
-                    .where(
-                        self.tables.workflow_status.c.status.notin_(
-                            [
-                                WorkflowStatusString.SUCCESS.value,
-                                WorkflowStatusString.ERROR.value,
-                                WorkflowStatusString.CANCELLED.value,
-                            ]
-                        )
-                    )
-                    .values(
-                        status=WorkflowStatusString.CANCELLED.value,
-                        owner_xid=None,
-                        deduplication_id=None,
-                        suspend_key=None,
-                        started_at_epoch_ms=None,
-                        updated_at=now_ms,
-                        completed_at=now_ms,
-                        **self._archive_values(),
+        def _cancel_workflows(c: sa.Connection, ids: list[str]) -> None:
+            now_ms = self._now_ms_sql()
+            # Set the workflows' status to CANCELLED, keeping their queue for a later
+            # resume, unless already complete or cancelled (a repeat restamps completion).
+            update = (
+                sa.update(self.tables.workflow_status)
+                .where(*self._wf_in(self.tables.workflow_status, ids))
+                .where(
+                    self.tables.workflow_status.c.status.notin_(
+                        [
+                            WorkflowStatusString.SUCCESS.value,
+                            WorkflowStatusString.ERROR.value,
+                            WorkflowStatusString.CANCELLED.value,
+                        ]
                     )
                 )
-                returning = self._waiter_returning()
-                if not returning:
-                    c.execute(update)
-                    return
-                rows = c.execute(update.returning(*returning)).fetchall()
-                self._wake_result_waiters_txn(c, list(rows))
+                .values(
+                    status=WorkflowStatusString.CANCELLED.value,
+                    owner_xid=None,
+                    deduplication_id=None,
+                    suspend_key=None,
+                    started_at_epoch_ms=None,
+                    updated_at=now_ms,
+                    completed_at=now_ms,
+                    **self._archive_values(),
+                )
+            )
+            returning = self._waiter_returning()
+            if not returning:
+                c.execute(update)
+                return
+            rows = c.execute(update.returning(*returning)).fetchall()
+            self._wake_result_waiters_txn(c, list(rows))
 
-        if not cancel_children:
-            _cancel_workflows(workflow_ids)
+        def _do(c: sa.Connection) -> None:
+            # Cascade level by level in one transaction, cancelling each level before reading its children.
+            visited: set[str] = set(workflow_ids)
+            frontier: list[str] = list(workflow_ids)
+            descendant = False
+            while frontier:
+                refuse_self_target(
+                    caller_workflow_id, frontier, "cancel", descendant=descendant
+                )
+                _cancel_workflows(c, frontier)
+                if not cancel_children:
+                    return
+                children = self._direct_children_txn(c, frontier)
+                frontier = [child for child in children if child not in visited]
+                visited.update(frontier)
+                descendant = True
+
+        if conn is not None:
+            _do(conn)
             return
 
-        # Cascade child workflows level by level
-        visited: set[str] = set(workflow_ids)
-        frontier: list[str] = list(workflow_ids)
-        while frontier:
-            _cancel_workflows(frontier)
-            children = self._get_direct_children(frontier)
-            frontier = [c for c in children if c not in visited]
-            visited.update(frontier)
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
 
-    @db_retry()
+        _standalone()
+
     def resume_workflows(
         self,
         workflow_ids: list[str],
         *,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        caller_workflow_id: Optional[str] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> None:
-        with self.engine.begin() as c:
+        refuse_self_target(caller_workflow_id, workflow_ids, "resume")
+
+        def _do(c: sa.Connection) -> None:
             # Check existence separately: a zero-row update also means "already complete", a legal no-op.
             existing = set(
                 c.execute(
@@ -2130,6 +2178,17 @@ class SystemDatabase(ABC):
                 )
             )
 
+        if conn is not None:
+            _do(conn)
+            return
+
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
+
     def _requeue_values(
         self, queue_name: Optional[str], queue_partition_key: Optional[str]
     ) -> Dict[str, Any]:
@@ -2148,13 +2207,13 @@ class SystemDatabase(ABC):
             values["queue_partition_key"] = queue_partition_key
         return values
 
-    @db_retry()
     def set_workflow_delay(
         self,
         workflow_id: str,
         *,
         delay_seconds: Optional[float] = None,
         delay_until_epoch_ms: Optional[int] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> None:
         """Set or update the delay on a workflow. Only affects DELAYED workflows."""
         if delay_until_epoch_ms is not None and delay_seconds is not None:
@@ -2173,7 +2232,8 @@ class SystemDatabase(ABC):
             raise DBOSException(
                 "Must specify either delay_seconds or delay_until_epoch_ms"
             )
-        with self.engine.begin() as c:
+
+        def _do(c: sa.Connection) -> None:
             c.execute(
                 sa.update(self.tables.workflow_status)
                 .where(*self._wf(self.tables.workflow_status, workflow_id))
@@ -2186,6 +2246,17 @@ class SystemDatabase(ABC):
                     updated_at=self._now_ms_sql(),
                 )
             )
+
+        if conn is not None:
+            _do(conn)
+            return
+
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
 
     @db_retry()
     def get_deduplicated_workflow(
@@ -2347,7 +2418,6 @@ class SystemDatabase(ABC):
 
         return _standalone()
 
-    @db_retry()
     def update_workflow_attributes(
         self,
         workflow_ids: Union[str, Sequence[str]],
@@ -2355,6 +2425,7 @@ class SystemDatabase(ABC):
         *,
         merge: bool = False,
         remove: Sequence[str] = (),
+        conn: Optional[sa.Connection] = None,
     ) -> None:
         """Replace the custom attributes of one or many workflows. Pass None to clear them.
         With merge=True, atomically write the given top-level keys and delete the remove
@@ -2382,7 +2453,8 @@ class SystemDatabase(ABC):
         if merge:
             assert attributes is not None
             value = self._attribute_update_value(attributes, remove)
-        with self.engine.begin() as c:
+
+        def _do(c: sa.Connection) -> None:
             updated = set(
                 c.execute(
                     sa.update(ws)
@@ -2395,6 +2467,17 @@ class SystemDatabase(ABC):
             if missing:
                 # Rolls back the update of the others.
                 raise DBOSNonExistentWorkflowsError(missing)
+
+        if conn is not None:
+            _do(conn)
+            return
+
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
 
     def _attribute_update_value(
         self, set_attributes: Dict[str, Any], remove_keys: Sequence[str]
@@ -2434,30 +2517,46 @@ class SystemDatabase(ABC):
         return merged.op("-")(sa.cast(list(remove_keys), sa.ARRAY(sa.Text)))
 
     def delete_workflows(
-        self, workflow_ids: list[str], *, delete_children: bool = False
+        self,
+        workflow_ids: list[str],
+        *,
+        delete_children: bool = False,
+        caller_workflow_id: Optional[str] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> None:
         """Delete workflows and all associated data from the system database,
         and with delete_children every workflow they started, recursively."""
-        if not delete_children:
-            self._delete_workflows(workflow_ids)
-            return
 
         # Delete each level before reading its children, so a racing child start fails.
-        @db_retry(sys_db=self)
-        def delete_trees() -> None:
-            with self.engine.begin() as c:
-                visited: set[str] = set(workflow_ids)
-                level: list[str] = list(workflow_ids)
-                while level:
-                    self._delete_workflow_rows(c, level)
-                    level = [
-                        child
-                        for child in self._direct_children_txn(c, level)
-                        if child not in visited
-                    ]
-                    visited.update(level)
+        def delete_trees(c: sa.Connection) -> None:
+            visited: set[str] = set(workflow_ids)
+            level: list[str] = list(workflow_ids)
+            descendant = False
+            while level:
+                refuse_self_target(
+                    caller_workflow_id, level, "delete", descendant=descendant
+                )
+                self._delete_workflow_rows(c, level)
+                if not delete_children:
+                    return
+                level = [
+                    child
+                    for child in self._direct_children_txn(c, level)
+                    if child not in visited
+                ]
+                visited.update(level)
+                descendant = True
 
-        delete_trees()
+        if conn is not None:
+            delete_trees(conn)
+            return
+
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                delete_trees(c)
+
+        _standalone()
 
     @db_retry()
     def _delete_workflows(self, workflow_ids: list[str]) -> None:
@@ -2488,6 +2587,7 @@ class SystemDatabase(ABC):
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> None:
         """Drop a workflow's history from start_step onwards and re-enqueue it under
         the same workflow ID, so a replay re-executes everything from that step.
@@ -2509,7 +2609,7 @@ class SystemDatabase(ABC):
         if start_step < 1:
             raise ValueError(f"start_step must be >= 1, got {start_step}")
 
-        with self.engine.begin() as c:
+        def _do(c: sa.Connection) -> None:
             status = rewindable_status(
                 workflow_id,
                 c.execute(
@@ -2527,6 +2627,18 @@ class SystemDatabase(ABC):
                 queue_name=queue_name,
                 queue_partition_key=queue_partition_key,
             )
+
+        if conn is not None:
+            _do(conn)
+            return
+
+        # Retries only transient errors: a refusal (missing, running, changed status) is the answer.
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
 
     def rewind_workflows(
         self,
@@ -2749,6 +2861,7 @@ class SystemDatabase(ABC):
         queue_partition_key: Optional[str] = None,
         replacement_children: Optional[dict[str, str]] = None,
         workflow_timeout_ms: Optional[int] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> list[str]:
         if not original_workflow_ids:
             return []
@@ -2760,7 +2873,7 @@ class SystemDatabase(ABC):
                 "must have the same length"
             )
 
-        with self.engine.begin() as c:
+        def _do(c: sa.Connection) -> None:
             rows = c.execute(
                 sa.select(
                     self.tables.workflow_status.c.workflow_uuid,
@@ -3102,6 +3215,17 @@ class SystemDatabase(ABC):
                     )
                 )
 
+        if conn is not None:
+            _do(conn)
+            return forked_workflow_ids
+
+        # Retries only transient errors: a refusal, such as a missing original, is the answer.
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
         return forked_workflow_ids
 
     def get_workflow_status(
@@ -5996,11 +6120,11 @@ class SystemDatabase(ABC):
 
     def is_lock_conflict(self, error: DBAPIError) -> bool:
         """Whether a dequeue failed because another worker holds the rows it needs."""
-        return isinstance(error.orig, pg_errors.LockNotAvailable)
+        return sqlstate(error.orig) == "55P03"
 
     def is_serialization_conflict(self, error: DBAPIError) -> bool:
         """Whether a dequeue failed on a serialization conflict with a concurrent one."""
-        return isinstance(error.orig, pg_errors.SerializationFailure)
+        return sqlstate(error.orig) == "40001"
 
     def _is_latest_version(
         self, app_version: str, c: Optional[sa.Connection] = None
@@ -7340,34 +7464,29 @@ class SystemDatabase(ABC):
 
         start_time = int(time.time() * 1000)
         owner_xid = current_owner_xid(workflow_uuid)
-        conflicted = False
         while True:
-            if conflicted:
-                # Waits here, once the conflicting transaction has rolled back; see write_stream_from_step.
-                time.sleep(random.uniform(0, 0.005))
-            with self.engine.begin() as c:
-
-                recorded_output = self._check_operation_execution_txn(
-                    workflow_uuid, function_id, function_name, conn=c
-                )
-                if recorded_output is not None:
-                    dbos_logger.debug(
-                        f"Replaying writeStream, id: {function_id}, key: {key}"
+            try:
+                with self.engine.begin() as c:
+                    recorded_output = self._check_operation_execution_txn(
+                        workflow_uuid, function_id, function_name, conn=c
                     )
-                    self._raise_recorded_error(recorded_output)
-                    return
+                    if recorded_output is not None:
+                        dbos_logger.debug(
+                            f"Replaying writeStream, id: {function_id}, key: {key}"
+                        )
+                        self._raise_recorded_error(recorded_output)
+                        return
 
-                output: OperationResultInternal = {
-                    "workflow_uuid": workflow_uuid,
-                    "function_id": function_id,
-                    "function_name": function_name,
-                    "started_at_epoch_ms": start_time,
-                    "output": None,
-                    "error": None,
-                    "serialization": None,
-                    "child_workflow_id": None,
-                }
-                try:
+                    output: OperationResultInternal = {
+                        "workflow_uuid": workflow_uuid,
+                        "function_id": function_id,
+                        "function_name": function_name,
+                        "started_at_epoch_ms": start_time,
+                        "output": None,
+                        "error": None,
+                        "serialization": None,
+                        "child_workflow_id": None,
+                    }
                     self._write_stream_value_txn(
                         c,
                         workflow_uuid,
@@ -7378,15 +7497,16 @@ class SystemDatabase(ABC):
                         owner_xid,
                         step=output,
                     )
-                except sa.exc.IntegrityError as e:
-                    # Only an offset conflict is worth retrying; see write_stream_from_step.
-                    if not self._is_unique_constraint_violation(e):
-                        raise
-                    dbos_logger.debug(
-                        f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
-                    )
-                    conflicted = True
-                    continue
+            # Caught outside the transaction, as pg8000 cannot commit one that failed.
+            except sa.exc.IntegrityError as e:
+                # Only an offset conflict is worth retrying; see write_stream_from_step.
+                if not self._is_unique_constraint_violation(e):
+                    raise
+                dbos_logger.debug(
+                    f"Stream offset conflict for workflow {workflow_uuid}, key {key}; retrying"
+                )
+                time.sleep(random.uniform(0, 0.005))
+                continue
             self._signal_notification(_dbos_streams_channel, f"{workflow_uuid}::{key}")
             return
 
@@ -8093,15 +8213,26 @@ class SystemDatabase(ABC):
                 for row in rows
             ]
 
-    @db_retry()
-    def delete_queue(self, name: str) -> None:
+    def delete_queue(self, name: str, *, conn: Optional[sa.Connection] = None) -> None:
         """Delete a queue's row, if it exists."""
-        with self.engine.begin() as c:
+
+        def _do(c: sa.Connection) -> None:
             c.execute(
                 sa.delete(self.tables.queues).where(
                     *self._global(self.tables.queues), self.tables.queues.c.name == name
                 )
             )
+
+        if conn is not None:
+            _do(conn)
+            return
+
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
 
     @db_retry()
     def update_queue(self, name: str, fields: Dict[str, Any]) -> None:
@@ -8118,7 +8249,6 @@ class SystemDatabase(ABC):
                 .values(**values)
             )
 
-    @db_retry()
     def upsert_queue(
         self,
         *,
@@ -8134,6 +8264,7 @@ class SystemDatabase(ABC):
         partition_worker_concurrency: Optional[int] = None,
         partition_rate_limit_max: Optional[int] = None,
         partition_rate_limit_period_sec: Optional[float] = None,
+        conn: Optional[sa.Connection] = None,
     ) -> bool:
         """Upsert a queue row. Returns True iff a new row was inserted (i.e.
         the queue did not previously exist). False if the row already existed,
@@ -8159,7 +8290,8 @@ class SystemDatabase(ABC):
             "updated_at": int(time.time() * 1000),
             "application_name": owner,
         }
-        with self.engine.begin() as c:
+
+        def _do(c: sa.Connection) -> bool:
             existed = (
                 c.execute(
                     sa.select(self.tables.queues.c.name).where(
@@ -8209,14 +8341,27 @@ class SystemDatabase(ABC):
             )
             return not existed
 
-    @db_retry()
+        if conn is not None:
+            return _do(conn)
+
+        @db_retry(sys_db=self)
+        def _standalone() -> bool:
+            with self.engine.begin() as c:
+                return _do(c)
+
+        return _standalone()
+
     def get_latest_application_version(
-        self, application_name: Optional[str] = None
+        self,
+        application_name: Optional[str] = None,
+        *,
+        conn: Optional[sa.Connection] = None,
     ) -> VersionInfo:
         """Latest version registered by an application. Defaults to this handle's, so
         a caller acting for another one — firing its schedule — must name it."""
         owner = application_name if application_name is not None else self.app_name
-        with self.engine.begin() as c:
+
+        def _do(c: sa.Connection) -> VersionInfo:
             row = self._latest_application_version(c, owner)
             if row is None:
                 raise DBOSException("No application versions found")
@@ -8227,6 +8372,16 @@ class SystemDatabase(ABC):
                 created_at=row[3],
                 application_name=row[4],
             )
+
+        if conn is not None:
+            return _do(conn)
+
+        @db_retry(sys_db=self)
+        def _standalone() -> VersionInfo:
+            with self.engine.begin() as c:
+                return _do(c)
+
+        return _standalone()
 
     # ── Application Rename ──────────────────────────────────────
 
@@ -8396,8 +8551,27 @@ class SystemDatabase(ABC):
         function_id: int,
         function_name: str,
         op: Callable[[sa.Connection], T],
+        *,
+        before: Optional[Callable[[], None]] = None,
     ) -> T:
         start_time = int(time.time() * 1000)
+        if before is not None:
+            # Work outside the system database runs before its transaction opens, and not on replay.
+            recorded_first = self.check_operation_execution(
+                workflow_uuid, function_id, function_name
+            )
+            if recorded_first is not None:
+                return cast(
+                    SystemDatabase.T,
+                    self._replay_recorded(recorded_first, function_name),
+                )
+            try:
+                before()
+            except Exception as e:
+                self._record_operation_error(
+                    workflow_uuid, function_id, function_name, start_time, e
+                )
+                raise
         # The latest attempt's operation failure, told apart from a check or checkpoint failure.
         op_error: Optional[Exception] = None
 

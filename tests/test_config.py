@@ -8,7 +8,6 @@ from typing import Any, List
 from unittest.mock import mock_open
 from urllib.parse import quote
 
-import psycopg
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import NullPool, event
@@ -29,8 +28,8 @@ from dbos._error import DBOSException, DBOSInitializationError
 from dbos._schemas.system_database import SystemSchema
 from dbos._serialization import DefaultSerializer
 from dbos._sys_db import SystemDatabase
-from dbos._utils import retriable_postgres_exception
-from tests.conftest import postgres_urls, retry_until_success
+from dbos._utils import retriable_postgres_exception, sqlstate
+from tests.conftest import driver_error, postgres_urls, retry_until_success
 
 mock_filename = "dbos-config.yaml"
 original_open = __builtins__["open"]
@@ -750,7 +749,7 @@ def test_custom_and_disabled_timeout(
 
 
 def test_user_setting_takes_precedence(
-    skip_with_sqlite: None, migrated_system_database: None
+    skip_with_sqlite: None, skip_with_pg8000: None, migrated_system_database: None
 ) -> None:
     sys_db = _make_sysdb(
         engine_kwargs={
@@ -767,8 +766,8 @@ def test_user_setting_takes_precedence(
 
 def test_idle_transaction_kill_is_retriable() -> None:
     """The server's idle-in-transaction kill is retried even when the connection is not flagged invalidated."""
-    orig = psycopg.errors.lookup("25P03")(
-        "terminating connection due to idle-in-transaction timeout"
+    orig = driver_error(
+        "25P03", "terminating connection due to idle-in-transaction timeout"
     )
     error = InternalError("SELECT 1", {}, orig)
     assert not error.connection_invalidated
@@ -777,19 +776,17 @@ def test_idle_transaction_kill_is_retriable() -> None:
 
 def test_query_canceled_is_not_retriable(dbos: DBOS, skip_with_sqlite: None) -> None:
     """A canceled query (statement timeout or explicit cancel) is not retried, but an admin shutdown is."""
-    with pytest.raises(OperationalError) as exc_info:
+    with pytest.raises(DBAPIError) as exc_info:
         with dbos._sys_db.engine.begin() as c:
             c.execute(sa.text("SET LOCAL statement_timeout = 10"))
             c.execute(sa.text("SELECT pg_sleep(1)"))
-    assert getattr(exc_info.value.orig, "sqlstate", None) == "57014"
+    assert sqlstate(exc_info.value.orig) == "57014"
     assert not retriable_postgres_exception(exc_info.value)
 
-    orig = psycopg.errors.lookup("57014")("canceling statement due to user request")
+    orig = driver_error("57014", "canceling statement due to user request")
     assert not retriable_postgres_exception(OperationalError("SELECT 1", {}, orig))
 
-    orig = psycopg.errors.lookup("57P01")(
-        "terminating connection due to administrator command"
-    )
+    orig = driver_error("57P01", "terminating connection due to administrator command")
     assert retriable_postgres_exception(OperationalError("SELECT 1", {}, orig))
 
 
@@ -1203,7 +1200,7 @@ _SYS_DB_URL = (
 )
 
 
-def test_configured_pool_default():
+def test_configured_pool_default(skip_with_pg8000: None):
     DBOS.destroy()
     config: DBOSConfig = {
         "name": "test-app",
@@ -1232,7 +1229,7 @@ def test_configured_pool_default():
     dbos.destroy()
 
 
-def test_configured_pool_user_provided():
+def test_configured_pool_user_provided(skip_with_pg8000: None):
     DBOS.destroy()
     config: DBOSConfig = {
         "name": "test-app",
@@ -1269,7 +1266,7 @@ def test_configured_pool_user_provided():
     dbos.destroy()
 
 
-def test_configured_pool_user_provided_dburl_connect_timeout():
+def test_configured_pool_user_provided_dburl_connect_timeout(skip_with_pg8000: None):
     DBOS.destroy()
     config: DBOSConfig = {
         "name": "test-app",
@@ -1305,7 +1302,9 @@ def test_configured_pool_user_provided_dburl_connect_timeout():
     dbos.destroy()
 
 
-def test_configured_pool_user_provided_dburl_connect_timeout_precedence():
+def test_configured_pool_user_provided_dburl_connect_timeout_precedence(
+    skip_with_pg8000: None,
+):
     DBOS.destroy()
     config: DBOSConfig = {
         "name": "test-app",
@@ -1343,7 +1342,7 @@ def test_configured_pool_user_provided_dburl_connect_timeout_precedence():
     dbos.destroy()
 
 
-def test_pool_connection_times_out_by_default():
+def test_pool_connection_times_out_by_default(skip_with_pg8000: None):
     import socket
 
     ipv4_addr = socket.gethostbyname("example.com")

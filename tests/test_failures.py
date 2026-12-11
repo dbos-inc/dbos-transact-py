@@ -7,7 +7,6 @@ from typing import Any, Generator, cast
 
 import pytest
 import sqlalchemy as sa
-from psycopg.errors import SerializationFailure
 from sqlalchemy.exc import DBAPIError, InvalidRequestError, OperationalError
 
 from dbos import DBOS, SetWorkflowID
@@ -37,6 +36,7 @@ from .conftest import (
     queue_entries_are_cleaned_up,
     retry_until_success,
     set_workflow_status,
+    using_pg8000,
 )
 
 
@@ -1016,7 +1016,8 @@ def test_get_result_no_hang_on_connection_invalidated_error(
     )
     exc = outcome.get("exc")
     assert isinstance(exc, DBAPIError), f"expected DBAPIError, got {outcome!r}"
-    assert "idle-in-transaction" in str(exc)
+    # pg8000 reports only that the connection ended.
+    assert using_pg8000() or "idle-in-transaction" in str(exc)
     boom_engine.dispose()
 
 

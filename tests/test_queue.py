@@ -16,7 +16,6 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pytest
 import sqlalchemy as sa
-from psycopg import errors
 from pydantic import BaseModel
 from sqlalchemy import event as sa_event
 from sqlalchemy.exc import DBAPIError, OperationalError
@@ -51,6 +50,7 @@ from dbos._sys_db import DequeueStopReason, WorkflowStatusString
 from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams
 from tests.conftest import (
     default_config,
+    driver_error,
     explain_with_index_scans_only,
     imprecise_timestamps,
     queue_entries_are_cleaned_up,
@@ -808,7 +808,7 @@ def test_queue_step(dbos: DBOS) -> None:
     assert step_counter == 1
 
 
-def test_limiter(dbos: DBOS) -> None:
+def test_limiter(dbos: DBOS, client: DBOSClient) -> None:
 
     @DBOS.workflow()
     def test_workflow(var1: str, var2: str) -> None:
@@ -821,14 +821,16 @@ def test_limiter(dbos: DBOS) -> None:
 
     handles: list[WorkflowHandle[None]] = []
 
-    # Launch a number of tasks equal to three times the limit.
-    # This should lead to three "waves" of the limit tasks being
-    # executed simultaneously, followed by a wait of the period,
-    # followed by the next wave.
+    # Three times the limit, so three waves of `limit` a period apart. Enqueued in one
+    # transaction, so no poll can catch the queue part-filled and split the first wave.
     num_waves = 3
-    for _ in range(limit * num_waves):
-        h = DBOS.enqueue_workflow("test_queue", test_workflow, "abc", "123")
-        handles.append(h)
+    options: EnqueueOptions = {
+        "queue_name": "test_queue",
+        "workflow_name": test_workflow.__qualname__,
+    }
+    with client._sys_db.engine.begin() as conn:
+        for _ in range(limit * num_waves):
+            handles.append(client.enqueue_in_transaction(conn, options, "abc", "123"))
     for h in handles:
         h.get_result()
 
@@ -852,10 +854,7 @@ def test_limiter(dbos: DBOS) -> None:
     for i in range(len(dequeued_at) - limit):
         assert dequeued_at[i + limit] - dequeued_at[i] >= period_ms - 10
 
-    # ...and it spends that whole budget rather than trickling. Counted over a
-    # window rather than per wave, because nothing guarantees a wave is claimed by
-    # a single poll: an early poll can catch the enqueue loop midway and take the
-    # rest on the next one.
+    # ...and it spends that whole budget rather than trickling.
     assert sum(1 for t in dequeued_at if t < dequeued_at[0] + period_ms) == limit
 
     # And it does not stall. Deliberately loose: a wave goes out on the first poll
@@ -906,11 +905,11 @@ def test_limiter_dequeue_blocks_on_peer_claim(
     with dbos._sys_db.engine.begin() as peer:
         # A peer dequeuer holding an open claim on the whole limiter budget.
         assert [row[0] for row in peer.execute(head)] == ids[:limit]
-        with pytest.raises(OperationalError) as exc_info:
+        with pytest.raises(DBAPIError) as exc_info:
             dbos._sys_db.start_queued_workflows(
                 queue, "test-executor", parked_version, None
             )
-    assert isinstance(exc_info.value.orig, errors.LockNotAvailable)
+    assert dbos._sys_db.is_lock_conflict(exc_info.value)
 
     # Nothing was admitted behind the peer's back.
     for id in ids:
@@ -3216,9 +3215,6 @@ def test_partition_serialization_failure_skips_key(
 ) -> None:
     """A serialization failure on one partition key skips only that partition:
     the same sweep still dequeues other partitions, with no queue-wide backoff."""
-    from psycopg import errors
-    from sqlalchemy.exc import OperationalError
-
     # partition_concurrency=2 keeps this queue on the per-partition sweep loop; only partition_concurrency=1 uses the batched path.
     queue = DBOS.register_queue(
         f"serialization_skip_{uuid.uuid4().hex[:8]}",
@@ -3254,7 +3250,7 @@ def test_partition_serialization_failure_skips_key(
             and queue_arg.name == queue.name
             and queue_partition_key == poisoned_key
         ):
-            raise OperationalError("dequeue", None, errors.SerializationFailure())
+            raise OperationalError("dequeue", None, driver_error("40001"))
         return real_start(
             queue_arg,
             executor_id,
@@ -3660,7 +3656,6 @@ def test_queue_wide_limit_holds_across_executors(
 ) -> None:
     """A queue-wide limit on a partitioned queue binds the whole queue, so two executors
     sweeping different partitions cannot each spend it."""
-    from sqlalchemy.exc import OperationalError
 
     @DBOS.workflow()
     def noop() -> str:
@@ -3708,7 +3703,7 @@ def test_queue_wide_limit_holds_across_executors(
                 claimed[index], _ = dbos._sys_db.start_queued_workflows(
                     queue, f"executor-{index}", parked_version, partition, 0, 0
                 )
-            except OperationalError:
+            except DBAPIError:
                 # Losing the race is the correct outcome; admitting is not.
                 pass
 
