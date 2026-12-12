@@ -1754,11 +1754,21 @@ class DBOSClient:
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> "WorkflowHandle[Any]":
         """Rewind a workflow to a step (default: the first). Only a workflow in a
-        terminal state can be rewound."""
+        terminal state can be rewound.
+
+        By default, rewind deletes unread messages and messages read by discarded
+        steps. Set keep_messages=True to retain unread messages and make messages
+        read by discarded steps available again. Messages read by older SDKs
+        without a recorded step ID become available only when rewinding from
+        the first step. Keeping messages requires a direct database connection.
+        """
         check_async("DBOSClient.rewind_workflow", warn=True)
         if self._conductor is not None:
+            if keep_messages:
+                raise DBOSException("Conductor does not support keep_messages=True.")
             self._conductor.rewind_workflow(
                 workflow_id,
                 start_step,
@@ -1778,6 +1788,7 @@ class DBOSClient:
                 application_version=application_version,
                 queue_name=queue_name,
                 queue_partition_key=queue_partition_key,
+                keep_messages=keep_messages,
             )
             return WorkflowHandleClientPolling[Any](
                 workflow_id, self._sys_db, shard_key=shard_key
@@ -1793,10 +1804,20 @@ class DBOSClient:
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> "WorkflowHandleAsync[Any]":
         """Rewind a workflow to a step (default: the first). Only a workflow in a
-        terminal state can be rewound."""
+        terminal state can be rewound.
+
+        By default, rewind deletes unread messages and messages read by discarded
+        steps. Set keep_messages=True to retain unread messages and make messages
+        read by discarded steps available again. Messages read by older SDKs
+        without a recorded step ID become available only when rewinding from
+        the first step. Keeping messages requires a direct database connection.
+        """
         if self._conductor is not None:
+            if keep_messages:
+                raise DBOSException("Conductor does not support keep_messages=True.")
             await asyncio.to_thread(
                 self._conductor.rewind_workflow,
                 workflow_id,
@@ -1818,6 +1839,7 @@ class DBOSClient:
                 application_version=application_version,
                 queue_name=queue_name,
                 queue_partition_key=queue_partition_key,
+                keep_messages=keep_messages,
             )
             return WorkflowHandleClientAsyncPolling[Any](
                 workflow_id, self._sys_db, shard_key=shard_key

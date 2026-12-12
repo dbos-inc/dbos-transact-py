@@ -323,6 +323,7 @@ def rewind_workflows(
     application_version: Optional[str] = None,
     queue_name: Optional[str] = None,
     queue_partition_key: Optional[str] = None,
+    keep_messages: bool = False,
     run_coroutine: Optional[CoroutineRunner] = None,
 ) -> None:
     """Rewind many workflows, all or nothing in the system database.
@@ -344,6 +345,7 @@ def rewind_workflows(
         application_version=application_version,
         queue_name=queue_name,
         queue_partition_key=queue_partition_key,
+        keep_messages=keep_messages,
     )
 
 

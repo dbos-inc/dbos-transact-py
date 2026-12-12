@@ -3550,6 +3550,7 @@ class DBOS:
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> None:
         # The system database is rewound last, so a failed rewind can be retried.
         self._drop_rewound_datasource_checkpoints(workflow_id, start_step)
@@ -3559,6 +3560,7 @@ class DBOS:
             application_version=application_version,
             queue_name=queue_name,
             queue_partition_key=queue_partition_key,
+            keep_messages=keep_messages,
         )
 
     def _drop_rewound_datasource_checkpoints(
@@ -3580,6 +3582,7 @@ class DBOS:
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> None:
         """Rewind each workflow from its own start step, all or nothing."""
         rewind_workflows(
@@ -3590,6 +3593,7 @@ class DBOS:
             application_version=application_version,
             queue_name=queue_name,
             queue_partition_key=queue_partition_key,
+            keep_messages=keep_messages,
             run_coroutine=self._background_event_loop.submit_coroutine,
         )
 
@@ -3603,9 +3607,17 @@ class DBOS:
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> WorkflowHandle[Any]:
         """Rewind a workflow to a step (default: the first). Only a workflow in a
-        terminal state can be rewound."""
+        terminal state can be rewound.
+
+        By default, rewind deletes unread messages and messages read by discarded
+        steps. Set keep_messages=True to retain unread messages and make messages
+        read by discarded steps available again. Messages read by older SDKs
+        without a recorded step ID become available only when rewinding from
+        the first step.
+        """
         with bind_shard_keys({workflow_id: shard_key}):
             check_async("rewind_workflow")
             step = 1 if start_step is None else start_step
@@ -3625,6 +3637,7 @@ class DBOS:
                     application_version=application_version,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    keep_messages=keep_messages,
                     conn=c,
                 )
 
@@ -3651,9 +3664,17 @@ class DBOS:
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
         shard_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> WorkflowHandleAsync[Any]:
         """Rewind a workflow to a step (default: the first). Only a workflow in a
-        terminal state can be rewound."""
+        terminal state can be rewound.
+
+        By default, rewind deletes unread messages and messages read by discarded
+        steps. Set keep_messages=True to retain unread messages and make messages
+        read by discarded steps available again. Messages read by older SDKs
+        without a recorded step ID become available only when rewinding from
+        the first step.
+        """
         with bind_shard_keys({workflow_id: shard_key}):
             step_ctx_res = snapshot_step_context(reserve_sleep_id=False)
             await cls._configure_asyncio_thread_pool()
@@ -3674,6 +3695,7 @@ class DBOS:
                     application_version=application_version,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    keep_messages=keep_messages,
                     conn=c,
                 )
 
