@@ -43,6 +43,7 @@ from dbos._utils import (
     LoopAwareEvent,
     PollingLimiter,
     generate_uuid,
+    render_db_url,
     retriable_postgres_exception,
     retriable_sqlite_exception,
     serialization_failure,
@@ -1007,14 +1008,12 @@ class SystemDatabase(ABC):
 
         # Log system database connection information
         if engine:
-            printable_sys_db_url = engine.url.render_as_string(hide_password=True)
+            printable_sys_db_url = render_db_url(engine.url)
             dbos_logger.info(
                 f"Initializing DBOS system database with custom engine: {printable_sys_db_url} (schema: {schema})"
             )
         else:
-            printable_sys_db_url = sa.make_url(system_database_url).render_as_string(
-                hide_password=True
-            )
+            printable_sys_db_url = render_db_url(system_database_url)
             dbos_logger.info(
                 f"Initializing DBOS system database with URL: {printable_sys_db_url} (schema: {schema})"
             )
@@ -1189,7 +1188,7 @@ class SystemDatabase(ABC):
         """Raise unless the recorded migration version satisfies this build's."""
         # A database ahead of this build belongs to a newer peer, which the migration runner also tolerates.
         if current_version < latest_version:
-            printable_url = self.engine.url.render_as_string(hide_password=True)
+            printable_url = render_db_url(self.engine.url)
             raise DBOSInitializationError(
                 f"System database {printable_url} is at schema version {current_version}, but this "
                 f"version of DBOS requires {latest_version}. This process is configured with "

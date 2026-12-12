@@ -7,7 +7,7 @@ from ._error import DBOSException, DBOSInitializationError
 from ._logger import dbos_logger
 from ._migration import get_sqlite_timestamp_expr
 from ._pg_driver import create_postgres_engine, postgres_url
-from ._utils import quote_identifier
+from ._utils import quote_identifier, render_db_url
 
 # Separate from the system database's dbos_migrations, since a datasource may share its schema.
 DATASOURCE_MIGRATIONS_TABLE = "dbos_datasource_migrations"
@@ -201,7 +201,7 @@ def verify_datasource_migrations(
     current, latest = get_datasource_migration_versions(conn, schema)
     # A database ahead of this build belongs to a newer peer, which migration also tolerates.
     if current < latest:
-        printable_url = url.render_as_string(hide_password=True)
+        printable_url = render_db_url(url)
         raise DBOSInitializationError(
             f"Datasource database {printable_url} is at datasource schema version {current}, but this "
             f"version of DBOS requires {latest}. This datasource was created with run_migrations "
