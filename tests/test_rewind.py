@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, List, Optional
+from unittest.mock import MagicMock
 
 import pytest
 import sqlalchemy as sa
@@ -231,6 +232,116 @@ def test_rewind_deletes_notifications(dbos: DBOS) -> None:
         ("a", True, first_recv),
         ("c", True, second_recv),
     ]
+
+
+@pytest.mark.parametrize("use_client", [False, True])
+def test_rewind_keeps_messages_from_the_cut(
+    dbos: DBOS, client: DBOSClient, use_client: bool
+) -> None:
+    @DBOS.workflow()
+    def receiver() -> str:
+        first = DBOS.recv("cmd", timeout_seconds=10)
+        second = DBOS.recv("cmd", timeout_seconds=10)
+        return f"{first}:{second}"
+
+    workflow_id = str(uuid.uuid4())
+    with SetWorkflowID(workflow_id):
+        handle = DBOS.start_workflow(receiver)
+    DBOS.send(workflow_id, "request", "cmd")
+    DBOS.send(workflow_id, "approved", "cmd")
+    assert handle.get_result() == "request:approved"
+    first = step_id_of(workflow_id, "DBOS.recv")
+    second = step_id_of(workflow_id, "DBOS.recv", occurrence=1)
+    DBOS.send(workflow_id, "next", "cmd")
+
+    rewind = client.rewind_workflow if use_client else DBOS.rewind_workflow
+    with paused_queue("keep_messages_gate"):
+        replay = rewind(
+            workflow_id,
+            start_step=second,
+            queue_name="keep_messages_gate",
+            keep_messages=True,
+        )
+        assert mailbox(dbos, workflow_id) == [
+            ("request", True, first),
+            ("approved", False, None),
+            ("next", False, None),
+        ]
+    assert replay.get_result() == "request:approved"
+    assert mailbox(dbos, workflow_id) == [
+        ("request", True, first),
+        ("approved", True, second),
+        ("next", False, None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_rewind_keeps_messages_sent_after_failure(
+    dbos: DBOS, client: DBOSClient
+) -> None:
+    @DBOS.workflow()
+    async def receiver() -> str:
+        approval = await DBOS.recv_async("approval", timeout_seconds=0)
+        if approval is None:
+            raise ValueError("no approval yet")
+        return str(approval)
+
+    handle = await DBOS.start_workflow_async(receiver)
+    with pytest.raises(ValueError, match="no approval yet"):
+        await handle.get_result()
+    await DBOS.send_async(handle.workflow_id, "approved", "approval")
+    replay = await client.rewind_workflow_async(handle.workflow_id, keep_messages=True)
+    assert await replay.get_result() == "approved"
+    replay = await DBOS.rewind_workflow_async(handle.workflow_id, keep_messages=True)
+    assert await replay.get_result() == "approved"
+
+
+def test_batch_rewind_keeps_messages_at_each_cut(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def receiver() -> str:
+        first = DBOS.recv("cmd", timeout_seconds=10)
+        second = DBOS.recv("cmd", timeout_seconds=10)
+        return f"{first}:{second}"
+
+    ids = []
+    for name in ("one", "two", "untouched"):
+        handle = DBOS.start_workflow(receiver)
+        ids.append(handle.workflow_id)
+        DBOS.send(handle.workflow_id, name, "cmd")
+        DBOS.send(handle.workflow_id, "ok", "cmd")
+        assert handle.get_result() == f"{name}:ok"
+
+    first = step_id_of(ids[0], "DBOS.recv")
+    second = step_id_of(ids[1], "DBOS.recv", occurrence=1)
+    with paused_queue("batch_messages_gate"):
+        dbos._rewind_workflows(
+            ids[:2],
+            [first, second],
+            queue_name="batch_messages_gate",
+            keep_messages=True,
+        )
+        assert mailbox(dbos, ids[0]) == [("one", False, None), ("ok", False, None)]
+        assert mailbox(dbos, ids[1]) == [("two", True, first), ("ok", False, None)]
+        assert mailbox(dbos, ids[2]) == [
+            ("untouched", True, first),
+            ("ok", True, second),
+        ]
+    assert DBOS.retrieve_workflow(ids[0]).get_result() == "one:ok"
+    assert DBOS.retrieve_workflow(ids[1]).get_result() == "two:ok"
+
+
+def test_conductor_rejects_keep_messages(
+    client: DBOSClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conductor = MagicMock()
+    monkeypatch.setattr(client, "_conductor", conductor)
+    with pytest.raises(DBOSException, match="keep_messages"):
+        client.rewind_workflow("wf", keep_messages=True)
+    with pytest.raises(DBOSException, match="keep_messages"):
+        asyncio.run(client.rewind_workflow_async("wf", keep_messages=True))
+    conductor.rewind_workflow.assert_not_called()
+    client.rewind_workflow("wf")
+    conductor.rewind_workflow.assert_called_once()
 
 
 #######################################
