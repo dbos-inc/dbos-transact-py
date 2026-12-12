@@ -11,7 +11,7 @@ from ._datasource_migration import DATASOURCE_MIGRATIONS_TABLE
 from ._error import DBOSException, DBOSInitializationError
 from ._logger import dbos_logger
 from ._sys_db import SystemDatabase
-from ._utils import quote_identifier
+from ._utils import quote_identifier, render_db_url
 
 
 class SQLiteSystemDatabase(SystemDatabase):
@@ -208,7 +208,9 @@ class SQLiteSystemDatabase(SystemDatabase):
         db_path = url.database
 
         if db_path is None:
-            raise ValueError(f"System database path not found in URL {url}")
+            raise ValueError(
+                f"System database path not found in URL {render_db_url(url)}"
+            )
 
         if truncate:
             SQLiteSystemDatabase._truncate_system_database(database_url, db_path)

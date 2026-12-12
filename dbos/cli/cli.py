@@ -25,7 +25,7 @@ from .._error import DBOSInitializationError
 from .._logger import dbos_logger, init_logger
 from .._sys_db import DEFAULT_RENAME_BATCH_SIZE, SystemDatabase
 from .._sys_db_postgres import PostgresSystemDatabase
-from .._utils import GlobalParams
+from .._utils import GlobalParams, render_db_url
 from ..cli._github_init import create_template_from_github
 from ._template_init import copy_template, get_project_name, get_templates_directory
 
@@ -379,7 +379,7 @@ def migrate(
     init_logger()
     dbos_logger.setLevel(logging.INFO)
     click.echo(f"Starting DBOS migrations")
-    click.echo(f"System database: {sa.make_url(system_database_url)}")
+    click.echo(f"System database: {render_db_url(system_database_url)}")
     click.echo(f"DBOS system schema: {schema}")
 
     run_dbos_database_migrations(

@@ -42,7 +42,7 @@ from ._sys_db import (
     advisory_lock_key,
     lock_name,
 )
-from ._utils import quote_identifier, sqlstate
+from ._utils import quote_identifier, render_db_url, sqlstate
 
 if TYPE_CHECKING:
     import psycopg
@@ -393,7 +393,9 @@ class PostgresSystemDatabase(SystemDatabase):
         sysdb_name = system_db_url.database
 
         if sysdb_name is None:
-            raise ValueError(f"System database name not found in URL {system_db_url}")
+            raise ValueError(
+                f"System database name not found in URL {render_db_url(system_db_url)}"
+            )
 
         if truncate:
             PostgresSystemDatabase._truncate_system_database(

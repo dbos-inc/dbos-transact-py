@@ -49,7 +49,13 @@ from dbos._serialization import (
     serialize_value,
 )
 from dbos._sys_db import SystemDatabase, WorkflowStatus
-from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, check_async, generate_uuid
+from dbos._utils import (
+    INTERNAL_QUEUE_NAME,
+    GlobalParams,
+    check_async,
+    generate_uuid,
+    render_db_url,
+)
 from dbos._workflow_commands import (
     drop_rewound_datasource_checkpoints,
     fork_workflow,
@@ -1082,7 +1088,8 @@ class DBOS:
             return
         url = postgres_url(system_database_url)
         dbos_logger.info(
-            f"Granting permissions for the {schema} schema to {application_role} in database {url}"
+            "Granting permissions for the "
+            f"{schema} schema to {application_role} in database {render_db_url(url)}"
         )
         engine = create_postgres_engine(url)
         try:
