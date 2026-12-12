@@ -2796,8 +2796,13 @@ class SystemDatabase(ABC):
 
         notifications = self.tables.notifications
         destination = self._wf(notifications, workflow_id, "destination_uuid")
-        consumed_past_cut = notifications.c.consumed_by_function_id >= start_step
+        read_step = notifications.c.consumed_by_function_id
+        consumed_past_cut = read_step >= start_step
         if keep_messages:
+            # Older SDKs recorded no read step. Only a full rewind discards
+            # every recv, so a partial rewind must leave those messages read.
+            if start_step == 1:
+                consumed_past_cut = consumed_past_cut | read_step.is_(None)
             c.execute(
                 sa.update(notifications)
                 .where(*destination, notifications.c.consumed, consumed_past_cut)

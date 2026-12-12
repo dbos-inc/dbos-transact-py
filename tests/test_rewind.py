@@ -275,6 +275,37 @@ def test_rewind_keeps_messages_from_the_cut(
     ]
 
 
+def test_rewind_keeps_messages_read_before_step_tracking(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def receiver() -> Any:
+        return DBOS.recv("approval", timeout_seconds=5)
+
+    handle = DBOS.start_workflow(receiver)
+    workflow_id = handle.workflow_id
+    DBOS.send(workflow_id, "granted", "approval")
+    assert handle.get_result() == "granted"
+    first = step_id_of(workflow_id, "DBOS.recv")
+
+    # Before migration 121, a read marked the message consumed without a step ID.
+    notifications = SystemSchema.notifications
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(notifications)
+            .where(notifications.c.destination_uuid == workflow_id)
+            .values(consumed_by_function_id=None)
+        )
+
+    partial = DBOS.rewind_workflow(
+        workflow_id, start_step=first + 1, keep_messages=True
+    )
+    assert partial.get_result() == "granted"
+    assert mailbox(dbos, workflow_id) == [("granted", True, None)]
+
+    full = DBOS.rewind_workflow(workflow_id, keep_messages=True)
+    assert full.get_result() == "granted"
+    assert mailbox(dbos, workflow_id) == [("granted", True, first)]
+
+
 @pytest.mark.asyncio
 async def test_async_rewind_keeps_messages_sent_after_failure(
     dbos: DBOS, client: DBOSClient
