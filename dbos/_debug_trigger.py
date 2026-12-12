@@ -34,6 +34,8 @@ class DebugTriggers:
     # ----- Constants (Should use in just one place in the code) -----
     DEBUG_TRIGGER_STEP_COMMIT = "DEBUG_TRIGGER_STEP_COMMIT"
     DEBUG_TRIGGER_INITWF_COMMIT = "DEBUG_TRIGGER_INITWF_COMMIT"
+    # Fires in start_queued_workflows after the claim transaction commits, before its ids are returned.
+    DEBUG_TRIGGER_QUEUE_CLAIM_COMMIT = "DEBUG_TRIGGER_QUEUE_CLAIM_COMMIT"
     # Fires in start_queued_workflows after the row-lock select, before the claimed rows are marked PENDING.
     DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT = (
         "DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT"

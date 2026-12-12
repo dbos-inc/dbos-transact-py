@@ -6150,6 +6150,23 @@ class SystemDatabase(ABC):
         latest = self._latest_application_version(c, self.app_name)
         return latest is None or latest.version_name == app_version
 
+    @db_retry()
+    def pending_workflow_ids_for_owner(self, owner_xid: str) -> List[str]:
+        """Workflows a claim left PENDING under owner_xid.
+
+        The queue thread calls this when the claim's reply is lost: the commit
+        may already have landed, and a later poll only looks for ENQUEUED rows.
+        """
+        ws = self.tables.workflow_status
+        with self.engine.begin() as c:
+            rows = c.execute(
+                sa.select(ws.c.workflow_uuid)
+                .where(*self._scoped(ws))
+                .where(ws.c.owner_xid == owner_xid)
+                .where(ws.c.status == WorkflowStatusString.PENDING.value)
+            ).fetchall()
+        return [row[0] for row in rows]
+
     @contextmanager
     def _begin(self, isolation: Optional[str]) -> Generator[sa.Connection, None, None]:
         with self.engine.connect() as c:
@@ -6457,7 +6474,13 @@ class SystemDatabase(ABC):
                 claimed.update(row[0] for row in flipped_rows)
 
             # Return the IDs of all functions we started, in dequeue order: RETURNING order is unspecified.
-            return [id for id in dequeued_ids if id in claimed], None
+            claimed_ids = [id for id in dequeued_ids if id in claimed]
+        # After the commit: a dropped reply leaves these rows PENDING, and only this list says which.
+        if claimed_ids:
+            DebugTriggers.debug_trigger_point(
+                DebugTriggers.DEBUG_TRIGGER_QUEUE_CLAIM_COMMIT
+            )
+        return claimed_ids, None
 
     # Max heads dequeued per partitioned sweep: bounds dispatch, not the partition walk; leftover partitions rotate in on later polls via the PENDING gate.
     PARTITIONED_DEQUEUE_SWEEP_CAP = 8192

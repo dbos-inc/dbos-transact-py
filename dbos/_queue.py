@@ -755,6 +755,8 @@ def queue_worker_thread(
 
         def dequeue() -> None:
             nonlocal contended, polled
+            # Set before the claim, so a reply lost after its commit still names the rows.
+            owner_xid: Optional[str] = None
             try:
                 if not queue._has_partition_limits():
                     owner_xid = generate_uuid()
@@ -857,6 +859,25 @@ def queue_worker_thread(
                 elif dbos._sys_db.is_serialization_conflict(e):
                     # Backed off once per poll below, however many scopes conflicted.
                     contended = True
+                elif (
+                    not stop_event.is_set()
+                    and owner_xid is not None
+                    and isinstance(e, OperationalError)
+                ):
+                    # The commit can land and the reply still be lost. Those rows are
+                    # PENDING under this owner_xid; polling again only claims ENQUEUED.
+                    pending_ids = dbos._sys_db.pending_workflow_ids_for_owner(owner_xid)
+                    if pending_ids:
+                        polled += len(pending_ids)
+                        dbos.logger.warning(
+                            f"Queue {queue.name} claim committed but its reply was lost; "
+                            f"starting {len(pending_ids)} pending workflow(s): {e}"
+                        )
+                        start_dequeued_workflows(pending_ids, owner_xid)
+                    else:
+                        dbos.logger.warning(
+                            f"Exception encountered in queue thread for {queue.name}: {e}"
+                        )
                 elif isinstance(e, OperationalError) or not stop_event.is_set():
                     # Other database errors stay quiet while stopping, like any other exception.
                     dbos.logger.warning(
