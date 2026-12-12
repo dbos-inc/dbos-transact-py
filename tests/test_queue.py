@@ -5769,8 +5769,8 @@ def _status_visible_to_other_connection(dbos: DBOS, workflow_id: str) -> Optiona
             conn.close()
         return None if row is None else str(row[0])
     ws = SystemSchema.workflow_status
-    with engine.connect() as conn:
-        row = conn.execute(
+    with engine.connect() as sa_conn:
+        row = sa_conn.execute(
             sa.select(ws.c.status).where(ws.c.workflow_uuid == workflow_id)
         ).first()
     return None if row is None else str(row[0])
