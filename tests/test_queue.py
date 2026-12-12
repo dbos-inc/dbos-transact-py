@@ -51,6 +51,7 @@ from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams
 from tests.conftest import (
     default_config,
     driver_error,
+    driver_operational_error,
     explain_with_index_scans_only,
     imprecise_timestamps,
     queue_entries_are_cleaned_up,
@@ -5746,3 +5747,172 @@ def test_queue_stops_visiting_scopes_once_the_worker_is_full() -> None:
     assert not worker.is_alive()
     assert len(claimed_scopes) == 2
     assert len(set(claimed_scopes)) == 2
+
+
+def _status_visible_to_other_connection(dbos: DBOS, workflow_id: str) -> Optional[str]:
+    """Status a second connection can see. An uncommitted claim still looks ENQUEUED."""
+    engine = dbos._sys_db.engine
+    if engine.dialect.name == "sqlite":
+        # The engine's connections open IMMEDIATE transactions, so a second one would
+        # wait on the claim's write lock instead of reading the last commit.
+        import sqlite3
+
+        path = engine.url.database
+        assert path is not None
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
+                (workflow_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return None if row is None else str(row[0])
+    ws = SystemSchema.workflow_status
+    with engine.connect() as sa_conn:
+        row = sa_conn.execute(
+            sa.select(ws.c.status).where(ws.c.workflow_uuid == workflow_id)
+        ).first()
+    return None if row is None else str(row[0])
+
+
+def test_lost_claim_reply_starts_pending_workflow(dbos: DBOS) -> None:
+    """A claim that commits and then loses its reply must still start the workflow.
+
+    The row is already PENDING under this attempt's owner_xid, so the next poll,
+    which only claims ENQUEUED rows, will not. With concurrency 1 that stranded
+    row also blocks every later enqueue until the process restarts.
+    """
+    queue = DBOS.register_queue(
+        f"lost_claim_{uuid.uuid4().hex[:8]}",
+        concurrency=1,
+        polling_interval_sec=0.2,
+    )
+    first_id = str(uuid.uuid4())
+    observed: Dict[str, Optional[str]] = {"status": None}
+    claimed = threading.Event()
+    action = DebugAction()
+
+    def observe_committed_status() -> None:
+        if claimed.is_set():
+            return
+        status = _status_visible_to_other_connection(dbos, first_id)
+        if status is None:
+            return
+        observed["status"] = status
+        claimed.set()
+        action.set_exception_to_throw(
+            OperationalError(
+                "COMMIT",
+                None,
+                driver_operational_error(
+                    "consuming input failed: server closed the connection unexpectedly"
+                ),
+            )
+        )
+
+    action.callback = observe_committed_status
+    DebugTriggers.set_debug_trigger(
+        DebugTriggers.DEBUG_TRIGGER_QUEUE_CLAIM_COMMIT, action
+    )
+    try:
+
+        @DBOS.workflow()
+        def work() -> str:
+            return "ran"
+
+        with SetWorkflowID(first_id):
+            first = queue.enqueue(work)
+        assert claimed.wait(timeout=15), "queue claim never reached its commit"
+        # A trigger inside the claim transaction still shows ENQUEUED from outside.
+        assert observed["status"] == WorkflowStatusString.PENDING.value
+        with SetWorkflowID(str(uuid.uuid4())):
+            second = queue.enqueue(work)
+
+        def both_succeeded() -> None:
+            assert first.get_status().status == WorkflowStatusString.SUCCESS.value
+            assert second.get_status().status == WorkflowStatusString.SUCCESS.value
+
+        retry_until_success(both_succeeded, interval=0.2, max_attempts=40)
+        assert first.get_result() == "ran"
+        assert second.get_result() == "ran"
+    finally:
+        DebugTriggers.clear_debug_triggers()
+
+
+def test_dispatch_operational_error_does_not_rerun_workflow(dbos: DBOS) -> None:
+    """An OperationalError after the claim has returned must not start a workflow twice.
+
+    The claim already handed the first workflow to the thread pool. Its row is still
+    PENDING under this attempt's owner_xid, so recovering the error as a lost reply
+    would select it again. ActiveWorkflowById does not deduplicate that second start.
+    """
+    queue_name = f"dispatch_err_{uuid.uuid4().hex[:8]}"
+    first_id = str(uuid.uuid4())
+    second_id = str(uuid.uuid4())
+    runs: Dict[str, int] = {}
+    lock = threading.Lock()
+    first_started = threading.Event()
+    release = threading.Event()
+
+    @DBOS.workflow()
+    def work() -> str:
+        wf_id = DBOS.workflow_id
+        assert wf_id is not None
+        with lock:
+            runs[wf_id] = runs.get(wf_id, 0) + 1
+            if wf_id == first_id:
+                first_started.set()
+        assert release.wait(timeout=20)
+        return "ran"
+
+    # Both rows exist before the worker starts, so one claim takes them together.
+    with SetWorkflowID(first_id):
+        first = DBOS.enqueue_workflow(queue_name, work)
+    with SetWorkflowID(second_id):
+        second = DBOS.enqueue_workflow(queue_name, work)
+
+    dispatched = {"n": 0}
+    action = DebugAction()
+
+    def fail_after_first_dispatch() -> None:
+        dispatched["n"] += 1
+        if dispatched["n"] == 1:
+            action.set_exception_to_throw(
+                OperationalError(
+                    "SELECT",
+                    None,
+                    driver_operational_error(
+                        "consuming input failed: server closed the connection unexpectedly"
+                    ),
+                )
+            )
+
+    action.callback = fail_after_first_dispatch
+    DebugTriggers.set_debug_trigger(
+        DebugTriggers.DEBUG_TRIGGER_AFTER_DEQUEUED_WORKFLOW, action
+    )
+    try:
+        DBOS.register_queue(queue_name, polling_interval_sec=0.2)
+        assert first_started.wait(timeout=15), "claimed workflow was never dispatched"
+        # Recovery of a lost reply runs in this same poll, before the worker sleeps again.
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with lock:
+                if runs.get(first_id, 0) > 1:
+                    break
+            time.sleep(0.05)
+        with lock:
+            snapshot = dict(runs)
+        assert snapshot.get(first_id, 0) == 1, snapshot
+        assert snapshot.get(second_id, 0) == 0, snapshot
+        assert (
+            second.get_status().status == WorkflowStatusString.PENDING.value
+        ), second.get_status().status
+        release.set()
+        assert first.get_result() == "ran"
+        assert first.get_status().status == WorkflowStatusString.SUCCESS.value
+        DBOS.cancel_workflow(second_id)
+    finally:
+        release.set()
+        DebugTriggers.clear_debug_triggers()
