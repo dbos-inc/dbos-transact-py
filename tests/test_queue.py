@@ -5838,3 +5838,81 @@ def test_lost_claim_reply_starts_pending_workflow(dbos: DBOS) -> None:
         assert second.get_result() == "ran"
     finally:
         DebugTriggers.clear_debug_triggers()
+
+
+def test_dispatch_operational_error_does_not_rerun_workflow(dbos: DBOS) -> None:
+    """An OperationalError after the claim has returned must not start a workflow twice.
+
+    The claim already handed the first workflow to the thread pool. Its row is still
+    PENDING under this attempt's owner_xid, so recovering the error as a lost reply
+    would select it again. ActiveWorkflowById does not deduplicate that second start.
+    """
+    queue_name = f"dispatch_err_{uuid.uuid4().hex[:8]}"
+    first_id = str(uuid.uuid4())
+    second_id = str(uuid.uuid4())
+    runs: Dict[str, int] = {}
+    lock = threading.Lock()
+    first_started = threading.Event()
+    release = threading.Event()
+
+    @DBOS.workflow()
+    def work() -> str:
+        wf_id = DBOS.workflow_id
+        assert wf_id is not None
+        with lock:
+            runs[wf_id] = runs.get(wf_id, 0) + 1
+            if wf_id == first_id:
+                first_started.set()
+        assert release.wait(timeout=20)
+        return "ran"
+
+    # Both rows exist before the worker starts, so one claim takes them together.
+    with SetWorkflowID(first_id):
+        first = DBOS.enqueue_workflow(queue_name, work)
+    with SetWorkflowID(second_id):
+        second = DBOS.enqueue_workflow(queue_name, work)
+
+    dispatched = {"n": 0}
+    action = DebugAction()
+
+    def fail_after_first_dispatch() -> None:
+        dispatched["n"] += 1
+        if dispatched["n"] == 1:
+            action.set_exception_to_throw(
+                OperationalError(
+                    "SELECT",
+                    None,
+                    driver_operational_error(
+                        "consuming input failed: server closed the connection unexpectedly"
+                    ),
+                )
+            )
+
+    action.callback = fail_after_first_dispatch
+    DebugTriggers.set_debug_trigger(
+        DebugTriggers.DEBUG_TRIGGER_AFTER_DEQUEUED_WORKFLOW, action
+    )
+    try:
+        DBOS.register_queue(queue_name, polling_interval_sec=0.2)
+        assert first_started.wait(timeout=15), "claimed workflow was never dispatched"
+        # Recovery of a lost reply runs in this same poll, before the worker sleeps again.
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with lock:
+                if runs.get(first_id, 0) > 1:
+                    break
+            time.sleep(0.05)
+        with lock:
+            snapshot = dict(runs)
+        assert snapshot.get(first_id, 0) == 1, snapshot
+        assert snapshot.get(second_id, 0) == 0, snapshot
+        assert (
+            second.get_status().status == WorkflowStatusString.PENDING.value
+        ), second.get_status().status
+        release.set()
+        assert first.get_result() == "ran"
+        assert first.get_status().status == WorkflowStatusString.SUCCESS.value
+        DBOS.cancel_workflow(second_id)
+    finally:
+        release.set()
+        DebugTriggers.clear_debug_triggers()

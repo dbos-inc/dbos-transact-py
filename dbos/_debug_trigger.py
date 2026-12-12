@@ -36,6 +36,8 @@ class DebugTriggers:
     DEBUG_TRIGGER_INITWF_COMMIT = "DEBUG_TRIGGER_INITWF_COMMIT"
     # Fires in start_queued_workflows after the claim transaction commits, before its ids are returned.
     DEBUG_TRIGGER_QUEUE_CLAIM_COMMIT = "DEBUG_TRIGGER_QUEUE_CLAIM_COMMIT"
+    # Fires in the queue worker after one dequeued workflow has been dispatched, before the next.
+    DEBUG_TRIGGER_AFTER_DEQUEUED_WORKFLOW = "DEBUG_TRIGGER_AFTER_DEQUEUED_WORKFLOW"
     # Fires in start_queued_workflows after the row-lock select, before the claimed rows are marked PENDING.
     DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT = (
         "DEBUG_TRIGGER_FIND_AND_MARK_AFTER_SELECT"

@@ -20,6 +20,7 @@ QueueConflictResolution = Literal[
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from dbos._context import DBOSContext, get_local_dbos_context
+from dbos._debug_trigger import DebugTriggers
 from dbos._error import DBOSException, DBOSRecoveryError
 from dbos._logger import dbos_logger
 from dbos._shard_keys import shard_key_scope
@@ -699,6 +700,10 @@ def queue_worker_thread(
                 execute_dequeued_workflow(dbos, status, owner_xid)
             except Exception as e:
                 dbos.logger.error(f"Error executing workflow {id}: {e}")
+            else:
+                DebugTriggers.debug_trigger_point(
+                    DebugTriggers.DEBUG_TRIGGER_AFTER_DEQUEUED_WORKFLOW
+                )
 
     def worker_budget(q: Queue, running: int) -> int:
         """Room left under this worker's queue-wide concurrency limit, given how many of
@@ -755,11 +760,15 @@ def queue_worker_thread(
 
         def dequeue() -> None:
             nonlocal contended, polled
-            # Set before the claim, so a reply lost after its commit still names the rows.
-            owner_xid: Optional[str] = None
+            # Set only around the claim call, and cleared as soon as that call
+            # returns. An OperationalError later, while dispatching, must not
+            # recover by owner_xid: those rows are already PENDING, including
+            # ones this poll has started, and starting them again runs them twice.
+            lost_reply_xid: Optional[str] = None
             try:
                 if not queue._has_partition_limits():
                     owner_xid = generate_uuid()
+                    lost_reply_xid = owner_xid
                     dequeued_workflows, _ = dbos._sys_db.start_queued_workflows(
                         queue,
                         GlobalParams.executor_id,
@@ -769,6 +778,7 @@ def queue_worker_thread(
                         owner_xid=owner_xid,
                         is_latest_version=is_latest_version,
                     )
+                    lost_reply_xid = None
                     polled += len(dequeued_workflows)
                     start_dequeued_workflows(dequeued_workflows, owner_xid)
                 elif (
@@ -781,6 +791,7 @@ def queue_worker_thread(
                     max_tasks = worker_budget(queue, worker_load())
                     if max_tasks > 0:
                         owner_xid = generate_uuid()
+                        lost_reply_xid = owner_xid
                         dequeued_workflows = (
                             dbos._sys_db.start_queued_partitioned_workflows(
                                 queue,
@@ -791,6 +802,7 @@ def queue_worker_thread(
                                 is_latest_version=is_latest_version,
                             )
                         )
+                        lost_reply_xid = None
                         polled += len(dequeued_workflows)
                         start_dequeued_workflows(dequeued_workflows, owner_xid)
                 else:
@@ -816,6 +828,7 @@ def queue_worker_thread(
                         ):
                             break
                         owner_xid = generate_uuid()
+                        lost_reply_xid = owner_xid
                         try:
                             dequeued_workflows, stop_reason = (
                                 dbos._sys_db.start_queued_workflows(
@@ -836,8 +849,11 @@ def queue_worker_thread(
                             if dbos._sys_db.is_lock_conflict(
                                 e
                             ) or dbos._sys_db.is_serialization_conflict(e):
+                                # The claim returned. It did not lose a committed reply.
+                                lost_reply_xid = None
                                 continue
                             raise
+                        lost_reply_xid = None
                         claimed += len(dequeued_workflows)
                         polled += len(dequeued_workflows)
                         start_dequeued_workflows(dequeued_workflows, owner_xid)
@@ -861,19 +877,23 @@ def queue_worker_thread(
                     contended = True
                 elif (
                     not stop_event.is_set()
-                    and owner_xid is not None
+                    and lost_reply_xid is not None
                     and isinstance(e, OperationalError)
                 ):
                     # The commit can land and the reply still be lost. Those rows are
                     # PENDING under this owner_xid; polling again only claims ENQUEUED.
-                    pending_ids = dbos._sys_db.pending_workflow_ids_for_owner(owner_xid)
+                    # Only when the exception came from the claim call itself: a later
+                    # error in dispatch would select workflows this poll already started.
+                    pending_ids = dbos._sys_db.pending_workflow_ids_for_owner(
+                        lost_reply_xid
+                    )
                     if pending_ids:
                         polled += len(pending_ids)
                         dbos.logger.warning(
                             f"Queue {queue.name} claim committed but its reply was lost; "
                             f"starting {len(pending_ids)} pending workflow(s): {e}"
                         )
-                        start_dequeued_workflows(pending_ids, owner_xid)
+                        start_dequeued_workflows(pending_ids, lost_reply_xid)
                     else:
                         dbos.logger.warning(
                             f"Exception encountered in queue thread for {queue.name}: {e}"
