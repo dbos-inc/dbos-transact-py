@@ -1761,9 +1761,10 @@ class DBOSClient:
 
         By default, rewind deletes unread messages and messages read by discarded
         steps. Set keep_messages=True to retain unread messages and make messages
-        read by discarded steps available again. Messages read by older SDKs
-        without a recorded step ID become available only when rewinding from
-        the first step. Keeping messages requires a direct database connection.
+        read by discarded steps available again. A full rewind also applies this
+        policy to messages read by older SDKs without a recorded step ID.
+        A partial rewind leaves those messages consumed.
+        Keeping messages requires a direct database connection.
         """
         check_async("DBOSClient.rewind_workflow", warn=True)
         if self._conductor is not None:
@@ -1811,9 +1812,10 @@ class DBOSClient:
 
         By default, rewind deletes unread messages and messages read by discarded
         steps. Set keep_messages=True to retain unread messages and make messages
-        read by discarded steps available again. Messages read by older SDKs
-        without a recorded step ID become available only when rewinding from
-        the first step. Keeping messages requires a direct database connection.
+        read by discarded steps available again. A full rewind also applies this
+        policy to messages read by older SDKs without a recorded step ID.
+        A partial rewind leaves those messages consumed.
+        Keeping messages requires a direct database connection.
         """
         if self._conductor is not None:
             if keep_messages:

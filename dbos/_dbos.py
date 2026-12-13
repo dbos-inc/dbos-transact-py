@@ -3614,9 +3614,9 @@ class DBOS:
 
         By default, rewind deletes unread messages and messages read by discarded
         steps. Set keep_messages=True to retain unread messages and make messages
-        read by discarded steps available again. Messages read by older SDKs
-        without a recorded step ID become available only when rewinding from
-        the first step.
+        read by discarded steps available again. A full rewind also applies this
+        policy to messages read by older SDKs without a recorded step ID.
+        A partial rewind leaves those messages consumed.
         """
         with bind_shard_keys({workflow_id: shard_key}):
             check_async("rewind_workflow")
@@ -3671,9 +3671,9 @@ class DBOS:
 
         By default, rewind deletes unread messages and messages read by discarded
         steps. Set keep_messages=True to retain unread messages and make messages
-        read by discarded steps available again. Messages read by older SDKs
-        without a recorded step ID become available only when rewinding from
-        the first step.
+        read by discarded steps available again. A full rewind also applies this
+        policy to messages read by older SDKs without a recorded step ID.
+        A partial rewind leaves those messages consumed.
         """
         with bind_shard_keys({workflow_id: shard_key}):
             step_ctx_res = snapshot_step_context(reserve_sleep_id=False)

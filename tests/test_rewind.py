@@ -275,7 +275,7 @@ def test_rewind_keeps_messages_from_the_cut(
     ]
 
 
-def test_rewind_keeps_messages_read_before_step_tracking(dbos: DBOS) -> None:
+def start_workflow_with_legacy_read(dbos: DBOS) -> str:
     @DBOS.workflow()
     def receiver() -> Any:
         return DBOS.recv("approval", timeout_seconds=5)
@@ -284,7 +284,6 @@ def test_rewind_keeps_messages_read_before_step_tracking(dbos: DBOS) -> None:
     workflow_id = handle.workflow_id
     DBOS.send(workflow_id, "granted", "approval")
     assert handle.get_result() == "granted"
-    first = step_id_of(workflow_id, "DBOS.recv")
 
     # Before migration 121, a read marked the message consumed without a step ID.
     notifications = SystemSchema.notifications
@@ -295,8 +294,17 @@ def test_rewind_keeps_messages_read_before_step_tracking(dbos: DBOS) -> None:
             .values(consumed_by_function_id=None)
         )
 
+    return workflow_id
+
+
+@pytest.mark.parametrize("keep_messages", [False, True])
+def test_rewind_keeps_messages_read_before_step_tracking(
+    dbos: DBOS, keep_messages: bool
+) -> None:
+    workflow_id = start_workflow_with_legacy_read(dbos)
+    first = step_id_of(workflow_id, "DBOS.recv")
     partial = DBOS.rewind_workflow(
-        workflow_id, start_step=first + 1, keep_messages=True
+        workflow_id, start_step=first + 1, keep_messages=keep_messages
     )
     assert partial.get_result() == "granted"
     assert mailbox(dbos, workflow_id) == [("granted", True, None)]
@@ -304,6 +312,19 @@ def test_rewind_keeps_messages_read_before_step_tracking(dbos: DBOS) -> None:
     full = DBOS.rewind_workflow(workflow_id, keep_messages=True)
     assert full.get_result() == "granted"
     assert mailbox(dbos, workflow_id) == [("granted", True, first)]
+
+
+def test_full_rewind_does_not_replay_discarded_legacy_messages(dbos: DBOS) -> None:
+    workflow_id = start_workflow_with_legacy_read(dbos)
+
+    reset = DBOS.rewind_workflow(workflow_id)
+    DBOS.send(workflow_id, "declined", "approval")
+    assert reset.get_result() == "declined"
+
+    replay = DBOS.rewind_workflow(workflow_id, keep_messages=True)
+    assert replay.get_result() == "declined"
+    first = step_id_of(workflow_id, "DBOS.recv")
+    assert mailbox(dbos, workflow_id) == [("declined", True, first)]
 
 
 @pytest.mark.asyncio
