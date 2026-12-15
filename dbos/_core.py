@@ -3806,6 +3806,7 @@ def read_stream(
     target_key = {workflow_id: shard_key}
     with bind_shard_keys(target_key):
         event, payload = sys_db.register_stream_listener(workflow_id, key)
+    initial_offset = offset
     final_read = False
     # Serialized values read ahead of offset; pending[0] is always the value at offset.
     pending: Deque[Tuple[Optional[str], Optional[str]]] = deque()
@@ -3839,7 +3840,11 @@ def read_stream(
                 # One round trip for the next values and the workflow's status.
                 with bind_shard_keys(target_key):
                     status, values = sys_db.read_stream_values(
-                        workflow_id, key, offset, batch_size
+                        workflow_id,
+                        key,
+                        offset,
+                        batch_size,
+                        initial_offset > 0 and offset == initial_offset,
                     )
                 if status is None:
                     raise DBOSNonExistentWorkflowError("target", workflow_id)
@@ -3922,6 +3927,7 @@ async def read_stream_async(
     target_key = {workflow_id: shard_key}
     with bind_shard_keys(target_key):
         event, payload = sys_db.register_stream_listener(workflow_id, key)
+    initial_offset = offset
     final_read = False
     # Serialized values read ahead of offset; pending[0] is always the value at offset.
     pending: Deque[Tuple[Optional[str], Optional[str]]] = deque()
@@ -3961,7 +3967,12 @@ async def read_stream_async(
                 # One round trip for the next values and the workflow's status.
                 with bind_shard_keys(target_key):
                     status, values = await asyncio.to_thread(
-                        sys_db.read_stream_values, workflow_id, key, offset, batch_size
+                        sys_db.read_stream_values,
+                        workflow_id,
+                        key,
+                        offset,
+                        batch_size,
+                        initial_offset > 0 and offset == initial_offset,
                     )
                 if status is None:
                     raise DBOSNonExistentWorkflowError("target", workflow_id)

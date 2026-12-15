@@ -7588,13 +7588,19 @@ class SystemDatabase(ABC):
 
     @db_retry()
     def read_stream_values(
-        self, workflow_uuid: str, key: str, offset: int, limit: int
+        self,
+        workflow_uuid: str,
+        key: str,
+        offset: int,
+        limit: int,
+        check_prior_close: bool = False,
     ) -> Tuple[Optional[str], List[Tuple[Optional[str], Optional[str]]]]:
         """Read up to limit consecutive serialized stream values from offset and the owning workflow's status in one round trip.
 
         Returns (status, values). status is None if the workflow does not exist; values holds the
         (serialized value, serialization) pairs at offset, offset + 1, ... up to the first offset
-        with nothing written, so it is empty if nothing is written at offset. The reader
+        with nothing written. When check_prior_close is set and the offset is past a closed stream,
+        return its close marker instead of an empty batch so the reader knows not to wait. The reader
         deserializes each value when it delivers it. Both come from one statement, so they share a
         snapshot. A terminal status does not imply the stream is complete: cancel and timeout set
         it out-of-band while the workflow is still running, so a caller that stops reading must
@@ -7622,9 +7628,37 @@ class SystemDatabase(ABC):
                     st.c.offset < sa.bindparam("end", type_=st.c.offset.type),
                 ),
             )
+            query = sa.select(ws.c.status, st.c.value, st.c.serialization, st.c.offset)
+            if check_prior_close:
+                # Only a reader starting mid-stream can have skipped the close marker.
+                # On a miss, probe the tail by primary key in the same snapshot.
+                prior = st.alias()
+                closed = (
+                    sa.select(
+                        sa.and_(
+                            prior.c.serialization == DBOSPortableJSON.name(),
+                            prior.c.value == _serialized_stream_closed_sentinel,
+                        )
+                    )
+                    .where(
+                        *[
+                            prior.c[c]
+                            == sa.bindparam(f"key_{c}", type_=prior.c[c].type)
+                            for c in keys
+                        ],
+                        prior.c.workflow_uuid
+                        == sa.bindparam("wf_id", type_=prior.c.workflow_uuid.type),
+                        prior.c.key == sa.bindparam("key", type_=st.c.key.type),
+                        prior.c.offset < sa.bindparam("start", type_=st.c.offset.type),
+                    )
+                    .order_by(prior.c.offset.desc())
+                    .limit(1)
+                    .correlate(None)
+                    .scalar_subquery()
+                )
+                query = query.add_columns(sa.case((st.c.offset.is_(None), closed)))
             return (
-                sa.select(ws.c.status, st.c.value, st.c.serialization, st.c.offset)
-                .select_from(join)
+                query.select_from(join)
                 .where(
                     *[
                         ws.c[c] == sa.bindparam(f"key_{c}", type_=ws.c[c].type)
@@ -7639,11 +7673,23 @@ class SystemDatabase(ABC):
         # Polling read (listener-less clients poll the offset) under the limiter; inside db_retry so the permit frees across backoff.
         with self.poll_limiter, self._single_statement_connection() as c:
             rows = self._execute_prepared(
-                c, "read_stream_values", params, build, insert_columns=False
+                c,
+                (
+                    "read_stream_values_at_offset"
+                    if check_prior_close
+                    else "read_stream_values"
+                ),
+                params,
+                build,
+                insert_columns=False,
             ).fetchall()
 
         if not rows:
             return None, []
+        if check_prior_close and rows[0][4]:
+            return rows[0][0], [
+                (_serialized_stream_closed_sentinel, DBOSPortableJSON.name())
+            ]
         values: List[Tuple[Optional[str], Optional[str]]] = []
         # streams.offset is non-nullable, so a NULL here means the join matched nothing from offset.
         for row in rows:
