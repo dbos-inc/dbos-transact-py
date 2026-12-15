@@ -406,7 +406,10 @@ def exception_to_workflow_error_data(
     - data: optional structured extras (cause/context/origin/traceback) converted to JSON-ish values
     """
     try:
-        name = type(err).__name__
+        # A deserialized child workflow error already carries its original name.
+        name = (
+            err.name if isinstance(err, PortableWorkflowError) else type(err).__name__
+        )
     except Exception:
         name = "Error"
 
