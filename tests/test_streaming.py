@@ -510,6 +510,51 @@ def test_unclosed_stream(dbos: DBOS) -> None:
     assert read_values == test_values
 
 
+def test_stream_offset_past_close_while_writer_active(
+    dbos: DBOS, client: DBOSClient
+) -> None:
+    """A reader can start beyond a close marker while the workflow is still running."""
+    closed = threading.Event()
+    release = threading.Event()
+
+    @DBOS.workflow()
+    def writer_workflow() -> None:
+        DBOS.write_stream("s", "first")
+        DBOS.close_stream("s")
+        DBOS.write_stream("other", "still open")
+        closed.set()
+        release.wait()
+
+    handle = DBOS.start_workflow(writer_workflow)
+    wfid = handle.workflow_id
+
+    async def read_async() -> None:
+        assert [
+            v
+            async for v in client.read_stream_async(
+                wfid, "s", offset=5, timeout_seconds=0
+            )
+        ] == []
+        with pytest.raises(DBOSStreamTimeoutError) as exc:
+            await DBOS.read_stream_offset_async(wfid, "s", 5, timeout_seconds=0)
+        assert exc.value.timeout_seconds is None
+
+    try:
+        assert closed.wait(timeout=10)
+        # A zero timeout distinguishes an exhausted stream from one still awaiting a value.
+        with pytest.raises(DBOSStreamTimeoutError) as exc:
+            DBOS.read_stream_offset(wfid, "other", 5, timeout_seconds=0)
+        assert exc.value.timeout_seconds == 0
+        assert list(DBOS.read_stream(wfid, "s", offset=5, timeout_seconds=0)) == []
+        with pytest.raises(DBOSStreamTimeoutError) as exc:
+            client.read_stream_offset(wfid, "s", 5, timeout_seconds=0)
+        assert exc.value.timeout_seconds is None
+        asyncio.run(read_async())
+    finally:
+        release.set()
+        handle.get_result()
+
+
 def test_stream_termination_while_reader_blocked(dbos: DBOS) -> None:
     """A reader that catches up to an open stream while the writer is still
     running must terminate promptly once the workflow completes, even though no
