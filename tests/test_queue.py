@@ -4219,6 +4219,111 @@ def test_partitioned_batch_dequeue_first_batch_failure_raises(
     assert sweep() == [ids[p][0] for p in partitions]
 
 
+def lost_reply_error() -> OperationalError:
+    return OperationalError(
+        statement=None,
+        params=None,
+        orig=BaseException("server closed the connection unexpectedly"),
+        connection_invalidated=True,
+    )
+
+
+def test_queue_claim_lost_commit_reply(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim that commits but loses its reply still starts its workflow and frees its concurrency slot."""
+    runs: Dict[str, int] = {}
+
+    @DBOS.workflow()
+    def lost_reply_wf(tag: str) -> str:
+        runs[tag] = runs.get(tag, 0) + 1
+        return tag
+
+    queue = DBOS.register_queue(
+        f"lost_reply_{uuid.uuid4().hex[:8]}",
+        global_concurrency=1,
+        polling_interval_sec=0.1,
+    )
+    sys_db_type = type(dbos._sys_db)
+    original = sys_db_type.start_queued_workflows
+    lost = threading.Event()
+
+    def lose_reply(self: Any, q: Queue, *args: Any, **kwargs: Any) -> Any:
+        result = original(self, q, *args, **kwargs)
+        if q.name == queue.name and result[0] and not lost.is_set():
+            lost.set()
+            raise lost_reply_error()
+        return result
+
+    monkeypatch.setattr(sys_db_type, "start_queued_workflows", lose_reply)
+    first = queue.enqueue(lost_reply_wf, "first")
+    second = queue.enqueue(lost_reply_wf, "second")
+
+    def both_done() -> None:
+        assert first.get_status().status == WorkflowStatusString.SUCCESS.value
+        assert second.get_status().status == WorkflowStatusString.SUCCESS.value
+
+    retry_until_success(both_done)
+    assert lost.is_set()
+    assert runs == {"first": 1, "second": 1}
+
+
+def test_partitioned_batch_dequeue_lost_commit_reply(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    """A batch whose commit landed but whose reply was lost is still returned for dispatch."""
+
+    @DBOS.workflow()
+    def batch_wf(value: str) -> None:
+        pass
+
+    queue_name = f"unpolled-lostreply-{uuid.uuid4().hex[:8]}"
+    queue = unpolled_queue(queue_name, partition_concurrency=1)
+    partitions = ["p0", "p1", "p2"]
+    ids = _enqueue_partition_rows(
+        dbos, batch_wf, queue_name, f"lostreply-{uuid.uuid4().hex[:8]}", partitions, 1
+    )
+    monkeypatch.setattr(type(dbos._sys_db), "PARTITIONED_DEQUEUE_BATCH_SIZE", 1)
+    owner_xid = str(uuid.uuid4())
+    ws = dbos._sys_db.tables.workflow_status
+    calls = 0
+
+    def lose_second_batch() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            # Stand in for the batch committing: claim its head under the sweep's token, then fail as a lost reply would.
+            with dbos._sys_db.engine.begin() as c:
+                c.execute(
+                    sa.update(ws)
+                    .where(ws.c.workflow_uuid == ids["p1"][0])
+                    .values(
+                        status=WorkflowStatusString.PENDING.value, owner_xid=owner_xid
+                    )
+                )
+            raise lost_reply_error()
+
+    DebugTriggers.set_debug_trigger(
+        DebugTriggers.DEBUG_TRIGGER_PARTITIONED_DEQUEUE_AFTER_CANDIDATES,
+        DebugAction(callback=lose_second_batch),
+    )
+    try:
+        claimed = dbos._sys_db.start_queued_partitioned_workflows(
+            queue,
+            GlobalParams.executor_id,
+            GlobalParams.app_version,
+            owner_xid=owner_xid,
+        )
+    finally:
+        DebugTriggers.clear_debug_triggers()
+    assert claimed == [ids["p0"][0], ids["p1"][0]]
+    row = dbos._sys_db.get_workflow_status(ids["p2"][0])
+    assert row is not None and row["status"] == WorkflowStatusString.ENQUEUED.value
+
+
 def test_partitioned_queue_fallback_routing(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:

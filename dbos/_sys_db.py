@@ -5948,6 +5948,19 @@ class SystemDatabase(ABC):
             return c.execute(query).scalar() or 0
 
     @db_retry()
+    def get_claimed_workflows(self, queue_name: str, owner_xid: str) -> List[str]:
+        """Workflows a claim under owner_xid left PENDING, for a claim whose commit reply was lost."""
+        ws = self.tables.workflow_status
+        with self.engine.begin() as c:
+            rows = c.execute(
+                sa.select(ws.c.workflow_uuid)
+                .where(self._queue_pending_filter(queue_name))
+                .where(ws.c.owner_xid == owner_xid)
+                .order_by(ws.c.priority.asc(), ws.c.created_at.asc())
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    @db_retry()
     def get_queue_partitions(self, queue_name: str) -> List[str]:
         """
         Get all unique partition names associated with a queue for ENQUEUED workflows.
@@ -6731,6 +6744,13 @@ class SystemDatabase(ABC):
                     dbos_logger.warning(
                         f"[{queue.name}] stopping a partitioned sweep after {len(ret_ids)} claim(s): {e}"
                     )
+                    # The failed batch may have committed with its reply lost.
+                    if owner_xid is not None:
+                        ret_ids += [
+                            id
+                            for id in self.get_claimed_workflows(queue.name, owner_xid)
+                            if id not in ret_ids
+                        ]
                     break
                 ret_ids.extend(batch_ids)
             if ret_ids:
