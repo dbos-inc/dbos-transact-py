@@ -7621,12 +7621,19 @@ class SystemDatabase(ABC):
                         )
                     )
                     .where(
-                        self._wf_join(prior, ws),
+                        *[
+                            prior.c[c]
+                            == sa.bindparam(f"key_{c}", type_=prior.c[c].type)
+                            for c in keys
+                        ],
+                        prior.c.workflow_uuid
+                        == sa.bindparam("wf_id", type_=prior.c.workflow_uuid.type),
                         prior.c.key == sa.bindparam("key", type_=st.c.key.type),
                         prior.c.offset < sa.bindparam("start", type_=st.c.offset.type),
                     )
                     .order_by(prior.c.offset.desc())
                     .limit(1)
+                    .correlate(None)
                     .scalar_subquery()
                 )
                 query = query.add_columns(sa.case((st.c.offset.is_(None), closed)))
