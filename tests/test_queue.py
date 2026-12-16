@@ -5905,15 +5905,15 @@ def test_wake_queue(dbos: DBOS, skip_with_sharding: None) -> None:
     @DBOS.workflow()
     def waker(x: int) -> int:
         handle = DBOS.enqueue_workflow("sleepy", queued, x)
-        DBOS.wake_queue("sleepy")
+        DBOS.wake_queue(queue)
         return handle.get_result()
 
     # Only a wake can dequeue from this queue during the test.
-    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    queue = DBOS.register_queue("sleepy", polling_interval_sec=3600)
     for x in range(3):
         handle = DBOS.enqueue_workflow("sleepy", queued, x)
         assert handle.get_status().status == WorkflowStatusString.ENQUEUED.value
-        DBOS.wake_queue("sleepy")
+        DBOS.wake_queue(queue)
         assert handle.get_result() == x
 
     # From a workflow, a wake is not a step.
@@ -5954,12 +5954,12 @@ def test_wakes_during_a_poll_cause_one_more(
         return result
 
     monkeypatch.setattr(dbos._sys_db, "poll_queue", slow_poll)
-    DBOS.register_queue("sleepy", polling_interval_sec=3600)
-    DBOS.wake_queue("sleepy")
+    sleepy = DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    DBOS.wake_queue(sleepy)
     assert polled.wait(30)
     handle = DBOS.enqueue_workflow("sleepy", queued)
     for _ in range(10):
-        DBOS.wake_queue("sleepy")
+        DBOS.wake_queue(sleepy)
     resume.set()
     assert handle.get_result() == "ran"
     time.sleep(0.5)
@@ -5973,12 +5973,12 @@ def test_wake_queue_requires_a_listening_process(
     DBOS(config=config)
     DBOS.listen_queues(["heard"])
     with pytest.raises(DBOSException, match="before DBOS is launched"):
-        DBOS.wake_queue("heard")
+        DBOS.wake_queue(unpolled_queue("heard"))
     try:
         DBOS.launch()
-        DBOS.wake_queue("heard")
+        DBOS.wake_queue(DBOS.register_queue("heard"))
         with pytest.raises(DBOSException, match="does not listen to queue unheard"):
-            DBOS.wake_queue("unheard")
+            DBOS.wake_queue(DBOS.register_queue("unheard"))
     finally:
         DBOS.destroy(destroy_registry=True)
 

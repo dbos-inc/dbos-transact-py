@@ -1761,23 +1761,25 @@ class DBOS:
         return self._queue_wake_events.setdefault(name, threading.Event())
 
     @classmethod
-    def wake_queue(cls, name: str) -> None:
+    def wake_queue(cls, queue: Queue) -> None:
         """
         Make this process poll a queue now, instead of at its next polling interval.
 
         Returns immediately, without accessing the database. The poll respects all the
         queue's limits. Wakes made before it begins share one poll, and a wake made during
         a poll causes another. Only this process is woken, so it must listen to the queue.
-        To dequeue a workflow enqueued in a transaction, call this after committing it.
 
-        :param name: The name of the queue to poll.
+        :param queue: The queue to poll, from ``register_queue`` or ``retrieve_queue``.
         """
         dbos = _get_dbos_instance()
         if not dbos._launched:
             raise DBOSException("wake_queue called before DBOS is launched")
-        if dbos._listening_queues is not None and name not in dbos._listening_queues:
-            raise DBOSException(f"This process does not listen to queue {name}")
-        dbos._queue_wake_event(name).set()
+        if (
+            dbos._listening_queues is not None
+            and queue.name not in dbos._listening_queues
+        ):
+            raise DBOSException(f"This process does not listen to queue {queue.name}")
+        dbos._queue_wake_event(queue.name).set()
 
     @classmethod
     def list_queues(
