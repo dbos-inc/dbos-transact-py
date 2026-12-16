@@ -1,6 +1,9 @@
+import asyncio
 import logging
+import socket
 import sqlite3
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -8,14 +11,18 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import event
-from sqlalchemy.exc import DBAPIError, InvalidRequestError
+from sqlalchemy.exc import DBAPIError, InvalidRequestError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
+from dbos import DBOS
 from dbos._logger import dbos_logger
+from dbos._pg_driver import create_async_postgres_engine, create_postgres_engine
 from dbos._serialization import DefaultSerializer
 from dbos._sys_db import OperationResultInternal, SystemDatabase, db_retry
 from dbos._utils import retriable_postgres_exception
+from tests.conftest import driver_operational_error, retry_until_success
 
 _POOL_EXHAUSTED = "Database connection pool exhausted:"
 _CONNECTION_FAILED = "Database connection failed:"
@@ -325,3 +332,87 @@ def test_get_queue_does_not_retry_in_a_callers_transaction(tmp_path: Path) -> No
             with pytest.raises(DBAPIError):
                 database.get_queue("queue", conn=c)
             event.remove(database.engine, "before_cursor_execute", drop)
+
+
+def _unresolvable(*args: Any, **kwargs: Any) -> Any:
+    raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_host_name_lookup_failure_is_retriable(
+    asynchronous: bool, skip_with_pg8000: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """psycopg resolves the host itself, failing with no SQLSTATE and no "connection failed"."""
+    monkeypatch.setattr(socket, "getaddrinfo", _unresolvable)
+    url = "postgresql+psycopg://u:p@db.example:5432/d"
+    with pytest.raises(OperationalError) as raised:
+        if asynchronous:
+            async_engine = create_async_postgres_engine(url)
+
+            async def connect() -> None:
+                try:
+                    async with async_engine.connect():
+                        pass
+                finally:
+                    await async_engine.dispose()
+
+            asyncio.run(connect())
+        else:
+            engine = create_postgres_engine(sa.make_url(url))
+            try:
+                engine.connect()
+            finally:
+                engine.dispose()
+    assert raised.value.statement is None
+    assert retriable_postgres_exception(raised.value)
+
+
+def test_client_errors_during_a_statement_are_retriable_only_if_disconnected() -> None:
+    orig = driver_operational_error("the connection is closed")
+    assert not retriable_postgres_exception(OperationalError("SELECT 1", {}, orig))
+    lost = OperationalError("SELECT 1", {}, orig, connection_invalidated=True)
+    assert retriable_postgres_exception(lost)
+
+
+def test_workflow_survives_host_name_lookup_failure(
+    dbos: DBOS, skip_with_sqlite: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A system database host that briefly stops resolving pauses a workflow rather than stranding it."""
+    host = dbos._sys_db.engine.url.host
+    lookup = socket.getaddrinfo
+    workflow_thread: list[threading.Thread] = []
+    outage_until = [0.0]
+    failures = [0]
+
+    def flaky(name: Any, *args: Any, **kwargs: Any) -> Any:
+        # Every thread's lookup fails until the workflow's own has, so no other thread refills the pool first.
+        if name == host and time.monotonic() < outage_until[0]:
+            if threading.current_thread() in workflow_thread:
+                failures[0] += 1
+                outage_until[0] = 0.0
+            _unresolvable()
+        return lookup(name, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", flaky)
+
+    @DBOS.step()
+    def step(i: int) -> int:
+        if i == 1:
+            workflow_thread.append(threading.current_thread())
+            # Bounded, so a workflow that never reconnects fails the assertion rather than hanging.
+            outage_until[0] = time.monotonic() + 10
+            dbos._sys_db.engine.dispose()
+        return i
+
+    @DBOS.workflow()
+    def workflow() -> list[int]:
+        return [step(i) for i in range(3)]
+
+    handle = DBOS.start_workflow(workflow)
+
+    def succeeded() -> None:
+        assert handle.get_status().status == "SUCCESS"
+
+    retry_until_success(succeeded, interval=0.5, max_attempts=30)
+    assert handle.get_result() == [0, 1, 2]
+    assert failures == [1]

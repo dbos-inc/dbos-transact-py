@@ -232,6 +232,9 @@ def retriable_postgres_exception(e: Exception) -> bool:
     # Only client-side failures go by class and text, as a server's message can quote program data.
     class_names = {c.__name__ for c in type(e.orig).__mro__}
     if "OperationalError" in class_names:
+        # Any client-side failure to connect, such as a host name that does not resolve yet
+        if not pgcode and e.statement is None:
+            return True
         # Failure to establish connection
         if "connection failed" in str(e.orig):
             return True
