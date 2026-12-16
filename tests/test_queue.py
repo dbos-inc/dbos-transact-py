@@ -1355,6 +1355,17 @@ def test_worker_concurrency_counts_claims_not_yet_running(
 
     monkeypatch.setattr(dbos._active_workflows_set, "count_for_queue", counting)
 
+    # The load a poll would read right after each registration.
+    loads: List[int] = []
+    real_add = dbos._active_workflows_set.add
+
+    def recording_add(*args: Any, **kwargs: Any) -> Any:
+        entry = real_add(*args, **kwargs)
+        loads.append(real_count("limited"))
+        return entry
+
+    monkeypatch.setattr(dbos._active_workflows_set, "add", recording_add)
+
     def wait_for_polls(n: int) -> None:
         while polls.acquire(blocking=False):
             pass
@@ -1398,6 +1409,7 @@ def test_worker_concurrency_counts_claims_not_yet_running(
         for handle in handles:
             handle.get_result()
         assert peak == 1
+        assert max(loads) == 1
         assert queue_entries_are_cleaned_up(dbos)
         assert real_count("limited") == 0
     finally:
@@ -1406,46 +1418,52 @@ def test_worker_concurrency_counts_claims_not_yet_running(
         DBOS.destroy(destroy_registry=True)
 
 
-def test_failed_handoff_releases_worker_slot(
+def test_failed_async_handoff_releases_worker_slot(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A claimed workflow that never reaches the thread pool gives its slot back."""
+    """A claimed workflow the event loop never gets gives its slot back."""
 
     @DBOS.workflow()
-    def workflow() -> str:
+    async def workflow() -> str:
         return "ran"
 
-    real_submit = dbos._executor.submit
+    event_loop = dbos._background_event_loop
+    real_submit = event_loop.submit_coroutine
     refused = threading.Event()
 
-    def refuse_once(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        if fn is _core._execute_dequeued_wthread and not refused.is_set():
+    def refuse_once(coro: Any) -> Any:
+        if coro.__name__ == "start_workflow_task" and not refused.is_set():
+            coro.close()
             refused.set()
-            raise RuntimeError("no thread for this one")
-        return real_submit(fn, *args, **kwargs)
+            raise RuntimeError("Event loop not started")
+        return real_submit(coro)
 
-    monkeypatch.setattr(dbos._executor, "submit", refuse_once)
+    monkeypatch.setattr(event_loop, "submit_coroutine", refuse_once)
 
     DBOS.register_queue("one_slot", worker_concurrency=1, polling_interval_sec=0.05)
     stranded = DBOS.enqueue_workflow("one_slot", workflow)
     assert refused.wait(30)
-    assert DBOS.enqueue_workflow("one_slot", workflow).get_result() == "ran"
+    handle: WorkflowHandle[Any] = DBOS.enqueue_workflow("one_slot", workflow)
+    assert handle.get_result() == "ran"
     assert stranded.get_status().status == WorkflowStatusString.PENDING.value
 
 
 @pytest.mark.parametrize("runs_before_submit_fails", [False, True])
-def test_workflow_run_after_failed_submit_holds_its_slot(
+def test_failed_submit_keeps_worker_slot(
     config: DBOSConfig,
     cleanup_test_databases: None,
     monkeypatch: pytest.MonkeyPatch,
     runs_before_submit_fails: bool,
 ) -> None:
     """ThreadPoolExecutor.submit queues its item before starting a thread for it, so if
-    no thread can start it raises, yet a live thread still runs the item."""
+    no thread can start it raises, yet a live thread still runs the item. The workflow
+    holds its slot throughout, whether it starts before or after submit raises."""
     DBOS.destroy(destroy_registry=True)
     config["max_executor_threads"] = 1
     dbos = DBOS(config=config)
-    free_pool, running, finish = (threading.Event() for _ in range(3))
+    free_pool, started, finish = (threading.Event() for _ in range(3))
+    lock = threading.Lock()
+    running, peak = 0, 0
 
     @DBOS.workflow()
     def blocker() -> None:
@@ -1453,8 +1471,14 @@ def test_workflow_run_after_failed_submit_holds_its_slot(
 
     @DBOS.workflow()
     def queued() -> None:
-        running.set()
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        started.set()
         finish.wait()
+        with lock:
+            running -= 1
 
     try:
         DBOS.launch()
@@ -1465,7 +1489,7 @@ def test_workflow_run_after_failed_submit_holds_its_slot(
         def no_new_thread() -> None:
             if runs_before_submit_fails:
                 free_pool.set()
-                assert running.wait(30)
+                assert started.wait(30)
             raise RuntimeError("can't start new thread")
 
         def submit(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1483,18 +1507,22 @@ def test_workflow_run_after_failed_submit_holds_its_slot(
         monkeypatch.setattr(executor, "submit", submit)
         DBOS.register_queue("one_slot", worker_concurrency=1, polling_interval_sec=0.01)
         first = DBOS.enqueue_workflow("one_slot", queued)
-        assert failed.wait(30)
-        free_pool.set()
-        assert running.wait(30)
-
         second = DBOS.enqueue_workflow("one_slot", queued)
+        assert failed.wait(30)
+
+        # Polls made while the first is queued, then while it runs, leave the second alone.
         time.sleep(0.5)
-        assert dbos._active_workflows_set.count_for_queue("one_slot") == 1
+        assert second.get_status().status == WorkflowStatusString.ENQUEUED.value
+        free_pool.set()
+        assert started.wait(30)
+        time.sleep(0.5)
         assert second.get_status().status == WorkflowStatusString.ENQUEUED.value
 
         finish.set()
         first.get_result()
         second.get_result()
+        assert peak == 1
+        assert dbos._active_workflows_set.count_for_queue("one_slot") == 0
     finally:
         free_pool.set()
         finish.set()

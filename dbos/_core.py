@@ -1422,15 +1422,8 @@ def _execute_dequeued_wthread(
     kwargs: dict[str, Any],
     otel_ctx: "Optional[OtelContext]",
     object_target: Optional[_ObjectTarget],
-    handoff: ActiveWorkflowEntry,
+    entry: ActiveWorkflowEntry,
 ) -> R:
-    # Its own entry: a submit that fails after queueing this run releases the handed-off one.
-    entry = dbos._active_workflows_set.add(
-        status["workflow_uuid"],
-        status.get("queue_name"),
-        status.get("queue_partition_key"),
-    )
-    handoff.release()
     try:
         # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
         if object_target is not None:
@@ -1668,23 +1661,20 @@ def execute_dequeued_workflow(
                     raise
                 return WorkflowHandlePolling(workflow_id, dbos, shard_key=ctx.shard_key)
             else:
-                # Onto the thread pool
-                try:
-                    future = dbos._executor.submit(
-                        cast(Callable[..., Any], _execute_dequeued_wthread),
-                        dbos,
-                        status,
-                        func,
-                        ctx,
-                        inputs["args"],
-                        inputs["kwargs"],
-                        _capture_otel_context(),
-                        object_target,
-                        entry,
-                    )
-                except BaseException:
-                    entry.release()
-                    raise
+                # Onto the thread pool. A submit that cannot start a thread raises with the workflow
+                # already queued for a live one, so the entry is kept until it runs.
+                future = dbos._executor.submit(
+                    cast(Callable[..., Any], _execute_dequeued_wthread),
+                    dbos,
+                    status,
+                    func,
+                    ctx,
+                    inputs["args"],
+                    inputs["kwargs"],
+                    _capture_otel_context(),
+                    object_target,
+                    entry,
+                )
                 # Covers a future cancelled before it ran.
                 future.add_done_callback(lambda _: entry.release())
                 return WorkflowHandleFuture(
