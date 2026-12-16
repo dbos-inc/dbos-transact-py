@@ -1809,9 +1809,8 @@ class SystemDatabase(ABC):
     ) -> bool:
         """Record a workflow's terminal outcome, reporting whether the write landed.
 
-        The write applies only to a PENDING row still owned by owner_xid, which
-        defaults to the calling execution's token; a caller outside the workflow's
-        context passes it explicitly or goes unchecked.
+        The write applies only to a row still owned by owner_xid, which defaults to
+        the calling execution's token; a caller outside the workflow's context must pass it.
 
         Returning False means the row was CANCELLED, dead-lettered, already
         terminal, handed to another execution (e.g. by a concurrent resume or
@@ -1819,6 +1818,7 @@ class SystemDatabase(ABC):
         """
         if owner_xid is None:
             owner_xid = current_owner_xid(workflow_id)
+        assert owner_xid is not None, f"No ownership token for workflow {workflow_id}"
         if not self._outcome_in_one_statement():
             return self._update_workflow_outcome_in_transaction(
                 workflow_id, status, output=output, error=error, owner_xid=owner_xid
@@ -1835,9 +1835,8 @@ class SystemDatabase(ABC):
             "new_status": status,
             "output": output,
             "error": error,
+            "owner": owner_xid,
         }
-        if owner_xid is not None:
-            values["owner"] = owner_xid
         wakes = self._wakes_result_waiters()
         if wakes:
             values["wake_key"] = result_suspend_key(workflow_id)
@@ -1872,12 +1871,11 @@ class SystemDatabase(ABC):
                     ]
                 )
                 .where(ws.c.workflow_uuid == param["wf_id"])
-                .where(ws.c.status == WorkflowStatusString.PENDING.value)
-            )
-            if owner_xid is not None:
-                update = update.where(
+                # A held token implies PENDING; a status predicate can lure the planner off the primary key.
+                .where(
                     ws.c.owner_xid == sa.bindparam("owner", type_=ws.c.owner_xid.type)
                 )
+            )
             updated = (
                 update.returning(ws.c.result_waiter_ids)
                 if wakes
@@ -1932,7 +1930,7 @@ class SystemDatabase(ABC):
             c.execution_options(isolation_level="AUTOCOMMIT")
             result = self._execute_prepared(
                 c,
-                "update_workflow_outcome" + ("" if owner_xid is None else "_owned"),
+                "update_workflow_outcome",
                 values,
                 build,
                 insert_columns=False,
@@ -1996,7 +1994,7 @@ class SystemDatabase(ABC):
         *,
         output: Optional[str],
         error: Optional[str],
-        owner_xid: Optional[str],
+        owner_xid: str,
     ) -> bool:
         """update_workflow_outcome as a transaction of two statements, for a backend
         that cannot run it as one."""
@@ -2015,15 +2013,9 @@ class SystemDatabase(ABC):
                     **self._archive_values(),
                 )
                 .where(*self._wf(self.tables.workflow_status, workflow_id))
-                .where(
-                    self.tables.workflow_status.c.status
-                    == WorkflowStatusString.PENDING.value
-                )
+                # As in update_workflow_outcome: the owner check alone implies PENDING.
+                .where(self.tables.workflow_status.c.owner_xid == owner_xid)
             )
-            if owner_xid is not None:
-                update = update.where(
-                    self.tables.workflow_status.c.owner_xid == owner_xid
-                )
             returning = self._waiter_returning()
             if returning:
                 rows = c.execute(update.returning(*returning)).fetchall()
