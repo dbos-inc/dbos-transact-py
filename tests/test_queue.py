@@ -6062,7 +6062,7 @@ def test_wakes_during_a_poll_cause_one_more(
 
 
 def test_wake_queue_requires_a_listening_process(
-    config: DBOSConfig, cleanup_test_databases: None
+    config: DBOSConfig, cleanup_test_databases: None, skip_with_sharding: None
 ) -> None:
     DBOS.destroy(destroy_registry=True)
     DBOS(config=config)
@@ -6076,3 +6076,12 @@ def test_wake_queue_requires_a_listening_process(
             DBOS.wake_queue(DBOS.register_queue("unheard"))
     finally:
         DBOS.destroy(destroy_registry=True)
+
+
+def test_wake_queue_refused_when_sharded(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dbos._sys_db, "sharded", True)
+    with pytest.raises(DBOSException, match="not supported on a sharded"):
+        DBOS.wake_queue(unpolled_queue("any"))
+    assert dbos._queue_wake_events.get("any") is None

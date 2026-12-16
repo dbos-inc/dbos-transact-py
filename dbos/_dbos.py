@@ -1768,12 +1768,17 @@ class DBOS:
         Returns immediately, without accessing the database. The poll respects all the
         queue's limits. Wakes made before it begins share one poll, and a wake made during
         a poll causes another. Only this process is woken, so it must listen to the queue.
+        Not supported on a sharded system database.
 
         :param queue: The queue to poll, from ``register_queue`` or ``retrieve_queue``.
         """
         dbos = _get_dbos_instance()
         if not dbos._launched:
             raise DBOSException("wake_queue called before DBOS is launched")
+        if dbos._sys_db.sharded:
+            raise DBOSException(
+                "wake_queue is not supported on a sharded system database"
+            )
         if (
             dbos._listening_queues is not None
             and queue.name not in dbos._listening_queues
