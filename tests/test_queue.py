@@ -87,6 +87,41 @@ def unpolled_queue(name: str, **kwargs: Any) -> Queue:
     )
 
 
+def result_within_30s(handle: WorkflowHandle[Any]) -> Any:
+    """get_result that fails, rather than hangs, if the workflow does not succeed in 30s."""
+
+    def succeeded() -> None:
+        assert handle.get_status().status == WorkflowStatusString.SUCCESS.value
+
+    retry_until_success(succeeded, interval=0.05, max_attempts=600)
+    return handle.get_result()
+
+
+def count_polls(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, queue_name: str
+) -> Callable[[int], None]:
+    """Counts polls of queue_name, as each reads the worker's load once.
+    Returns a function that waits for n polls begun after it is called."""
+    polls = threading.Semaphore(0)
+    real_count = dbos._active_workflows_set.count_for_queue
+
+    def counting(name: str) -> int:
+        count = real_count(name)
+        if name == queue_name:
+            polls.release()
+        return count
+
+    monkeypatch.setattr(dbos._active_workflows_set, "count_for_queue", counting)
+
+    def wait_for_polls(n: int) -> None:
+        while polls.acquire(blocking=False):
+            pass
+        for _ in range(n):
+            assert polls.acquire(timeout=30)
+
+    return wait_for_polls
+
+
 def test_simple_queue(dbos: DBOS) -> None:
     wf_counter: int = 0
     step_counter: int = 0
@@ -1343,17 +1378,8 @@ def test_worker_concurrency_counts_claims_not_yet_running(
 
     monkeypatch.setattr(_core, "_execute_dequeued_async", execute_late)
 
-    # Every poll reads this worker's load, so these reads count polls.
-    polls = threading.Semaphore(0)
     real_count = dbos._active_workflows_set.count_for_queue
-
-    def counting(queue_name: str) -> int:
-        count = real_count(queue_name)
-        if queue_name == "limited":
-            polls.release()
-        return count
-
-    monkeypatch.setattr(dbos._active_workflows_set, "count_for_queue", counting)
+    wait_for_polls = count_polls(dbos, monkeypatch, "limited")
 
     # The load a poll would read right after each registration.
     loads: List[int] = []
@@ -1365,12 +1391,6 @@ def test_worker_concurrency_counts_claims_not_yet_running(
         return entry
 
     monkeypatch.setattr(dbos._active_workflows_set, "add", recording_add)
-
-    def wait_for_polls(n: int) -> None:
-        while polls.acquire(blocking=False):
-            pass
-        for _ in range(n):
-            assert polls.acquire(timeout=30)
 
     def claimed() -> int:
         return len(
@@ -1407,11 +1427,16 @@ def test_worker_concurrency_counts_claims_not_yet_running(
         # Each slot is released in turn, so the queue drains one at a time.
         finish.set()
         for handle in handles:
-            handle.get_result()
+            result_within_30s(handle)
         assert peak == 1
         assert max(loads) == 1
         assert queue_entries_are_cleaned_up(dbos)
-        assert real_count("limited") == 0
+
+        # A result can be read before its execution releases the slot.
+        def drained() -> None:
+            assert real_count("limited") == 0
+
+        retry_until_success(drained, interval=0.05, max_attempts=200)
     finally:
         start.set()
         finish.set()
@@ -1444,7 +1469,7 @@ def test_failed_async_handoff_releases_worker_slot(
     stranded = DBOS.enqueue_workflow("one_slot", workflow)
     assert refused.wait(30)
     handle: WorkflowHandle[Any] = DBOS.enqueue_workflow("one_slot", workflow)
-    assert handle.get_result() == "ran"
+    assert result_within_30s(handle) == "ran"
     assert stranded.get_status().status == WorkflowStatusString.PENDING.value
 
 
@@ -1505,24 +1530,30 @@ def test_failed_submit_keeps_worker_slot(
         # Occupy the only pool thread.
         DBOS.start_workflow(blocker)
         monkeypatch.setattr(executor, "submit", submit)
+        wait_for_polls = count_polls(dbos, monkeypatch, "one_slot")
         DBOS.register_queue("one_slot", worker_concurrency=1, polling_interval_sec=0.01)
         first = DBOS.enqueue_workflow("one_slot", queued)
         second = DBOS.enqueue_workflow("one_slot", queued)
         assert failed.wait(30)
 
         # Polls made while the first is queued, then while it runs, leave the second alone.
-        time.sleep(0.5)
+        wait_for_polls(3)
         assert second.get_status().status == WorkflowStatusString.ENQUEUED.value
         free_pool.set()
         assert started.wait(30)
-        time.sleep(0.5)
+        wait_for_polls(3)
         assert second.get_status().status == WorkflowStatusString.ENQUEUED.value
 
         finish.set()
-        first.get_result()
-        second.get_result()
+        result_within_30s(first)
+        result_within_30s(second)
         assert peak == 1
-        assert dbos._active_workflows_set.count_for_queue("one_slot") == 0
+
+        # A result can be read before its execution releases the slot.
+        def drained() -> None:
+            assert dbos._active_workflows_set.count_for_queue("one_slot") == 0
+
+        retry_until_success(drained, interval=0.05, max_attempts=200)
     finally:
         free_pool.set()
         finish.set()
@@ -6009,11 +6040,11 @@ def test_wake_queue(dbos: DBOS, skip_with_sharding: None) -> None:
         handle = DBOS.enqueue_workflow("sleepy", queued, x)
         assert handle.get_status().status == WorkflowStatusString.ENQUEUED.value
         DBOS.wake_queue(queue)
-        assert handle.get_result() == x
+        assert result_within_30s(handle) == x
 
     # From a workflow, a wake is not a step.
     parent = DBOS.start_workflow(waker, 7)
-    assert parent.get_result() == 7
+    assert result_within_30s(parent) == 7
     steps = DBOS.list_workflow_steps(parent.workflow_id)
     assert [step["function_name"] for step in steps] == [
         queued.__qualname__,
@@ -6033,6 +6064,17 @@ def test_wakes_during_a_poll_cause_one_more(
     def queued() -> str:
         return "ran"
 
+    class RecordingEvent(threading.Event):
+        """Records whether it was already set as each wait began."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.set_at_wait: List[bool] = []
+
+        def wait(self, timeout: Optional[float] = None) -> bool:
+            self.set_at_wait.append(self.is_set())
+            return super().wait(timeout)
+
     polls = 0
     polled, resume = threading.Event(), threading.Event()
     real_poll = dbos._sys_db.poll_queue
@@ -6049,15 +6091,26 @@ def test_wakes_during_a_poll_cause_one_more(
         return result
 
     monkeypatch.setattr(dbos._sys_db, "poll_queue", slow_poll)
+    # The worker started for the queue takes this event.
+    wake_event = RecordingEvent()
+    dbos._queue_wake_events["sleepy"] = wake_event
     sleepy = DBOS.register_queue("sleepy", polling_interval_sec=3600)
     DBOS.wake_queue(sleepy)
-    assert polled.wait(30)
-    handle = DBOS.enqueue_workflow("sleepy", queued)
-    for _ in range(10):
-        DBOS.wake_queue(sleepy)
-    resume.set()
-    assert handle.get_result() == "ran"
-    time.sleep(0.5)
+    try:
+        assert polled.wait(30)
+        handle = DBOS.enqueue_workflow("sleepy", queued)
+        for _ in range(10):
+            DBOS.wake_queue(sleepy)
+    finally:
+        resume.set()
+    assert result_within_30s(handle) == "ran"
+
+    # After the second poll the worker waits again, with no wake left to end that wait.
+    def waiting_again() -> None:
+        assert len(wake_event.set_at_wait) >= 3
+
+    retry_until_success(waiting_again, interval=0.05, max_attempts=200)
+    assert wake_event.set_at_wait[1:] == [True, False]
     assert polls == 2
 
 
@@ -6085,3 +6138,33 @@ def test_wake_queue_refused_when_sharded(
     with pytest.raises(DBOSException, match="not supported on a sharded"):
         DBOS.wake_queue(unpolled_queue("any"))
     assert dbos._queue_wake_events.get("any") is None
+
+
+def test_destroy_wakes_queue_workers_without_the_queue_manager(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+
+    def sleepy_worker() -> threading.Thread:
+        return next(t for t in threading.enumerate() if t.name == "queue-worker-sleepy")
+
+    worker = retry_until_success(sleepy_worker, interval=0.05, max_attempts=200)
+
+    # The queue manager stuck listing queues, as in a database outage.
+    listing, unstick = threading.Event(), threading.Event()
+
+    def stuck_list_queues(*args: Any, **kwargs: Any) -> List[Queue]:
+        listing.set()
+        unstick.wait(30)
+        return []
+
+    monkeypatch.setattr(dbos._sys_db, "list_queues", stuck_list_queues)
+    assert listing.wait(30)
+    destroyer = threading.Thread(target=DBOS.destroy)
+    destroyer.start()
+    try:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+    finally:
+        unstick.set()
+        destroyer.join(timeout=30)

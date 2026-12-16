@@ -1478,6 +1478,9 @@ class DBOS:
         self._initialized = False
         for event in self.background_thread_stop_events:
             event.set()
+        # Queue workers wait on their wake events, so end those waits too; copied, as queue_thread may add one.
+        for event in list(self._queue_wake_events.values()):
+            event.set()
         if workflow_completion_timeout_sec > 0:
             deadline = time.time() + workflow_completion_timeout_sec
             while time.time() < deadline:

@@ -981,9 +981,6 @@ def queue_thread(stop_event: threading.Event, dbos: "DBOS") -> None:
 
     # Join all queue worker threads
     dbos.logger.info("Stopping queue manager, joining all worker threads...")
-    # Workers wait on their wake event, so end those waits too.
-    for queue_name in queue_threads:
-        dbos._queue_wake_event(queue_name).set()
     for queue_name, thread in queue_threads.items():
         if thread.is_alive():
             thread.join(timeout=10.0)  # Give each thread 10 seconds to finish

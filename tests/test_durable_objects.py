@@ -338,7 +338,12 @@ def test_object_under_construction_holds_one_worker_slot(dbos: DBOS) -> None:
     finally:
         release.set()
     assert [handle.get_result() for handle in handles] == ["a", "b"]
-    assert dbos._active_workflows_set.count_for_queue("slot_counted") == 0
+
+    # A result can be read before its execution releases the slot.
+    def drained() -> None:
+        assert dbos._active_workflows_set.count_for_queue("slot_counted") == 0
+
+    retry_until_success(drained, interval=0.05, max_attempts=200)
 
 
 @pytest.mark.asyncio
