@@ -1433,6 +1433,74 @@ def test_failed_handoff_releases_worker_slot(
     assert stranded.get_status().status == WorkflowStatusString.PENDING.value
 
 
+@pytest.mark.parametrize("runs_before_submit_fails", [False, True])
+def test_workflow_run_after_failed_submit_holds_its_slot(
+    config: DBOSConfig,
+    cleanup_test_databases: None,
+    monkeypatch: pytest.MonkeyPatch,
+    runs_before_submit_fails: bool,
+) -> None:
+    """ThreadPoolExecutor.submit queues its item before starting a thread for it, so if
+    no thread can start it raises, yet a live thread still runs the item."""
+    DBOS.destroy(destroy_registry=True)
+    config["max_executor_threads"] = 1
+    dbos = DBOS(config=config)
+    free_pool, running, finish = (threading.Event() for _ in range(3))
+
+    @DBOS.workflow()
+    def blocker() -> None:
+        free_pool.wait()
+
+    @DBOS.workflow()
+    def queued() -> None:
+        running.set()
+        finish.wait()
+
+    try:
+        DBOS.launch()
+        executor = dbos._executor
+        real_submit = executor.submit
+        failed = threading.Event()
+
+        def no_new_thread() -> None:
+            if runs_before_submit_fails:
+                free_pool.set()
+                assert running.wait(30)
+            raise RuntimeError("can't start new thread")
+
+        def submit(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            if fn is not _core._execute_dequeued_wthread or failed.is_set():
+                return real_submit(fn, *args, **kwargs)
+            with monkeypatch.context() as m:
+                m.setattr(executor, "_adjust_thread_count", no_new_thread)
+                try:
+                    return real_submit(fn, *args, **kwargs)
+                finally:
+                    failed.set()
+
+        # Occupy the only pool thread.
+        DBOS.start_workflow(blocker)
+        monkeypatch.setattr(executor, "submit", submit)
+        DBOS.register_queue("one_slot", worker_concurrency=1, polling_interval_sec=0.01)
+        first = DBOS.enqueue_workflow("one_slot", queued)
+        assert failed.wait(30)
+        free_pool.set()
+        assert running.wait(30)
+
+        second = DBOS.enqueue_workflow("one_slot", queued)
+        time.sleep(0.5)
+        assert dbos._active_workflows_set.count_for_queue("one_slot") == 1
+        assert second.get_status().status == WorkflowStatusString.ENQUEUED.value
+
+        finish.set()
+        first.get_result()
+        second.get_result()
+    finally:
+        free_pool.set()
+        finish.set()
+        DBOS.destroy(destroy_registry=True)
+
+
 # Declare a workflow globally (we need it to be registered across process under a known name)
 # Counting, not a flag: several dequeued workflows start at once, and an Event would
 # collapse their starts into one, leaving the waiter below short.

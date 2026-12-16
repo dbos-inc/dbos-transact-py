@@ -751,7 +751,7 @@ def queue_worker_thread(
         wake_event.clear()
 
         # This worker's load for the whole poll: running workflows, snapshotted at first
-        # use, plus every claim since, which dispatch registers asynchronously.
+        # use, plus every claim since.
         running: Optional[int] = None
         polled = 0
 

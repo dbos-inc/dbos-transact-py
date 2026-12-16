@@ -1422,15 +1422,25 @@ def _execute_dequeued_wthread(
     kwargs: dict[str, Any],
     otel_ctx: "Optional[OtelContext]",
     object_target: Optional[_ObjectTarget],
-    entry: ActiveWorkflowEntry,
+    handoff: ActiveWorkflowEntry,
 ) -> R:
-    # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
-    if object_target is not None:
-        assert ctx.owner_xid is not None
-        args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
-    return _execute_workflow_wthread(
-        dbos, status, func, ctx, args, kwargs, otel_ctx, entry=entry
+    # Its own entry: a submit that fails after queueing this run releases the handed-off one.
+    entry = dbos._active_workflows_set.add(
+        status["workflow_uuid"],
+        status.get("queue_name"),
+        status.get("queue_partition_key"),
     )
+    handoff.release()
+    try:
+        # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
+        if object_target is not None:
+            assert ctx.owner_xid is not None
+            args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
+        return _execute_workflow_wthread(
+            dbos, status, func, ctx, args, kwargs, otel_ctx, entry=entry
+        )
+    finally:
+        entry.release()
 
 
 async def _execute_dequeued_async(
