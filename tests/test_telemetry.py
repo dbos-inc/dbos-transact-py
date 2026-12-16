@@ -11,6 +11,7 @@ from typing import Callable, List, Optional
 import pytest
 import sqlalchemy as sa
 from inline_snapshot import snapshot
+from opentelemetry import _logs
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry._logs import get_logger_provider
@@ -19,6 +20,11 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
 from opentelemetry.trace.span import format_trace_id
+
+try:
+    import opentelemetry.logs._internal as otel_logs_internal  # type: ignore
+except ModuleNotFoundError:
+    import opentelemetry._logs._internal as otel_logs_internal
 
 import dbos._logger
 from dbos import (
@@ -1132,6 +1138,59 @@ def test_add_otlp_to_all_loggers_skips_otel_guard_loggers(
         app_logger.propagate = True
 
     assert handler not in logging.root.handlers
+
+
+def test_otlp_logging_with_third_party_proxy_logger_provider(
+    config: DBOSConfig,
+    setup_in_memory_otlp_collector: TestOtelType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Third-party LoggerProvider wrappers named ProxyLoggerProvider (e.g. Logfire)
+    must not be mistaken for OpenTelemetry's unconfigured ProxyLoggerProvider."""
+    _, log_processor, log_exporter = setup_in_memory_otlp_collector
+
+    class ProxyLoggerProvider:
+        get_logger = get_logger_provider().get_logger
+
+    DBOS.destroy(destroy_registry=True)
+    config["enable_otlp"] = True
+    monkeypatch.setattr(_logs, "get_logger_provider", ProxyLoggerProvider)
+    try:
+        DBOS(config=config)
+        log_processor.force_flush(timeout_millis=5000)
+        log_exporter.clear()
+
+        DBOS.logger.info("third-party proxy provider log")
+        log_processor.force_flush(timeout_millis=5000)
+        bodies = [entry.log_record.body for entry in log_exporter.get_finished_logs()]
+        assert bodies.count("third-party proxy provider log") == 1
+    finally:
+        DBOS.destroy(destroy_registry=True)
+
+    # Configured OTLP endpoints must not crash or replace a wrapper without SDK processor hooks.
+    config["otlp_logs_endpoints"] = ["http://localhost:4318/v1/logs"]
+    try:
+        DBOS(config=config)
+        log_processor.force_flush(timeout_millis=5000)
+        log_exporter.clear()
+
+        DBOS.logger.info("third-party proxy provider with endpoint")
+        log_processor.force_flush(timeout_millis=5000)
+        bodies = [entry.log_record.body for entry in log_exporter.get_finished_logs()]
+        assert bodies.count("third-party proxy provider with endpoint") == 1
+    finally:
+        DBOS.destroy(destroy_registry=True)
+
+    # OpenTelemetry's own unconfigured ProxyLoggerProvider is still skipped.
+    config.pop("otlp_logs_endpoints", None)
+    monkeypatch.setattr(
+        _logs, "get_logger_provider", otel_logs_internal.ProxyLoggerProvider
+    )
+    try:
+        DBOS(config=config)
+        assert not any(isinstance(h, LoggingHandler) for h in dbos_logger.handlers)
+    finally:
+        DBOS.destroy(destroy_registry=True)
 
 
 @pytest.mark.parametrize("is_async", [False, True])
