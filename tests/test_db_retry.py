@@ -3,6 +3,7 @@ import logging
 import socket
 import sqlite3
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -381,16 +382,15 @@ def test_workflow_survives_host_name_lookup_failure(
     host = dbos._sys_db.engine.url.host
     lookup = socket.getaddrinfo
     workflow_thread: list[threading.Thread] = []
+    outage_until = [0.0]
     failures = [0]
 
     def flaky(name: Any, *args: Any, **kwargs: Any) -> Any:
-        # Only the workflow's own lookup fails, so its retry is what is tested.
-        if (
-            name == host
-            and threading.current_thread() in workflow_thread
-            and failures[0] < 1
-        ):
-            failures[0] += 1
+        # Every thread's lookup fails until the workflow's own has, so no other thread refills the pool first.
+        if name == host and time.monotonic() < outage_until[0]:
+            if threading.current_thread() in workflow_thread:
+                failures[0] += 1
+                outage_until[0] = 0.0
             _unresolvable()
         return lookup(name, *args, **kwargs)
 
@@ -400,6 +400,8 @@ def test_workflow_survives_host_name_lookup_failure(
     def step(i: int) -> int:
         if i == 1:
             workflow_thread.append(threading.current_thread())
+            # Bounded, so a workflow that never reconnects fails the assertion rather than hanging.
+            outage_until[0] = time.monotonic() + 10
             dbos._sys_db.engine.dispose()
         return i
 
