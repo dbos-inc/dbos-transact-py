@@ -10,7 +10,6 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator
 
-import psycopg
 import pytest
 import sqlalchemy as sa
 from sqlalchemy import event
@@ -23,7 +22,7 @@ from dbos._pg_driver import create_async_postgres_engine, create_postgres_engine
 from dbos._serialization import DefaultSerializer
 from dbos._sys_db import OperationResultInternal, SystemDatabase, db_retry
 from dbos._utils import retriable_postgres_exception
-from tests.conftest import retry_until_success
+from tests.conftest import driver_operational_error, retry_until_success
 
 _POOL_EXHAUSTED = "Database connection pool exhausted:"
 _CONNECTION_FAILED = "Database connection failed:"
@@ -341,7 +340,7 @@ def _unresolvable(*args: Any, **kwargs: Any) -> Any:
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_host_name_lookup_failure_is_retriable(
-    asynchronous: bool, monkeypatch: pytest.MonkeyPatch
+    asynchronous: bool, skip_with_pg8000: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """psycopg resolves the host itself, failing with no SQLSTATE and no "connection failed"."""
     monkeypatch.setattr(socket, "getaddrinfo", _unresolvable)
@@ -369,7 +368,7 @@ def test_host_name_lookup_failure_is_retriable(
 
 
 def test_client_errors_during_a_statement_are_retriable_only_if_disconnected() -> None:
-    orig = psycopg.OperationalError("the connection is closed")
+    orig = driver_operational_error("the connection is closed")
     assert not retriable_postgres_exception(OperationalError("SELECT 1", {}, orig))
     lost = OperationalError("SELECT 1", {}, orig, connection_invalidated=True)
     assert retriable_postgres_exception(lost)
