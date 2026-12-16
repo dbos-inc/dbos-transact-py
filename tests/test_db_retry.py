@@ -16,6 +16,7 @@ from dbos._logger import dbos_logger
 from dbos._serialization import DefaultSerializer
 from dbos._sys_db import OperationResultInternal, SystemDatabase, db_retry
 from dbos._utils import retriable_postgres_exception
+from tests.conftest import driver_operational_error
 
 _POOL_EXHAUSTED = "Database connection pool exhausted:"
 _CONNECTION_FAILED = "Database connection failed:"
@@ -325,3 +326,25 @@ def test_get_queue_does_not_retry_in_a_callers_transaction(tmp_path: Path) -> No
             with pytest.raises(DBAPIError):
                 database.get_queue("queue", conn=c)
             event.remove(database.engine, "before_cursor_execute", drop)
+
+
+def test_unresolved_host_is_retriable() -> None:
+    """A host name that briefly stops resolving is a connection failure, so the operation
+    waits for the database instead of failing the workflow thread."""
+    orig = driver_operational_error(
+        "failed to resolve host 'postgres': [Errno -2] Name or service not known"
+    )
+    assert retriable_postgres_exception(DBAPIError("SELECT 1", {}, orig))
+
+    calls = 0
+
+    @db_retry(initial_backoff=0, max_backoff=0)
+    def query() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DBAPIError("SELECT 1", {}, orig)
+        return "ok"
+
+    assert query() == "ok"
+    assert calls == 2
