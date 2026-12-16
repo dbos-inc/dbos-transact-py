@@ -4133,7 +4133,12 @@ class SystemDatabase(ABC):
 
         if owner_xid is None:
             owner_xid = current_owner_xid(result["workflow_uuid"])
-        if owner_xid is not None:
+        assert (
+            owner_xid is not None
+        ), f"Workflow {result['workflow_uuid']} is writing a step outside its own execution"
+        # SQLite and routers take plain statements, so they check ownership separately.
+        fused = self._fused_step_writes()
+        if not fused:
             self._check_owner_txn(conn, result["workflow_uuid"], owner_xid)
 
         values: Dict[str, Any] = {
@@ -4173,9 +4178,22 @@ class SystemDatabase(ABC):
         # Record the outcome. A row already there with another completion time is this
         # execution's own doing (a retry carries the same time), so it is nondeterminism, not a duplicate.
         try:
-            rows = self._execute_prepared(
-                conn, "record_operation_result", values, build
-            ).fetchall()
+            if fused:
+                columns = list(values)
+                key_columns = list(self._wf_values(result["workflow_uuid"]))
+                rows = self._execute_prepared(
+                    conn,
+                    "record_operation_result_fenced",
+                    {**values, "owner": owner_xid},
+                    lambda: self._fenced_step_insert(columns, key_columns),
+                    insert_columns=False,
+                ).fetchall()
+                if len(rows) == 0:
+                    raise DBOSWorkflowConflictIDError(result["workflow_uuid"])
+            else:
+                rows = self._execute_prepared(
+                    conn, "record_operation_result", values, build
+                ).fetchall()
             if len(rows) > 0:
                 existing_completed_at = rows[0][0]
                 if (
@@ -4192,6 +4210,39 @@ class SystemDatabase(ABC):
                     result["workflow_uuid"], result["function_id"]
                 )
             raise
+
+    def _fused_step_writes(self) -> bool:
+        """Whether a step write checks ownership in its own statement; SQLite and routers take plain statements."""
+        return not self._is_sqlite and not self.sharded
+
+    def _fenced_step_insert(
+        self, columns: Sequence[str], key_columns: Sequence[str]
+    ) -> Any:
+        """An INSERT ... SELECT of a step row gated on a locking read of the owner, held until the write commits."""
+        ws, oo = self.tables.workflow_status, self.tables.operation_outputs
+        # One object per name, so each parameter appears once in the statement's binds.
+        params = {c: sa.bindparam(c, type_=oo.c[c].type) for c in columns}
+        source = (
+            sa.select(
+                *[params[c].label(c) for c in columns],
+                self._now_ms_sql().label("retention_timestamp"),
+            )
+            .where(
+                *[ws.c[c] == params[c] for c in key_columns],
+                ws.c.workflow_uuid == params["workflow_uuid"],
+                ws.c.owner_xid == sa.bindparam("owner", type_=ws.c.owner_xid.type),
+            )
+            .with_for_update(key_share=True)
+        )
+        return (
+            self.dialect.insert(oo)
+            .from_select([*columns, "retention_timestamp"], source)
+            .on_conflict_do_update(
+                index_elements=self._key_conflict("workflow_uuid", "function_id"),
+                set_={"completed_at_epoch_ms": oo.c.completed_at_epoch_ms},
+            )
+            .returning(oo.c.completed_at_epoch_ms)
+        )
 
     @db_retry()
     def get_workflow_owner(self, workflow_id: str) -> Optional[str]:
@@ -4225,7 +4276,7 @@ class SystemDatabase(ABC):
         def record_operation_result_retry() -> None:
             with (
                 self._own_key(result["workflow_uuid"], key=owner_key),
-                self.engine.begin() as c,
+                self._step_write_connection() as c,
             ):
                 self._record_operation_result_txn(
                     result,
@@ -4499,7 +4550,10 @@ class SystemDatabase(ABC):
         *,
         owner_key: Optional[str] = None,
     ) -> Optional[RecordedResult]:
-        with self._own_key(workflow_id, key=owner_key), self.engine.begin() as c:
+        with (
+            self._own_key(workflow_id, key=owner_key),
+            self._single_statement_connection() as c,
+        ):
             return self._check_operation_execution_txn(
                 workflow_id, function_id, function_name, c
             )
@@ -7233,6 +7287,16 @@ class SystemDatabase(ABC):
             raise
 
     @contextmanager
+    def _step_write_connection(self) -> Generator[sa.Connection, None, None]:
+        """A lone step write's connection: autocommit when it is one fenced statement, else a transaction."""
+        if self._fused_step_writes():
+            with self._single_statement_connection() as c:
+                yield c
+            return
+        with self.engine.begin() as c:
+            yield c
+
+    @contextmanager
     def _single_statement_connection(self) -> Generator[sa.Connection, None, None]:
         """A connection for one statement, which is atomic alone: autocommit saves the BEGIN
         and COMMIT round trips. SQLite keeps its transaction."""
@@ -7393,7 +7457,9 @@ class SystemDatabase(ABC):
             )
             # After the insert, in the order the workflow-level writes lock, so they cannot deadlock.
             if step is not None:
-                self._record_operation_result_txn(step, completed_at, conn=conn)
+                self._record_operation_result_txn(
+                    step, completed_at, conn=conn, owner_xid=owner_xid
+                )
             elif owner_xid is not None:
                 self._check_owner_txn(conn, workflow_uuid, owner_xid)
             return

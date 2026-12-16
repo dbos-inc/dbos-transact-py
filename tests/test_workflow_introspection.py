@@ -1676,8 +1676,22 @@ def _completed_workflow_id(dbos: DBOS) -> str:
     return handle.workflow_id
 
 
-def test_step_conflict_over_child_workflow_row(dbos: DBOS) -> None:
+def _owned_workflow_id(dbos: DBOS) -> Tuple[str, str]:
+    """A finished workflow handed a fresh ownership token, so test code can write its steps as that owner."""
     workflow_id = _completed_workflow_id(dbos)
+    token = str(uuid.uuid4())
+    ws = SystemSchema.workflow_status
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(ws)
+            .where(ws.c.workflow_uuid == workflow_id)
+            .values(status="PENDING", owner_xid=token)
+        )
+    return workflow_id, token
+
+
+def test_step_conflict_over_child_workflow_row(dbos: DBOS) -> None:
+    workflow_id, token = _owned_workflow_id(dbos)
 
     dbos._sys_db.record_operation_result(
         {
@@ -1689,7 +1703,8 @@ def test_step_conflict_over_child_workflow_row(dbos: DBOS) -> None:
             "serialization": None,
             "started_at_epoch_ms": int(time.time() * 1000),
             "child_workflow_id": str(uuid.uuid4()),
-        }
+        },
+        owner_xid=token,
     )
 
     result: OperationResultInternal = {
@@ -1705,22 +1720,14 @@ def test_step_conflict_over_child_workflow_row(dbos: DBOS) -> None:
     with pytest.raises(DBOSStepNondeterminismError):
         # Explicit far-future completion time so it can't equal the child row's same-millisecond completed_at.
         dbos._sys_db.record_operation_result(
-            result, completed_at_epoch_ms=int(time.time() * 1000) + 3_600_000
+            result,
+            completed_at_epoch_ms=int(time.time() * 1000) + 3_600_000,
+            owner_xid=token,
         )
 
     # A stream write recorded at the same step detects the conflict too, and keeps no value.
-    token = str(uuid.uuid4())
-    ws, oo, streams = (
-        SystemSchema.workflow_status,
-        SystemSchema.operation_outputs,
-        SystemSchema.streams,
-    )
+    oo, streams = SystemSchema.operation_outputs, SystemSchema.streams
     with dbos._sys_db.engine.begin() as c:
-        c.execute(
-            sa.update(ws)
-            .where(ws.c.workflow_uuid == workflow_id)
-            .values(status="PENDING", owner_xid=token)
-        )
         # A past completion time, so the write's own timestamp can never match it.
         c.execute(
             sa.update(oo)
@@ -1752,7 +1759,7 @@ def test_step_conflict_over_row_without_completion(
     dbos: DBOS, skip_with_sharding: None
 ) -> None:
     """No current write path leaves one NULL, so the row is built by hand."""
-    workflow_id = _completed_workflow_id(dbos)
+    workflow_id, token = _owned_workflow_id(dbos)
 
     with dbos._sys_db.engine.begin() as c:
         c.execute(
@@ -1775,7 +1782,7 @@ def test_step_conflict_over_row_without_completion(
         "child_workflow_id": None,
     }
     with pytest.raises(DBOSStepNondeterminismError):
-        dbos._sys_db.record_operation_result(result)
+        dbos._sys_db.record_operation_result(result, owner_xid=token)
 
 
 def test_list_workflows_by_parent(dbos: DBOS) -> None:
