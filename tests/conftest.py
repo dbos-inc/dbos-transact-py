@@ -47,6 +47,11 @@ from dbos import (
     _workflow_commands,
     run_dbos_database_migrations,
 )
+from dbos._context import (
+    DBOSContext,
+    _set_local_dbos_context,
+    get_local_dbos_context,
+)
 from dbos._core import execute_dequeued_workflow
 from dbos._pg_driver import create_postgres_engine
 from dbos._schemas.system_database import SystemSchema
@@ -544,6 +549,27 @@ def keep_datasource_checkpoints() -> Iterator[None]:
         ),
     ):
         yield
+
+
+@contextlib.contextmanager
+def writing_as_owner(sys_db: SystemDatabase, workflow_id: str) -> Iterator[str]:
+    """Run the block as an execution owning workflow_id, under a fresh token, so test code can write its steps."""
+    token = str(uuid.uuid4())
+    with sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(SystemSchema.workflow_status)
+            .values(owner_xid=token)
+            .where(SystemSchema.workflow_status.c.workflow_uuid == workflow_id)
+        )
+    ctx = DBOSContext()
+    ctx.workflow_id = workflow_id
+    ctx.owner_xid = token
+    prev = get_local_dbos_context()
+    _set_local_dbos_context(ctx)
+    try:
+        yield token
+    finally:
+        _set_local_dbos_context(prev)
 
 
 def set_workflow_status(sys_db: SystemDatabase, workflow_id: str, status: str) -> None:
