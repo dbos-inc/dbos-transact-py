@@ -235,6 +235,10 @@ def retriable_postgres_exception(e: Exception) -> bool:
         # Failure to establish connection
         if "connection failed" in str(e.orig):
             return True
+        # The host name did not resolve, as when the database's container or pod is being
+        # recreated. The address comes back, so this waits for it like any connection failure.
+        if "failed to resolve host" in str(e.orig):
+            return True
         # Error within database transaction
         if "server closed the connection unexpectedly" in str(e.orig):
             return True
