@@ -4277,7 +4277,9 @@ def test_zero_timeout_recv_replays_earlier_layout(dbos: DBOS) -> None:
             "error": None,
             "serialization": DBOSPortableJSON.name(),
             "child_workflow_id": None,
-        }
+        },
+        # Written as the running execution, which still owns the workflow.
+        owner_xid=dbos._sys_db.get_workflow_owner(wfid),
     )
     DBOS.send(wfid, "hello", "data")
     DBOS.send(wfid, None, "go")
