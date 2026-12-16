@@ -33,6 +33,7 @@ from dbos import (
     SetWorkflowID,
     SetWorkflowTimeout,
     WorkflowHandle,
+    _core,
 )
 from dbos._context import assert_current_dbos_context, get_workflow_start_options
 from dbos._core import prepare_enqueued_workflow
@@ -1283,6 +1284,150 @@ def test_one_at_a_time_with_worker_concurrency(dbos: DBOS) -> None:
     assert flag
     assert wf_counter == 1, f"wf_counter={wf_counter}"
     assert queue_entries_are_cleaned_up(dbos)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_worker_concurrency_counts_claims_not_yet_running(
+    config: DBOSConfig,
+    cleanup_test_databases: None,
+    monkeypatch: pytest.MonkeyPatch,
+    is_async: bool,
+) -> None:
+    """A claimed workflow holds its worker slot before a thread or the event loop gets
+    to it, so later polls cannot claim past worker_concurrency."""
+    DBOS.destroy(destroy_registry=True)
+    config["max_executor_threads"] = 2
+    dbos = DBOS(config=config)
+
+    start, finish = threading.Event(), threading.Event()
+    lock = threading.Lock()
+    running, peak = 0, 0
+
+    def enter() -> None:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+
+    def leave() -> None:
+        nonlocal running
+        with lock:
+            running -= 1
+
+    @DBOS.workflow()
+    def blocker() -> None:
+        start.wait()
+
+    @DBOS.workflow()
+    def sync_wf() -> None:
+        enter()
+        finish.wait()
+        leave()
+
+    @DBOS.workflow()
+    async def async_wf() -> None:
+        enter()
+        while not finish.is_set():
+            await asyncio.sleep(0.01)
+        leave()
+
+    real_execute = _core._execute_dequeued_async
+
+    async def execute_late(*args: Any, **kwargs: Any) -> Any:
+        while not start.is_set():
+            await asyncio.sleep(0.01)
+        return await real_execute(*args, **kwargs)
+
+    monkeypatch.setattr(_core, "_execute_dequeued_async", execute_late)
+
+    # Every poll reads this worker's load, so these reads count polls.
+    polls = threading.Semaphore(0)
+    real_count = dbos._active_workflows_set.count_for_queue
+
+    def counting(queue_name: str) -> int:
+        count = real_count(queue_name)
+        if queue_name == "limited":
+            polls.release()
+        return count
+
+    monkeypatch.setattr(dbos._active_workflows_set, "count_for_queue", counting)
+
+    def wait_for_polls(n: int) -> None:
+        while polls.acquire(blocking=False):
+            pass
+        for _ in range(n):
+            assert polls.acquire(timeout=30)
+
+    def claimed() -> int:
+        return len(
+            DBOS.list_workflows(
+                queue_name="limited", status=WorkflowStatusString.PENDING.value
+            )
+        )
+
+    def one_claimed() -> None:
+        assert claimed() >= 1
+
+    def one_running() -> None:
+        assert running >= 1
+
+    try:
+        DBOS.launch()
+        DBOS.register_queue("limited", worker_concurrency=1, polling_interval_sec=0.01)
+        # Occupy both pool threads, so a claimed sync workflow waits for one.
+        for _ in range(2):
+            DBOS.start_workflow(blocker)
+        workflow = async_wf if is_async else sync_wf
+        handles = [DBOS.enqueue_workflow("limited", workflow) for _ in range(5)]
+
+        # The third read follows at least one whole poll made after the first claim.
+        retry_until_success(one_claimed)
+        wait_for_polls(3)
+        assert claimed() == 1
+
+        start.set()
+        retry_until_success(one_running)
+        wait_for_polls(3)
+        assert claimed() == 1
+
+        # Each slot is released in turn, so the queue drains one at a time.
+        finish.set()
+        for handle in handles:
+            handle.get_result()
+        assert peak == 1
+        assert queue_entries_are_cleaned_up(dbos)
+        assert real_count("limited") == 0
+    finally:
+        start.set()
+        finish.set()
+        DBOS.destroy(destroy_registry=True)
+
+
+def test_failed_handoff_releases_worker_slot(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claimed workflow that never reaches the thread pool gives its slot back."""
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        return "ran"
+
+    real_submit = dbos._executor.submit
+    refused = threading.Event()
+
+    def refuse_once(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        if fn is _core._execute_dequeued_wthread and not refused.is_set():
+            refused.set()
+            raise RuntimeError("no thread for this one")
+        return real_submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(dbos._executor, "submit", refuse_once)
+
+    DBOS.register_queue("one_slot", worker_concurrency=1, polling_interval_sec=0.05)
+    stranded = DBOS.enqueue_workflow("one_slot", workflow)
+    assert refused.wait(30)
+    assert DBOS.enqueue_workflow("one_slot", workflow).get_result() == "ran"
+    assert stranded.get_status().status == WorkflowStatusString.PENDING.value
 
 
 # Declare a workflow globally (we need it to be registered across process under a known name)

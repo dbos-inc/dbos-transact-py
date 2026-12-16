@@ -310,6 +310,37 @@ def test_object_init_runs_off_the_dispatcher(dbos: DBOS) -> None:
     assert (slow_handle.get_result(), fast_handle.get_result()) == ("slow", "fast")
 
 
+def test_object_under_construction_holds_one_worker_slot(dbos: DBOS) -> None:
+    blocking = {"on": False}
+    building, release = threading.Semaphore(0), threading.Event()
+
+    @DBOS.durable_object("SlotCounted")
+    class SlotCounted(DurableObject):
+        def __init__(self) -> None:
+            if blocking["on"]:
+                building.release()
+                release.wait(30)
+
+        @DBOS.workflow()
+        def handle(self) -> str:
+            return self.object_id
+
+    DBOS.register_queue("slot_counted", worker_concurrency=2, polling_interval_sec=0.05)
+    objects = [SlotCounted.ref("a"), SlotCounted.ref("b")]
+    blocking["on"] = True
+    try:
+        # The first must not take both slots while its __init__ runs.
+        handles = []
+        for obj in objects:
+            handles.append(DBOS.enqueue_workflow("slot_counted", obj.handle))
+            assert building.acquire(timeout=10)
+        assert dbos._active_workflows_set.count_for_queue("slot_counted") == 2
+    finally:
+        release.set()
+    assert [handle.get_result() for handle in handles] == ["a", "b"]
+    assert dbos._active_workflows_set.count_for_queue("slot_counted") == 0
+
+
 @pytest.mark.asyncio
 async def test_dequeued_object_is_built_on_its_workflows_loop(dbos: DBOS) -> None:
     @DBOS.durable_object("LoopBound")
