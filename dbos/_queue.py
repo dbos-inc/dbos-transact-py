@@ -34,10 +34,6 @@ if TYPE_CHECKING:
 
 DEFAULT_QUEUE_POLLING_INTERVAL_SEC = 1.0
 
-# A woken poll that loses its claim to another worker retries this many times, the delay doubling from this one.
-WAKE_RETRIES = 5
-WAKE_RETRY_DELAY_SEC = 0.02
-
 # DBOS's own queues are named under this prefix, so users may not claim it.
 RESERVED_QUEUE_NAME_PREFIX = "_dbos_"
 
@@ -689,11 +685,6 @@ def queue_worker_thread(
     polling_interval = queue._polling_interval_sec
     # Whether any scope hit a serialization conflict during the current poll.
     contended = False
-    # Whether any scope was left to another worker claiming from it during the current poll.
-    lost_claim = False
-    # Retries left for the last wake, and the delay before the next one if the last poll needs it.
-    wake_retries = 0
-    retry_delay: Optional[float] = None
 
     def start_dequeued_workflows(workflow_ids: List[str], owner_xid: str) -> None:
         """Fetch the claimed workflows' statuses in one round trip, then dispatch each."""
@@ -753,16 +744,11 @@ def queue_worker_thread(
         )
 
         # Wait for the polling interval with jitter, or until woken
-        timeout = polling_interval * random.uniform(0.95, 1.05)
-        if retry_delay is not None:
-            timeout = min(timeout, retry_delay * random.uniform(0.5, 1.5))
-        woken = wake_event.wait(timeout=timeout)
+        wake_event.wait(timeout=polling_interval * random.uniform(0.95, 1.05))
         if stop_event.is_set():
             return
-        if woken:
-            # Cleared before the poll, so a wake during it causes another.
-            wake_event.clear()
-            wake_retries = WAKE_RETRIES
+        # Cleared before the poll, so a wake during it causes another.
+        wake_event.clear()
 
         # This worker's load for the whole poll: running workflows, snapshotted at first
         # use, plus every claim since, which dispatch registers asynchronously.
@@ -776,23 +762,19 @@ def queue_worker_thread(
             return running + polled
 
         def dequeue() -> None:
-            nonlocal contended, lost_claim, polled
+            nonlocal contended, polled
             try:
                 if not queue._has_partition_limits():
                     owner_xid = generate_uuid()
-                    dequeued_workflows, stop_reason = (
-                        dbos._sys_db.start_queued_workflows(
-                            queue,
-                            GlobalParams.executor_id,
-                            GlobalParams.app_version,
-                            None,
-                            worker_load(),
-                            owner_xid=owner_xid,
-                            is_latest_version=is_latest_version,
-                        )
+                    dequeued_workflows, _ = dbos._sys_db.start_queued_workflows(
+                        queue,
+                        GlobalParams.executor_id,
+                        GlobalParams.app_version,
+                        None,
+                        worker_load(),
+                        owner_xid=owner_xid,
+                        is_latest_version=is_latest_version,
                     )
-                    if stop_reason == "claim_lock":
-                        lost_claim = True
                     polled += len(dequeued_workflows)
                     start_dequeued_workflows(dequeued_workflows, owner_xid)
                 elif (
@@ -860,11 +842,8 @@ def queue_worker_thread(
                             if dbos._sys_db.is_lock_conflict(
                                 e
                             ) or dbos._sys_db.is_serialization_conflict(e):
-                                lost_claim = True
                                 continue
                             raise
-                        if stop_reason == "claim_lock":
-                            lost_claim = True
                         claimed += len(dequeued_workflows)
                         polled += len(dequeued_workflows)
                         start_dequeued_workflows(dequeued_workflows, owner_xid)
@@ -880,14 +859,12 @@ def queue_worker_thread(
                 if dbos._sys_db.is_lock_conflict(e):
                     # Another worker is dequeueing this queue right now; retry next
                     # poll without backing off.
-                    lost_claim = True
                     dbos.logger.debug(
                         f"Queue {queue.name} is locked by another worker; retrying next poll."
                     )
                 elif dbos._sys_db.is_serialization_conflict(e):
                     # Backed off once per poll below, however many scopes conflicted.
                     contended = True
-                    lost_claim = True
                 elif isinstance(e, OperationalError) or not stop_event.is_set():
                     # Other database errors stay quiet while stopping, like any other exception.
                     dbos.logger.warning(
@@ -935,20 +912,12 @@ def queue_worker_thread(
                 scopes = []
         random.shuffle(scopes)
         contended = False
-        lost_claim = False
         for scope in scopes:
             # The shuffle gives the keys skipped once the worker is full their turn on later polls.
             if stop_event.is_set() or worker_budget(queue, worker_load()) <= 0:
                 break
             with shard_key_scope(scope):
                 dequeue()
-        if lost_claim and wake_retries > 0:
-            # The other worker may have read the queue before the work this wake is for was committed.
-            retry_delay = WAKE_RETRY_DELAY_SEC * 2.0 ** (WAKE_RETRIES - wake_retries)
-            wake_retries -= 1
-            continue
-        retry_delay = None
-        wake_retries = 0
         if contended:
             # If a serialization error is encountered, increase the polling interval
             polling_interval = min(max_polling_interval, polling_interval * 2.0)

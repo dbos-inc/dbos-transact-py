@@ -46,7 +46,6 @@ from dbos._error import (
 )
 from dbos._queue import (
     _INTERNAL_QUEUE_CONSTRUCTION,
-    WAKE_RETRIES,
     queue_worker_thread,
 )
 from dbos._schemas.system_database import SystemSchema
@@ -5981,68 +5980,3 @@ def test_wake_queue_requires_a_listening_process(
             DBOS.wake_queue(DBOS.register_queue("unheard"))
     finally:
         DBOS.destroy(destroy_registry=True)
-
-
-@pytest.mark.parametrize("conflict", ["claim_lock", "row_lock", "serialization"])
-def test_woken_poll_retries_a_lost_claim(conflict: str) -> None:
-    """A woken poll that loses its claim to another worker retries a bounded number of
-    times, and backs off at most once, while an ordinary poll is left to its interval.
-    """
-    stop, wake = threading.Event(), threading.Event()
-    claims = threading.Semaphore(0)
-    warnings: List[str] = []
-
-    class ContendedSysDb:
-        sharded = True
-
-        def dequeue_scopes(self, queue_name: str) -> List[Optional[str]]:
-            return ["a"]
-
-        def _is_latest_version(self, app_version: str) -> bool:
-            return True
-
-        def start_queued_workflows(self, *args: Any, **kwargs: Any) -> Any:
-            claims.release()
-            if conflict == "claim_lock":
-                return [], "claim_lock"
-            raise DBAPIError("SELECT 1", {}, Exception(conflict))
-
-        def get_workflow_statuses(self, workflow_ids: List[str]) -> List[Any]:
-            return []
-
-        def is_lock_conflict(self, error: DBAPIError) -> bool:
-            return conflict == "row_lock"
-
-        def is_serialization_conflict(self, error: DBAPIError) -> bool:
-            return conflict == "serialization"
-
-    fake_dbos: Any = types.SimpleNamespace(
-        _sys_db=ContendedSysDb(),
-        _active_workflows_set=types.SimpleNamespace(count_for_queue=lambda name: 0),
-        logger=types.SimpleNamespace(warning=warnings.append, debug=lambda msg: None),
-    )
-    fake_queue: Any = types.SimpleNamespace(
-        name="contended",
-        _polling_interval_sec=3600,
-        database_backed_queue=False,
-        _has_partition_limits=lambda: False,
-        _worker_concurrency=None,
-        _partition_worker_concurrency=None,
-    )
-    worker = threading.Thread(
-        target=queue_worker_thread,
-        args=(stop, fake_dbos, fake_queue, wake),
-        daemon=True,
-    )
-    worker.start()
-    try:
-        wake.set()
-        for _ in range(WAKE_RETRIES + 1):
-            assert claims.acquire(timeout=10)
-        assert not claims.acquire(timeout=1.5)
-        assert len(warnings) == (1 if conflict == "serialization" else 0)
-    finally:
-        stop.set()
-        wake.set()
-        worker.join(timeout=10)
-    assert not worker.is_alive()
