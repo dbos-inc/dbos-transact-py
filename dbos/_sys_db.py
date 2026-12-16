@@ -4136,8 +4136,8 @@ class SystemDatabase(ABC):
         assert (
             owner_xid is not None
         ), f"Workflow {result['workflow_uuid']} is writing a step outside its own execution"
-        # SQLite and routers take plain statements, so they check ownership separately.
-        fused = self._fused_step_writes()
+        # SQLite has no row locks to take in a read, so it checks ownership with a separate write.
+        fused = not self._is_sqlite
         if not fused:
             self._check_owner_txn(conn, result["workflow_uuid"], owner_xid)
 
@@ -4211,10 +4211,6 @@ class SystemDatabase(ABC):
                 )
             raise
 
-    def _fused_step_writes(self) -> bool:
-        """Whether a step write checks ownership in its own statement; SQLite and routers take plain statements."""
-        return not self._is_sqlite and not self.sharded
-
     def _fenced_step_insert(
         self, columns: Sequence[str], key_columns: Sequence[str]
     ) -> Any:
@@ -4222,9 +4218,11 @@ class SystemDatabase(ABC):
         ws, oo = self.tables.workflow_status, self.tables.operation_outputs
         # One object per name, so each parameter appears once in the statement's binds.
         params = {c: sa.bindparam(c, type_=oo.c[c].type) for c in columns}
+        # Key columns come from the locked row, so a sharded database runs the whole write on that row's shard.
+        from_row = {*key_columns, "workflow_uuid"}
         source = (
             sa.select(
-                *[params[c].label(c) for c in columns],
+                *[ws.c[c] if c in from_row else params[c].label(c) for c in columns],
                 self._now_ms_sql().label("retention_timestamp"),
             )
             .where(
@@ -4276,7 +4274,7 @@ class SystemDatabase(ABC):
         def record_operation_result_retry() -> None:
             with (
                 self._own_key(result["workflow_uuid"], key=owner_key),
-                self._step_write_connection() as c,
+                self._single_statement_connection() as c,
             ):
                 self._record_operation_result_txn(
                     result,
@@ -7285,16 +7283,6 @@ class SystemDatabase(ABC):
         except Exception as e:
             dbos_logger.error(f"Error connecting to the DBOS system database: {e}")
             raise
-
-    @contextmanager
-    def _step_write_connection(self) -> Generator[sa.Connection, None, None]:
-        """A lone step write's connection: autocommit when it is one fenced statement, else a transaction."""
-        if self._fused_step_writes():
-            with self._single_statement_connection() as c:
-                yield c
-            return
-        with self.engine.begin() as c:
-            yield c
 
     @contextmanager
     def _single_statement_connection(self) -> Generator[sa.Connection, None, None]:
