@@ -223,8 +223,8 @@ def test_cancel_after_final_step(dbos: DBOS) -> None:
 def test_workflow_outcome_is_owned_by_the_pending_row(
     dbos: DBOS, skip_with_sharding: None
 ) -> None:
-    # A run may record its outcome only while its workflow_status row is still
-    # PENDING: that row is what says "this run is what the workflow is doing".
+    # A run may record its outcome only while it still owns its workflow_status
+    # row: that is what says "this run is what the workflow is doing".
     # Every other status means the run lost ownership (a concurrent resume
     # re-enqueued it, a recovery raced it, it was cancelled or dead-lettered)
     # and the recorded outcome, not the one the run computed, is the workflow's
@@ -279,8 +279,10 @@ def test_workflow_outcome_is_owned_by_the_pending_row(
         with dbos._sys_db.engine.begin() as c:
             c.execute(
                 sa.update(SystemSchema.workflow_status)
-                .values(status=status)
-                .where(SystemSchema.workflow_status.c.workflow_uuid == wfid)
+                # Every production hand-off clears the owner; the outcome write checks only that.
+                .values(status=status, owner_xid=None).where(
+                    SystemSchema.workflow_status.c.workflow_uuid == wfid
+                )
             )
             if output is None and error is None:
                 return
@@ -403,7 +405,10 @@ def test_workflow_outcome_is_owned_by_the_pending_row(
     # not-landed rather than raising. It is the parked await, told the row must
     # already exist, that detects the deletion and raises.
     assert not dbos._sys_db.update_workflow_outcome(
-        handle.workflow_id, "SUCCESS", output=encode_output("never-lands")
+        handle.workflow_id,
+        "SUCCESS",
+        output=encode_output("never-lands"),
+        owner_xid="stale-owner",
     )
     with pytest.raises(DBOSNonExistentWorkflowError):
         dbos._sys_db.await_workflow_result(
