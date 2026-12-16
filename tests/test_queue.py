@@ -44,7 +44,11 @@ from dbos._error import (
     DBOSException,
     DBOSQueueDeduplicatedError,
 )
-from dbos._queue import _INTERNAL_QUEUE_CONSTRUCTION, queue_worker_thread
+from dbos._queue import (
+    _INTERNAL_QUEUE_CONSTRUCTION,
+    WAKE_RETRIES,
+    queue_worker_thread,
+)
 from dbos._schemas.system_database import SystemSchema
 from dbos._shard_keys import scoped_shard_key
 from dbos._sys_db import DequeueStopReason, WorkflowStatusString
@@ -5891,3 +5895,154 @@ def test_queue_stops_visiting_scopes_once_the_worker_is_full() -> None:
     assert not worker.is_alive()
     assert len(claimed_scopes) == 2
     assert len(set(claimed_scopes)) == 2
+
+
+def test_wake_queue(dbos: DBOS, skip_with_sharding: None) -> None:
+    @DBOS.workflow()
+    def queued(x: int) -> int:
+        return x
+
+    @DBOS.workflow()
+    def waker(x: int) -> int:
+        handle = DBOS.enqueue_workflow("sleepy", queued, x)
+        DBOS.wake_queue("sleepy")
+        return handle.get_result()
+
+    # Only a wake can dequeue from this queue during the test.
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    for x in range(3):
+        handle = DBOS.enqueue_workflow("sleepy", queued, x)
+        assert handle.get_status().status == WorkflowStatusString.ENQUEUED.value
+        DBOS.wake_queue("sleepy")
+        assert handle.get_result() == x
+
+    # From a workflow, a wake is not a step.
+    parent = DBOS.start_workflow(waker, 7)
+    assert parent.get_result() == 7
+    steps = DBOS.list_workflow_steps(parent.workflow_id)
+    assert [step["function_name"] for step in steps] == [
+        queued.__qualname__,
+        "DBOS.getResult",
+    ]
+
+    # A worker waiting out its interval still stops at once.
+    start = time.time()
+    DBOS.destroy(destroy_registry=True)
+    assert time.time() - start < 8
+
+
+def test_wakes_during_a_poll_cause_one_more(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
+) -> None:
+    @DBOS.workflow()
+    def queued() -> str:
+        return "ran"
+
+    polls = 0
+    polled, resume = threading.Event(), threading.Event()
+    real_poll = dbos._sys_db.poll_queue
+
+    def slow_poll(queue: Queue, *args: Any, **kwargs: Any) -> Any:
+        nonlocal polls
+        result = real_poll(queue, *args, **kwargs)
+        if queue.name == "sleepy":
+            polls += 1
+            if polls == 1:
+                # This poll has read the queue, and found it empty.
+                polled.set()
+                assert resume.wait(30)
+        return result
+
+    monkeypatch.setattr(dbos._sys_db, "poll_queue", slow_poll)
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    DBOS.wake_queue("sleepy")
+    assert polled.wait(30)
+    handle = DBOS.enqueue_workflow("sleepy", queued)
+    for _ in range(10):
+        DBOS.wake_queue("sleepy")
+    resume.set()
+    assert handle.get_result() == "ran"
+    time.sleep(0.5)
+    assert polls == 2
+
+
+def test_wake_queue_requires_a_listening_process(
+    config: DBOSConfig, cleanup_test_databases: None
+) -> None:
+    DBOS.destroy(destroy_registry=True)
+    DBOS(config=config)
+    DBOS.listen_queues(["heard"])
+    with pytest.raises(DBOSException, match="before DBOS is launched"):
+        DBOS.wake_queue("heard")
+    try:
+        DBOS.launch()
+        DBOS.wake_queue("heard")
+        with pytest.raises(DBOSException, match="does not listen to queue unheard"):
+            DBOS.wake_queue("unheard")
+    finally:
+        DBOS.destroy(destroy_registry=True)
+
+
+@pytest.mark.parametrize("conflict", ["claim_lock", "row_lock", "serialization"])
+def test_woken_poll_retries_a_lost_claim(conflict: str) -> None:
+    """A woken poll that loses its claim to another worker retries a bounded number of
+    times, and backs off at most once, while an ordinary poll is left to its interval.
+    """
+    stop, wake = threading.Event(), threading.Event()
+    claims = threading.Semaphore(0)
+    warnings: List[str] = []
+
+    class ContendedSysDb:
+        sharded = True
+
+        def dequeue_scopes(self, queue_name: str) -> List[Optional[str]]:
+            return ["a"]
+
+        def _is_latest_version(self, app_version: str) -> bool:
+            return True
+
+        def start_queued_workflows(self, *args: Any, **kwargs: Any) -> Any:
+            claims.release()
+            if conflict == "claim_lock":
+                return [], "claim_lock"
+            raise DBAPIError("SELECT 1", {}, Exception(conflict))
+
+        def get_workflow_statuses(self, workflow_ids: List[str]) -> List[Any]:
+            return []
+
+        def is_lock_conflict(self, error: DBAPIError) -> bool:
+            return conflict == "row_lock"
+
+        def is_serialization_conflict(self, error: DBAPIError) -> bool:
+            return conflict == "serialization"
+
+    fake_dbos: Any = types.SimpleNamespace(
+        _sys_db=ContendedSysDb(),
+        _active_workflows_set=types.SimpleNamespace(count_for_queue=lambda name: 0),
+        logger=types.SimpleNamespace(warning=warnings.append, debug=lambda msg: None),
+    )
+    fake_queue: Any = types.SimpleNamespace(
+        name="contended",
+        _polling_interval_sec=3600,
+        database_backed_queue=False,
+        _has_partition_limits=lambda: False,
+        _worker_concurrency=None,
+        _partition_worker_concurrency=None,
+    )
+    worker = threading.Thread(
+        target=queue_worker_thread,
+        args=(stop, fake_dbos, fake_queue, wake),
+        daemon=True,
+    )
+    worker.start()
+    try:
+        wake.set()
+        for _ in range(WAKE_RETRIES + 1):
+            assert claims.acquire(timeout=10)
+        assert not claims.acquire(timeout=1.5)
+        assert len(warnings) == (1 if conflict == "serialization" else 0)
+    finally:
+        stop.set()
+        wake.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()

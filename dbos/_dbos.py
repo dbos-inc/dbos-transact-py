@@ -921,6 +921,7 @@ class DBOS:
         self._registry: DBOSRegistry = _get_or_create_dbos_registry()
         self._registry.dbos = self
         self._listening_queues: Optional[List[str]] = None
+        self._queue_wake_events: Dict[str, threading.Event] = {}
         # Stop background threads (queue thread, pollers like the scheduler and Kafka, etc.)
         self.background_thread_stop_events: List[threading.Event] = []
         self._executor_field: Optional[ThreadPoolExecutor] = None
@@ -1754,6 +1755,29 @@ class DBOS:
         _write_as_step(
             step_ctx, "DBOS.deleteQueue", lambda c: sys_db.delete_queue(name, conn=c)
         )
+
+    def _queue_wake_event(self, name: str) -> threading.Event:
+        # setdefault is atomic, so a waker and the queue's worker share one event.
+        return self._queue_wake_events.setdefault(name, threading.Event())
+
+    @classmethod
+    def wake_queue(cls, name: str) -> None:
+        """
+        Make this process poll a queue now, instead of at its next polling interval.
+
+        Returns immediately, without accessing the database. The poll respects all the
+        queue's limits. Wakes made before it begins share one poll, and a wake made during
+        a poll causes another. Only this process is woken, so it must listen to the queue.
+        To dequeue a workflow enqueued in a transaction, call this after committing it.
+
+        :param name: The name of the queue to poll.
+        """
+        dbos = _get_dbos_instance()
+        if not dbos._launched:
+            raise DBOSException("wake_queue called before DBOS is launched")
+        if dbos._listening_queues is not None and name not in dbos._listening_queues:
+            raise DBOSException(f"This process does not listen to queue {name}")
+        dbos._queue_wake_event(name).set()
 
     @classmethod
     def list_queues(
