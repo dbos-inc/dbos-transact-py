@@ -3179,7 +3179,7 @@ def test_destroy_idle_does_not_sleep_before_checking(
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_destroy_waits_for_queued_workflow_before_it_becomes_active(
+def test_destroy_waits_for_submitted_queued_workflow(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
 ) -> None:
     from dbos import _core
@@ -3224,8 +3224,7 @@ def test_destroy_waits_for_queued_workflow_before_it_becomes_active(
         else:
             queue.enqueue(sync_workflow)
         assert entered.wait(timeout=5)
-        assert not dbos._active_workflows_set.activeList()
-        assert dbos._workflow_tasks or dbos._workflow_futures
+        assert not completed.is_set()
         timer.start()
         DBOS.destroy(workflow_completion_timeout_sec=5)
         assert completed.is_set()

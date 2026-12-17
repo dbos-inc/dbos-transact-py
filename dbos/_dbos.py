@@ -921,6 +921,7 @@ class DBOS:
         self._registry: DBOSRegistry = _get_or_create_dbos_registry()
         self._registry.dbos = self
         self._listening_queues: Optional[List[str]] = None
+        self._queue_wake_events: Dict[str, threading.Event] = {}
         # Stop background threads (queue thread, pollers like the scheduler and Kafka, etc.)
         self.background_thread_stop_events: List[threading.Event] = []
         self._executor_field: Optional[ThreadPoolExecutor] = None
@@ -1484,6 +1485,9 @@ class DBOS:
         self._initialized = False
         for event in self.background_thread_stop_events:
             event.set()
+        # Queue workers wait on their wake events, so end those waits too; copied, as queue_thread may add one.
+        for event in list(self._queue_wake_events.values()):
+            event.set()
         if workflow_completion_timeout_sec > 0:
             deadline = time.monotonic() + workflow_completion_timeout_sec
             # A dequeue may still be creating an async workflow task. Let the
@@ -1772,6 +1776,32 @@ class DBOS:
         _write_as_step(
             step_ctx, "DBOS.deleteQueue", lambda c: sys_db.delete_queue(name, conn=c)
         )
+
+    def _queue_wake_event(self, name: str) -> threading.Event:
+        # setdefault is atomic, so a waker and the queue's worker share one event.
+        return self._queue_wake_events.setdefault(name, threading.Event())
+
+    @classmethod
+    def wake_queue(cls, name: str) -> None:
+        """
+        Trigger an immediate poll of this queue on this process, instead of waiting for its next polling interval.
+
+        After waking up the queue thread, this call returns immediately.
+
+        Only the queue thread of this process is woken.
+
+        :param name: The name of the queue to poll.
+        """
+        dbos = _get_dbos_instance()
+        if not dbos._launched:
+            raise DBOSException("wake_queue called before DBOS is launched")
+        if dbos._sys_db.sharded:
+            raise DBOSException(
+                "wake_queue is not supported on a sharded system database"
+            )
+        if dbos._listening_queues is not None and name not in dbos._listening_queues:
+            raise DBOSException(f"This process does not listen to queue {name}")
+        dbos._queue_wake_event(name).set()
 
     @classmethod
     def list_queues(
