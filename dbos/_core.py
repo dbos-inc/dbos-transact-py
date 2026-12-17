@@ -1300,6 +1300,7 @@ def _execute_workflow_wthread(
     args: tuple[Any],
     kwargs: dict[str, Any],
     otel_ctx: "Optional[OtelContext]" = None,
+    entry: "Optional[ActiveWorkflowEntry]" = None,
 ) -> R:
     attributes: TracedAttributes = {
         "name": get_dbos_func_name(func),
@@ -1315,7 +1316,7 @@ def _execute_workflow_wthread(
             dbos, status, func, fi
         )
         with DBOSAssumeRole(rr):
-            entry = dbos._active_workflows_set.add(
+            entry = entry or dbos._active_workflows_set.add(
                 status["workflow_uuid"],
                 status.get("queue_name"),
                 status.get("queue_partition_key"),
@@ -1343,6 +1344,7 @@ async def _execute_workflow_async(
     ctx: DBOSContext,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    entry: "Optional[ActiveWorkflowEntry]" = None,
 ) -> R:
     attributes: TracedAttributes = {
         "name": get_dbos_func_name(func),
@@ -1359,7 +1361,7 @@ async def _execute_workflow_async(
             dbos, status, func, fi
         )
         with DBOSAssumeRole(rr):
-            entry = dbos._active_workflows_set.add(
+            entry = entry or dbos._active_workflows_set.add(
                 status["workflow_uuid"],
                 status.get("queue_name"),
                 status.get("queue_partition_key"),
@@ -1391,12 +1393,6 @@ class _ObjectTarget(NamedTuple):
 def _rebuild_object(
     dbos: "DBOS", status: WorkflowStatusInternal, target: _ObjectTarget, owner_xid: str
 ) -> Any:
-    # Counted in this worker's queue load while it builds, as it will be once it runs.
-    entry = dbos._active_workflows_set.add(
-        status["workflow_uuid"],
-        status.get("queue_name"),
-        status.get("queue_partition_key"),
-    )
     try:
         return target.object_cls.ref(target.object_id)
     except Exception as init_error:
@@ -1415,8 +1411,6 @@ def _rebuild_object(
             owner_xid=owner_xid,
         )
         raise
-    finally:
-        entry.release()
 
 
 def _execute_dequeued_wthread(
@@ -1428,12 +1422,18 @@ def _execute_dequeued_wthread(
     kwargs: dict[str, Any],
     otel_ctx: "Optional[OtelContext]",
     object_target: Optional[_ObjectTarget],
+    entry: ActiveWorkflowEntry,
 ) -> R:
-    # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
-    if object_target is not None:
-        assert ctx.owner_xid is not None
-        args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
-    return _execute_workflow_wthread(dbos, status, func, ctx, args, kwargs, otel_ctx)
+    try:
+        # On the thread that runs the workflow, outside its context, as for a ref built by a direct caller.
+        if object_target is not None:
+            assert ctx.owner_xid is not None
+            args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
+        return _execute_workflow_wthread(
+            dbos, status, func, ctx, args, kwargs, otel_ctx, entry=entry
+        )
+    finally:
+        entry.release()
 
 
 async def _execute_dequeued_async(
@@ -1444,12 +1444,15 @@ async def _execute_dequeued_async(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     object_target: Optional[_ObjectTarget],
+    entry: ActiveWorkflowEntry,
 ) -> R:
     # On the event loop that runs the workflow, so clients __init__ creates belong to it.
     if object_target is not None:
         assert ctx.owner_xid is not None
         args = (_rebuild_object(dbos, status, object_target, ctx.owner_xid),) + args
-    return await _execute_workflow_async(dbos, status, func, ctx, args, kwargs)
+    return await _execute_workflow_async(
+        dbos, status, func, ctx, args, kwargs, entry=entry
+    )
 
 
 def execute_dequeued_workflow(
@@ -1622,6 +1625,12 @@ def execute_dequeued_workflow(
             ctx.workflow_deadline_epoch_ms = status["workflow_deadline_epoch_ms"]
 
             func = cast("Workflow[..., Any]", wf_func.__orig_func)  # type: ignore
+            # Counted before the handoff: a poll made while it waits for a thread or the loop must see it.
+            entry = dbos._active_workflows_set.add(
+                workflow_id,
+                status.get("queue_name"),
+                status.get("queue_partition_key"),
+            )
             if inspect.iscoroutinefunction(func):
 
                 async def start_workflow_task() -> None:
@@ -1634,20 +1643,26 @@ def execute_dequeued_workflow(
                             inputs["args"],
                             inputs["kwargs"],
                             object_target,
+                            entry,
                         )
                     )
                     # The loop keeps only weak references to tasks, and the dequeue path keeps no handle (#710).
                     dbos._workflow_tasks.add(task)
                     task.add_done_callback(dbos._workflow_tasks.discard)
+                    task.add_done_callback(lambda _: entry.release())
                     # Nothing awaits this task, so mark its exception retrieved (#796).
                     task.add_done_callback(retrieve_future_exception)
 
-                # Onto the event loop. Blocks only until the task is created, so a stopped
-                # loop surfaces here; the local concurrency count lags until it registers.
-                dbos._background_event_loop.submit_coroutine(start_workflow_task())
+                # Onto the event loop. Blocks only until the task is created, so a stopped loop surfaces here.
+                try:
+                    dbos._background_event_loop.submit_coroutine(start_workflow_task())
+                except BaseException:
+                    entry.release()
+                    raise
                 return WorkflowHandlePolling(workflow_id, dbos, shard_key=ctx.shard_key)
             else:
-                # Onto the thread pool
+                # Onto the thread pool. A submit that cannot start a thread raises with the workflow
+                # already queued for a live one, so the entry is kept until it runs.
                 future = dbos._executor.submit(
                     cast(Callable[..., Any], _execute_dequeued_wthread),
                     dbos,
@@ -1658,7 +1673,10 @@ def execute_dequeued_workflow(
                     inputs["kwargs"],
                     _capture_otel_context(),
                     object_target,
+                    entry,
                 )
+                # Covers a future cancelled before it ran.
+                future.add_done_callback(lambda _: entry.release())
                 return WorkflowHandleFuture(
                     workflow_id, future, dbos, shard_key=ctx.shard_key
                 )
