@@ -1766,7 +1766,7 @@ class DBOS:
     @classmethod
     def wake_queue(cls, name: str) -> None:
         """
-        Immediately triggers the polling of a queue, instead of waiting its next polling interval.
+        Trigger an immediate poll of this queue on this process, instead of waiting for its next polling interval.
 
         After waking up the queue thread, this call returns immediately.
 
