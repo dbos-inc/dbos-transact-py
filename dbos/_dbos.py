@@ -936,6 +936,7 @@ class DBOS:
         # Entries remove themselves on completion via done-callback.
         self._workflow_tasks: set["asyncio.Task[Any]"] = set()
         self._queue_thread: Optional[threading.Thread] = None
+        self._workflow_futures: set[Future[Any]] = set()
         # One preemptible-step cancellation watcher per event loop.
         self._cancellation_watchers: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, _CancellationWatcher
@@ -1238,7 +1239,11 @@ class DBOS:
                     self.logger.info(
                         f"No workflows to recover from application version {GlobalParams.app_version}"
                     )
-                self._executor.submit(startup_recovery_thread, self, workflow_ids)
+                recovery = self._executor.submit(
+                    startup_recovery_thread, self, workflow_ids
+                )
+                self._workflow_futures.add(recovery)
+                recovery.add_done_callback(self._workflow_futures.discard)
 
             # Listen to notifications
             dbos_logger.debug("Starting notifications listener thread")
@@ -1488,7 +1493,11 @@ class DBOS:
             next_log = time.monotonic()
             while time.monotonic() < deadline:
                 active_workflows = self._active_workflows_set.activeList()
-                if not active_workflows and not self._workflow_tasks:
+                if (
+                    not active_workflows
+                    and not self._workflow_tasks
+                    and not self._workflow_futures
+                ):
                     break
                 now = time.monotonic()
                 if now >= next_log:

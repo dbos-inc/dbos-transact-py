@@ -3178,35 +3178,54 @@ def test_destroy_idle_does_not_sleep_before_checking(
     assert not sleeps, "idle destroy slept before checking for work"
 
 
-def test_destroy_waits_for_workflow_task_before_it_becomes_active(
-    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_destroy_waits_for_queued_workflow_before_it_becomes_active(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
 ) -> None:
     from dbos import _core
 
     entered = threading.Event()
     release = threading.Event()
     completed = threading.Event()
-    original = _core._execute_workflow_async
 
-    async def delay_registration(*args: Any, **kwargs: Any) -> Any:
-        entered.set()
-        while not release.is_set():
-            await asyncio.sleep(0.01)
-        return await original(*args, **kwargs)
+    if asynchronous:
+        original_async = _core._execute_workflow_async
 
-    monkeypatch.setattr(_core, "_execute_workflow_async", delay_registration)
+        async def delay_async_registration(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            return await original_async(*args, **kwargs)
+
+        monkeypatch.setattr(_core, "_execute_workflow_async", delay_async_registration)
+    else:
+        original_sync = _core._execute_dequeued_wthread
+
+        def delay_sync_registration(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            assert release.wait(timeout=5)
+            return original_sync(*args, **kwargs)
+
+        monkeypatch.setattr(_core, "_execute_dequeued_wthread", delay_sync_registration)
 
     @DBOS.workflow()
-    async def workflow() -> None:
+    async def async_workflow() -> None:
+        completed.set()
+
+    @DBOS.workflow()
+    def sync_workflow() -> None:
         completed.set()
 
     queue = DBOS.register_queue("destroy-pending-task", polling_interval_sec=0.01)
     timer = threading.Timer(0.1, release.set)
     try:
-        queue.enqueue(workflow)
+        if asynchronous:
+            queue.enqueue(async_workflow)
+        else:
+            queue.enqueue(sync_workflow)
         assert entered.wait(timeout=5)
         assert not dbos._active_workflows_set.activeList()
-        assert dbos._workflow_tasks
+        assert dbos._workflow_tasks or dbos._workflow_futures
         timer.start()
         DBOS.destroy(workflow_completion_timeout_sec=5)
         assert completed.is_set()
@@ -3214,7 +3233,6 @@ def test_destroy_waits_for_workflow_task_before_it_becomes_active(
         release.set()
         if timer.ident is not None:
             timer.join(timeout=5)
-
 
 def test_destroy(dbos: DBOS, config: DBOSConfig) -> None:
 
