@@ -3680,7 +3680,8 @@ class _StreamReadCheckpoint:
             "error": None,
             "child_workflow_id": None,
         }
-        self._sys_db.record_operation_result(result)
+        # The bound context's token, as the reader may be consumed where that context is not active.
+        self._sys_db.record_operation_result(result, owner_xid=step_ctx.owner_xid)
         self.end()
 
     def record_timeout(self, step_ctx: Optional[DBOSContext], error: Exception) -> None:
@@ -3704,7 +3705,7 @@ class _StreamReadCheckpoint:
             "error": serialized,
             "child_workflow_id": None,
         }
-        self._sys_db.record_operation_result(result)
+        self._sys_db.record_operation_result(result, owner_xid=step_ctx.owner_xid)
         self.end()
 
 

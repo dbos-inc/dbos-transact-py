@@ -47,8 +47,8 @@ def _system_database(
         with closing(sqlite3.connect(path)) as connection, connection:
             connection.execute(
                 "INSERT INTO workflow_status "
-                "(workflow_uuid, status, name, created_at, updated_at, priority) "
-                "VALUES ('workflow', 'PENDING', 'agent', 1, 1, 0)"
+                "(workflow_uuid, status, name, created_at, updated_at, priority, owner_xid) "
+                "VALUES ('workflow', 'PENDING', 'agent', 1, 1, 0, 'owner')"
             )
         yield database
     finally:
@@ -114,7 +114,9 @@ def test_pool_checkout_timeout(
                     try:
                         if operation == "cancelled_ids":
                             return database.get_cancelled_workflow_ids(["workflow"])
-                        database.record_operation_result(_checkpoint())
+                        database.record_operation_result(
+                            _checkpoint(), owner_xid="owner"
+                        )
                         return None
                     finally:
                         # Also wake the test if a pool timeout incorrectly escapes.
@@ -178,7 +180,7 @@ def test_sqlite_lock_still_retries_when_connection_retries_disabled(
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
                 future = executor.submit(
-                    database.record_operation_result, _checkpoint()
+                    database.record_operation_result, _checkpoint(), owner_xid="owner"
                 )
                 try:
                     assert signal.wait(5), "The actual SQLite lock was not retried"

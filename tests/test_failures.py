@@ -37,6 +37,7 @@ from .conftest import (
     retry_until_success,
     set_workflow_status,
     using_pg8000,
+    writing_as_owner,
 )
 
 
@@ -1074,13 +1075,14 @@ def test_recv_consume_idempotent_on_db_retry(dbos: DBOS) -> None:
     # Which of the two messages is consumed first depends on created_at_epoch_ms
     # ordering, which can tie under coarse timestamp resolution -- the
     # idempotency property holds for either, so don't assume an order.
-    first = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
-    assert first in ("msg1", "msg2")
+    with writing_as_owner(dbos._sys_db, dest_id):
+        first = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
+        assert first in ("msg1", "msg2")
 
-    # A db_retry re-run re-invokes recv_consume with identical arguments. It must
-    # return the same already-recorded message, not consume the other one.
-    replay = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
-    assert replay == first
+        # A db_retry re-run re-invokes recv_consume with identical arguments. It must
+        # return the same already-recorded message, not consume the other one.
+        replay = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
+        assert replay == first
 
     # The replay must not have consumed the second message.
     with dbos._sys_db.engine.connect() as c:
@@ -1103,13 +1105,15 @@ def test_recv_consume_idempotent_on_timeout(dbos: DBOS) -> None:
     start_time = int(time.time() * 1000)
 
     # No message available: records None as the durable result.
-    first = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
+    with writing_as_owner(dbos._sys_db, dest_id):
+        first = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
     assert first is None
 
     # Re-run returns the recorded None, not a freshly consumed message even if
     # one has since arrived.
     DBOS.send(dest_id, "late")
-    replay = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
+    with writing_as_owner(dbos._sys_db, dest_id):
+        replay = dbos._sys_db.recv_consume(dest_id, function_id, None, start_time)
     assert replay is None
 
     with dbos._sys_db.engine.connect() as c:
@@ -1136,7 +1140,6 @@ def test_recv_consume_recorded_rejects_stale_owner(dbos: DBOS) -> None:
     DBOS.send(dest_id, "msg")
     function_id = 1
     start_time = int(time.time() * 1000)
-    assert dbos._sys_db.recv_consume(dest_id, function_id, None, start_time) == "msg"
 
     def consume_as(owner_xid: str) -> Any:
         ctx = DBOSContext()
@@ -1149,6 +1152,7 @@ def test_recv_consume_recorded_rejects_stale_owner(dbos: DBOS) -> None:
         finally:
             _set_local_dbos_context(prev)
 
+    assert consume_as(owner) == "msg"
     with pytest.raises(DBOSWorkflowConflictIDError):
         consume_as(str(uuid.uuid4()))
     assert consume_as(owner) == "msg"
