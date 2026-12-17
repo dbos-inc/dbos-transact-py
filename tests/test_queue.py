@@ -6128,6 +6128,70 @@ def test_queue_stops_visiting_scopes_once_the_worker_is_full() -> None:
     assert len(set(claimed_scopes)) == 2
 
 
+def test_partitioned_dequeue_stops_claiming_once_stopped() -> None:
+    """A worker stopped mid-poll claims from no further partitions, as shutdown waits on every claim."""
+    stop = threading.Event()
+    claimed_partitions: List[Optional[str]] = []
+
+    class StoppingSysDb:
+        sharded = True
+
+        def dequeue_scopes(self, queue_name: str) -> List[Optional[str]]:
+            return [None]
+
+        def _is_latest_version(self, app_version: str) -> bool:
+            return True
+
+        def get_queue_partitions(self, queue_name: str) -> List[str]:
+            return ["a", "b", "c", "d"]
+
+        def start_queued_workflows(
+            self,
+            queue: Any,
+            executor_id: str,
+            app_version: str,
+            key: str,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            # Shutdown begins while this claim is in flight.
+            claimed_partitions.append(key)
+            stop.set()
+            return [], None
+
+        def get_workflow_statuses(self, workflow_ids: List[str]) -> List[Any]:
+            return []
+
+    fake_dbos: Any = types.SimpleNamespace(
+        _sys_db=StoppingSysDb(),
+        _active_workflows_set=types.SimpleNamespace(
+            count_for_queue=lambda name: 0, count_for_partition=lambda name, key: 0
+        ),
+        logger=types.SimpleNamespace(
+            warning=lambda msg: None, debug=lambda msg: None, error=lambda msg: None
+        ),
+    )
+    fake_queue: Any = types.SimpleNamespace(
+        name="partitioned",
+        _polling_interval_sec=0.01,
+        database_backed_queue=False,
+        _has_partition_limits=lambda: True,
+        _partition_concurrency=2,
+        _concurrency=None,
+        _limiter=None,
+        _partition_limiter=None,
+        _worker_concurrency=None,
+        _partition_worker_concurrency=None,
+    )
+    worker = threading.Thread(
+        target=queue_worker_thread, args=(stop, fake_dbos, fake_queue), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert len(claimed_partitions) == 1
+
+
 def test_wake_queue(dbos: DBOS, skip_with_sharding: None) -> None:
     @DBOS.workflow()
     def queued(x: int) -> int:
@@ -6334,12 +6398,14 @@ def test_destroy_drains_a_workflow_still_being_dispatched(
     try:
         assert dispatching.wait(30)
         started = time.monotonic()
-        destroying = destroyer.submit(DBOS.destroy, workflow_completion_timeout_sec=30)
+        destroying = destroyer.submit(DBOS.destroy, workflow_completion_timeout_sec=10)
         retry_until_success(past_first_check, interval=0.05, max_attempts=100)
     finally:
         resume.set()
         destroyer.shutdown(wait=False)
-    destroying.result(timeout=60)
+    # Unbounded, as each of destroy's waits is: the fixture's destroy must never overlap this one.
+    destroying.result()
+    assert time.monotonic() - started < 10.0
     # Without the drain, dispatch would reach a stopped event loop or executor.
     assert finished.is_set()
 

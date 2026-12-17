@@ -818,7 +818,8 @@ def queue_worker_thread(
                     claimed = 0
                     for key in partition_keys:
                         if (
-                            worker_budget(queue, worker_load()) <= 0
+                            stop_event.is_set()
+                            or worker_budget(queue, worker_load()) <= 0
                             or claimed >= global_budget
                         ):
                             break

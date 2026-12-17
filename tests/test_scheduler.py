@@ -2559,10 +2559,11 @@ def test_schedules_fire_through_the_shutdown_drain(
     def running() -> None:
         assert handle.workflow_id in dbos._active_workflows_set.activeList()
 
-    retry_until_success(running, interval=0.05, max_attempts=200)
-    started = time.time()
-    release.start()
+    # Released on any failure too, or the blocked executor thread hangs interpreter exit.
     try:
+        retry_until_success(running, interval=0.05, max_attempts=200)
+        started = time.time()
+        release.start()
         DBOS.destroy(workflow_completion_timeout_sec=6)
     finally:
         release.cancel()

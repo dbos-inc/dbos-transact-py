@@ -3189,13 +3189,16 @@ def test_destroy(dbos: DBOS, config: DBOSConfig) -> None:
     def running() -> None:
         assert handle.workflow_id in relaunched._active_workflows_set.activeList()
 
-    retry_until_success(running, interval=0.05, max_attempts=200)
+    # Released on any failure too, or the blocked executor thread hangs interpreter exit.
+    try:
+        retry_until_success(running, interval=0.05, max_attempts=200)
 
-    # Destroy DBOS with an active workflow, verify it waits out the timeout
-    start = time.time()
-    DBOS.destroy(workflow_completion_timeout_sec=3)
-    assert time.time() - start > 3
-    blocking_event.set()
+        # Destroy DBOS with an active workflow, verify it waits out the timeout
+        start = time.time()
+        DBOS.destroy(workflow_completion_timeout_sec=3)
+        assert time.time() - start > 3
+    finally:
+        blocking_event.set()
     with pytest.raises(DBOSException):
         handle.get_result()
 
