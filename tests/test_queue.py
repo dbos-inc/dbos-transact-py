@@ -36,7 +36,7 @@ from dbos import (
     _core,
 )
 from dbos._context import assert_current_dbos_context, get_workflow_start_options
-from dbos._core import prepare_enqueued_workflow
+from dbos._core import execute_dequeued_workflow, prepare_enqueued_workflow
 from dbos._dbos import WorkflowHandleAsync
 from dbos._debug_trigger import DebugAction, DebugTriggers
 from dbos._error import (
@@ -6273,3 +6273,74 @@ def test_destroy_wakes_queue_workers_without_the_queue_manager(
     finally:
         unstick.set()
         destroyer.join(timeout=30)
+
+
+def test_destroy_drain_returns_at_once_when_idle(dbos: DBOS) -> None:
+    DBOS.register_queue("idle")
+    start = time.monotonic()
+    DBOS.destroy(workflow_completion_timeout_sec=10)
+    assert time.monotonic() - start < 1.0
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_destroy_drains_a_workflow_still_being_dispatched(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    finished = threading.Event()
+
+    @DBOS.workflow()
+    def sync_workflow() -> None:
+        finished.set()
+
+    @DBOS.workflow()
+    async def async_workflow() -> None:
+        finished.set()
+
+    # The worker has claimed the workflow but not yet registered it as active.
+    dispatching, resume = threading.Event(), threading.Event()
+
+    def held_dispatch(instance: DBOS, status: Any, owner_xid: str) -> Any:
+        dispatching.set()
+        assert resume.wait(30)
+        return execute_dequeued_workflow(instance, status, owner_xid)
+
+    monkeypatch.setattr("dbos._queue.execute_dequeued_workflow", held_dispatch)
+    DBOS.register_queue("drained", polling_interval_sec=0.1)
+    DBOS.enqueue_workflow("drained", async_workflow if is_async else sync_workflow)
+    assert dispatching.wait(30)
+
+    destroyer = threading.Thread(
+        target=DBOS.destroy, kwargs={"workflow_completion_timeout_sec": 30}
+    )
+    started = time.monotonic()
+    destroyer.start()
+
+    # Dispatch resumes only after the old fixed one-second check would have found nothing active.
+    def past_first_check() -> None:
+        assert time.monotonic() - started >= 1.5
+
+    try:
+        retry_until_success(past_first_check, interval=0.05, max_attempts=100)
+    finally:
+        resume.set()
+    destroyer.join(timeout=60)
+    assert not destroyer.is_alive()
+    # Without the drain, dispatch would reach a stopped event loop or executor.
+    assert finished.is_set()
+
+
+def test_destroy_drain_stops_at_its_timeout(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    async def stuck_workflow() -> None:
+        await asyncio.sleep(60)
+
+    DBOS.register_queue("stuck", polling_interval_sec=0.1)
+    handle = DBOS.enqueue_workflow("stuck", stuck_workflow)
+
+    def running() -> None:
+        assert handle.workflow_id in dbos._active_workflows_set.activeList()
+
+    retry_until_success(running, interval=0.05, max_attempts=600)
+    start = time.monotonic()
+    DBOS.destroy(workflow_completion_timeout_sec=1)
+    assert 1.0 <= time.monotonic() - start < 5.0
