@@ -508,6 +508,19 @@ def test_portable_error_with_unserializable_data(dbos: DBOS) -> None:
     assert isinstance(exc_info.value.data, str)
 
 
+def test_portable_error_preserves_name_when_propagated() -> None:
+    """A parent workflow can persist an error restored from a child workflow."""
+    payload = {
+        "name": "ModelNotReady",
+        "message": "retry later",
+        "code": 503,
+        "data": {"model": "example"},
+    }
+    error = deserialize_exception(json.dumps(payload), None, DBOSPortableJSON)
+    persisted = _serialize_exception_for_persistence(error, None, DBOSPortableJSON)
+    assert json.loads(persisted) == payload
+
+
 def test_serialize_exception_for_persistence_broken_str() -> None:
     """The error-persistence fallback must never itself raise, even when the
     exception is BOTH unpicklable AND has a __str__ that raises.
