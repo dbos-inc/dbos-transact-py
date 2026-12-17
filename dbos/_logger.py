@@ -59,8 +59,13 @@ def init_logger() -> None:
 
 
 def _is_proxy_logger_provider(provider: object) -> bool:
-    # Matched by name: OpenTelemetry 1.46+ defines it in opentelemetry.logs._internal, older versions in opentelemetry._logs._internal.
-    return type(provider).__name__ == "ProxyLoggerProvider"
+    # Third-party providers may also be named ProxyLoggerProvider.
+    # OpenTelemetry moved the class in 1.46.
+    cls = type(provider)
+    return cls.__name__ == "ProxyLoggerProvider" and cls.__module__ in (
+        "opentelemetry.logs._internal",
+        "opentelemetry._logs._internal",
+    )
 
 
 def config_logger(config: "ConfigFile") -> None:
@@ -105,12 +110,18 @@ def config_logger(config: "ConfigFile") -> None:
                 )
                 set_logger_provider(log_provider)
 
-            for e in otlp_logs_endpoints:
-                log_provider.add_log_record_processor(  # type: ignore
-                    BatchLogRecordProcessor(
-                        OTLPLogExporter(endpoint=e),
-                        export_timeout_millis=5000,
+            if hasattr(log_provider, "add_log_record_processor"):
+                for e in otlp_logs_endpoints:
+                    log_provider.add_log_record_processor(
+                        BatchLogRecordProcessor(
+                            OTLPLogExporter(endpoint=e),
+                            export_timeout_millis=5000,
+                        )
                     )
+            else:
+                dbos_logger.warning(
+                    "Logger provider does not support adding log record "
+                    "processors, skipping log exporter setup."
                 )
 
         # Even if no endpoints are provided, we still need a LoggerProvider to create the LoggingHandler
