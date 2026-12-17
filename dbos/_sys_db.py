@@ -2580,6 +2580,7 @@ class SystemDatabase(ABC):
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        keep_messages: bool = False,
         conn: Optional[sa.Connection] = None,
     ) -> None:
         """Drop a workflow's history from start_step onwards and re-enqueue it under
@@ -2592,8 +2593,9 @@ class SystemDatabase(ABC):
         When a workflow is rewound, all events and state from the specified start_step
         onwards are discarded, effectively rewinding the workflow to that point.
 
-        Messages the discarded run consumed or received after the rewind point are
-        deleted.
+        By default, a rewind deletes unread messages and messages consumed by
+        discarded steps. With keep_messages=True, unread messages stay in place
+        and messages consumed by discarded steps become unread again.
 
         Stream entries written by the discarded run remain in place,
         with the exception of the close sentinel that has to be removed
@@ -2619,6 +2621,7 @@ class SystemDatabase(ABC):
                 application_version=application_version,
                 queue_name=queue_name,
                 queue_partition_key=queue_partition_key,
+                keep_messages=keep_messages,
             )
 
         if conn is not None:
@@ -2641,9 +2644,10 @@ class SystemDatabase(ABC):
         application_version: Optional[str] = None,
         queue_name: Optional[str] = None,
         queue_partition_key: Optional[str] = None,
+        keep_messages: bool = False,
     ) -> None:
         """Rewind each workflow from its own start step, all or nothing in one
-        transaction."""
+        transaction. Apply the same message policy as rewind_workflow to each."""
         targets = rewind_targets(workflow_ids, start_steps)
         if not targets:
             return
@@ -2658,6 +2662,7 @@ class SystemDatabase(ABC):
                     application_version=application_version,
                     queue_name=queue_name,
                     queue_partition_key=queue_partition_key,
+                    keep_messages=keep_messages,
                 )
 
     def check_rewindable(self, workflow_ids: Sequence[str]) -> None:
@@ -2692,6 +2697,7 @@ class SystemDatabase(ABC):
         application_version: Optional[str],
         queue_name: Optional[str],
         queue_partition_key: Optional[str],
+        keep_messages: bool,
     ) -> None:
         """A rewind's statements, for a workflow already checked to be in status."""
         weh = self.tables.workflow_events_history
@@ -2780,14 +2786,27 @@ class SystemDatabase(ABC):
                 )
             )
 
-        # Delete messages consumed or received after the rewind point
-        c.execute(
-            sa.delete(self.tables.notifications).where(
-                *self._wf(self.tables.notifications, workflow_id, "destination_uuid"),
-                (self.tables.notifications.c.consumed_by_function_id >= start_step)
-                | (self.tables.notifications.c.consumed == False),
+        notifications = self.tables.notifications
+        destination = self._wf(notifications, workflow_id, "destination_uuid")
+        read_step = notifications.c.consumed_by_function_id
+        consumed_past_cut = read_step >= start_step
+        # Older SDKs recorded no read step. Only a full rewind discards
+        # every recv, so a partial rewind must leave those messages read.
+        if start_step == 1:
+            consumed_past_cut = consumed_past_cut | read_step.is_(None)
+        if keep_messages:
+            c.execute(
+                sa.update(notifications)
+                .where(*destination, notifications.c.consumed, consumed_past_cut)
+                .values(consumed=False, consumed_by_function_id=None)
             )
-        )
+        else:
+            c.execute(
+                sa.delete(notifications).where(
+                    *destination,
+                    consumed_past_cut | (notifications.c.consumed == False),
+                )
+            )
 
         c.execute(
             sa.delete(self.tables.workflow_output).where(
