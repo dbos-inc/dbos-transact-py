@@ -935,6 +935,7 @@ class DBOS:
         # pass can destroy a pending workflow task mid-execution (#710).
         # Entries remove themselves on completion via done-callback.
         self._workflow_tasks: set["asyncio.Task[Any]"] = set()
+        self._queue_thread: Optional[threading.Thread] = None
         # One preemptible-step cancellation watcher per event loop.
         self._cancellation_watchers: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, _CancellationWatcher
@@ -1267,6 +1268,7 @@ class DBOS:
             bg_queue_thread = threading.Thread(
                 target=queue_thread, args=(evt, self), daemon=True
             )
+            self._queue_thread = bg_queue_thread
             bg_queue_thread.start()
             self._background_threads.append(bg_queue_thread)
 
@@ -1478,16 +1480,25 @@ class DBOS:
         for event in self.background_thread_stop_events:
             event.set()
         if workflow_completion_timeout_sec > 0:
-            deadline = time.time() + workflow_completion_timeout_sec
-            while time.time() < deadline:
-                time.sleep(1)
-                active_workflows = len(self._active_workflows_set.activeList())
-                if active_workflows > 0:
-                    dbos_logger.info(
-                        f"Attempting to shut down DBOS. {active_workflows} workflows remain active. IDs: {self._active_workflows_set.activeList()}"
-                    )
-                else:
+            deadline = time.monotonic() + workflow_completion_timeout_sec
+            # A dequeue may still be creating an async workflow task. Let the
+            # queue manager finish before deciding that there is nothing to drain.
+            if self._queue_thread is not None:
+                self._queue_thread.join(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
+            next_log = time.monotonic()
+            while time.monotonic() < deadline:
+                active_workflows = self._active_workflows_set.activeList()
+                if not active_workflows and not self._workflow_tasks:
                     break
+                now = time.monotonic()
+                if now >= next_log:
+                    dbos_logger.info(
+                        f"Attempting to shut down DBOS. {len(active_workflows)} workflows remain active. IDs: {active_workflows}"
+                    )
+                    next_log = now + 1
+                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
         # The upgrader runs through the wait above: a draining executor can hold the lock that keeps every other from upgrading. Its pass closes while the system database is still connected.
         if self.auto_upgrader is not None:
             self.auto_upgrader.stop()

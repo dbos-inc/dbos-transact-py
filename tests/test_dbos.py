@@ -3161,6 +3161,59 @@ def test_nested_steps(dbos: DBOS) -> None:
     assert steps[0]["function_name"] == outer_step.__qualname__
 
 
+def test_destroy_idle_does_not_sleep_before_checking(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: List[float] = []
+    owner = threading.current_thread()
+
+    def record_sleep(delay: float) -> None:
+        if threading.current_thread() is owner:
+            sleeps.append(delay)
+        time.sleep(delay)
+
+    clock = types.SimpleNamespace(**{**vars(time), "sleep": record_sleep})
+    monkeypatch.setattr(sys.modules[DBOS.__module__], "time", clock)
+    DBOS.destroy(workflow_completion_timeout_sec=60)
+    assert not sleeps, "idle destroy slept before checking for work"
+
+
+def test_destroy_waits_for_workflow_task_before_it_becomes_active(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dbos import _core
+
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    original = _core._execute_workflow_async
+
+    async def delay_registration(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(_core, "_execute_workflow_async", delay_registration)
+
+    @DBOS.workflow()
+    async def workflow() -> None:
+        completed.set()
+
+    DBOS.start_workflow(workflow)
+    assert entered.wait(timeout=5)
+    assert not dbos._active_workflows_set.activeList()
+    assert dbos._workflow_tasks
+    timer = threading.Timer(0.1, release.set)
+    timer.start()
+    try:
+        DBOS.destroy(workflow_completion_timeout_sec=5)
+        assert completed.is_set()
+    finally:
+        release.set()
+        timer.join(timeout=5)
+
+
 def test_destroy(dbos: DBOS, config: DBOSConfig) -> None:
 
     @DBOS.workflow()
