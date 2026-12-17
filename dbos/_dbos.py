@@ -1766,12 +1766,11 @@ class DBOS:
     @classmethod
     def wake_queue(cls, queue: Queue) -> None:
         """
-        Make this process poll a queue now, instead of at its next polling interval.
+        Immediately triggers the polling of a queue, instead of waiting its next polling interval.
 
-        Returns immediately, without accessing the database. The poll respects all the
-        queue's limits. Wakes made before it begins share one poll, and a wake made during
-        a poll causes another. Only this process is woken, so it must listen to the queue.
-        Not supported on a sharded system database.
+        After waking up the queue thread, this call returns immediately.
+
+        Only this process' queue thread is awaken.
 
         :param queue: The queue to poll, from ``register_queue`` or ``retrieve_queue``.
         """
