@@ -3200,18 +3200,20 @@ def test_destroy_waits_for_workflow_task_before_it_becomes_active(
     async def workflow() -> None:
         completed.set()
 
-    DBOS.start_workflow(workflow)
-    assert entered.wait(timeout=5)
-    assert not dbos._active_workflows_set.activeList()
-    assert dbos._workflow_tasks
+    queue = DBOS.register_queue("destroy-pending-task", polling_interval_sec=0.01)
     timer = threading.Timer(0.1, release.set)
-    timer.start()
     try:
+        queue.enqueue(workflow)
+        assert entered.wait(timeout=5)
+        assert not dbos._active_workflows_set.activeList()
+        assert dbos._workflow_tasks
+        timer.start()
         DBOS.destroy(workflow_completion_timeout_sec=5)
         assert completed.is_set()
     finally:
         release.set()
-        timer.join(timeout=5)
+        if timer.ident is not None:
+            timer.join(timeout=5)
 
 
 def test_destroy(dbos: DBOS, config: DBOSConfig) -> None:
