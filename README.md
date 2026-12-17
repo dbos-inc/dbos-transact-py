@@ -126,10 +126,13 @@ from dbos import DBOSClient
 
 # Create a DBOS client connected to your Postgres database.
 client = DBOSClient(system_database_url=system_database_url)
-# Find all workflows that errored between 3:00 and 5:00 AM UTC on 2025-04-22.
-workflows = client.list_workflows(status="ERROR", 
-  start_time="2025-04-22T03:00:00Z", end_time="2025-04-22T05:00:00Z")
 try:
+    # Find all workflows that errored between 3:00 and 5:00 AM UTC on 2025-04-22.
+    workflows = client.list_workflows(
+        status="ERROR",
+        start_time="2025-04-22T03:00:00Z",
+        end_time="2025-04-22T05:00:00Z",
+    )
     for workflow in workflows:
         # Find the recorded error for step 2 by its function ID, not its list position.
         steps = client.list_workflow_steps(workflow.workflow_id)
