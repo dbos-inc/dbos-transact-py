@@ -1770,7 +1770,7 @@ class DBOS:
 
         After waking up the queue thread, this call returns immediately.
 
-        Only this process' queue thread is awaken.
+        Only the queue thread of this process is woken.
 
         :param name: The name of the queue to poll.
         """
