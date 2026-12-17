@@ -55,7 +55,7 @@ def step_two():
     ...
 
 @DBOS.workflow()
-def workflow()
+def workflow():
     step_one()
     step_two()
 ```
@@ -118,18 +118,32 @@ Your workflows are stored as rows in a Postgres table, so you have full programm
 Write scripts to query workflow executions, batch pause or resume workflows, or even restart failed workflows from a specific step.
 Handle bugs or failures that affect thousands of workflows with power and flexibility.
 
+The following script assumes `system_database_url` is your database URL and
+`ServiceOutage` is the exception raised by your application when the service is unavailable.
+
 ```python
+from dbos import DBOSClient
+
 # Create a DBOS client connected to your Postgres database.
 client = DBOSClient(system_database_url=system_database_url)
-# Find all workflows that errored between 3:00 and 5:00 AM UTC on 2025-04-22.
-workflows = client.list_workflows(status="ERROR", 
-  start_time="2025-04-22T03:00:00Z", end_time="2025-04-22T05:00:00Z")
-for workflow in workflows:
-    # Check which workflows failed due to an outage in a service called from Step 2.
-    steps = client.list_workflow_steps(workflow)
-    if len(steps) >= 3 and isinstance(steps[2]["error"], ServiceOutage):
-        # To recover from the outage, restart those workflows from Step 2.
-        DBOS.fork_workflow(workflow.workflow_id, 2)
+try:
+    # Find all workflows that errored between 3:00 and 5:00 AM UTC on 2025-04-22.
+    workflows = client.list_workflows(
+        status="ERROR",
+        start_time="2025-04-22T03:00:00Z",
+        end_time="2025-04-22T05:00:00Z",
+    )
+    for workflow in workflows:
+        # Find the recorded error for step 2 by its function ID, not its list position.
+        steps = client.list_workflow_steps(workflow.workflow_id)
+        if any(
+            step["function_id"] == 2 and isinstance(step["error"], ServiceOutage)
+            for step in steps
+        ):
+            # Restart from step 2 using the client; no running DBOS application is needed.
+            client.fork_workflow(workflow.workflow_id, 2)
+finally:
+    client.destroy()
 ```
 
 [Read more ↗️](https://docs.dbos.dev/python/reference/client)
