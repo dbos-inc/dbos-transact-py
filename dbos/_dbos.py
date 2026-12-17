@@ -1484,9 +1484,7 @@ class DBOS:
             # A dequeue may still be creating an async workflow task. Let the
             # queue manager finish before deciding that there is nothing to drain.
             if self._queue_thread is not None:
-                self._queue_thread.join(
-                    timeout=max(0.0, deadline - time.monotonic())
-                )
+                self._queue_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             next_log = time.monotonic()
             while time.monotonic() < deadline:
                 active_workflows = self._active_workflows_set.activeList()
