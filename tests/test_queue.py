@@ -6031,15 +6031,15 @@ def test_wake_queue(dbos: DBOS, skip_with_sharding: None) -> None:
     @DBOS.workflow()
     def waker(x: int) -> int:
         handle = DBOS.enqueue_workflow("sleepy", queued, x)
-        DBOS.wake_queue(queue)
+        DBOS.wake_queue("sleepy")
         return handle.get_result()
 
     # Only a wake can dequeue from this queue during the test.
-    queue = DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
     for x in range(3):
         handle = DBOS.enqueue_workflow("sleepy", queued, x)
         assert handle.get_status().status == WorkflowStatusString.ENQUEUED.value
-        DBOS.wake_queue(queue)
+        DBOS.wake_queue("sleepy")
         assert result_within_30s(handle) == x
 
     # From a workflow, a wake is not a step.
@@ -6094,13 +6094,13 @@ def test_wakes_during_a_poll_cause_one_more(
     # The worker started for the queue takes this event.
     wake_event = RecordingEvent()
     dbos._queue_wake_events["sleepy"] = wake_event
-    sleepy = DBOS.register_queue("sleepy", polling_interval_sec=3600)
-    DBOS.wake_queue(sleepy)
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    DBOS.wake_queue("sleepy")
     try:
         assert polled.wait(30)
         handle = DBOS.enqueue_workflow("sleepy", queued)
         for _ in range(10):
-            DBOS.wake_queue(sleepy)
+            DBOS.wake_queue("sleepy")
     finally:
         resume.set()
     assert result_within_30s(handle) == "ran"
@@ -6121,12 +6121,12 @@ def test_wake_queue_requires_a_listening_process(
     DBOS(config=config)
     DBOS.listen_queues(["heard"])
     with pytest.raises(DBOSException, match="before DBOS is launched"):
-        DBOS.wake_queue(unpolled_queue("heard"))
+        DBOS.wake_queue("heard")
     try:
         DBOS.launch()
-        DBOS.wake_queue(DBOS.register_queue("heard"))
+        DBOS.wake_queue("heard")
         with pytest.raises(DBOSException, match="does not listen to queue unheard"):
-            DBOS.wake_queue(DBOS.register_queue("unheard"))
+            DBOS.wake_queue("unheard")
     finally:
         DBOS.destroy(destroy_registry=True)
 
@@ -6136,7 +6136,7 @@ def test_wake_queue_refused_when_sharded(
 ) -> None:
     monkeypatch.setattr(dbos._sys_db, "sharded", True)
     with pytest.raises(DBOSException, match="not supported on a sharded"):
-        DBOS.wake_queue(unpolled_queue("any"))
+        DBOS.wake_queue("any")
     assert dbos._queue_wake_events.get("any") is None
 
 

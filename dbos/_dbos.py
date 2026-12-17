@@ -1764,7 +1764,7 @@ class DBOS:
         return self._queue_wake_events.setdefault(name, threading.Event())
 
     @classmethod
-    def wake_queue(cls, queue: Queue) -> None:
+    def wake_queue(cls, name: str) -> None:
         """
         Immediately triggers the polling of a queue, instead of waiting its next polling interval.
 
@@ -1772,7 +1772,7 @@ class DBOS:
 
         Only this process' queue thread is awaken.
 
-        :param queue: The queue to poll, from ``register_queue`` or ``retrieve_queue``.
+        :param name: The name of the queue to poll.
         """
         dbos = _get_dbos_instance()
         if not dbos._launched:
@@ -1781,12 +1781,9 @@ class DBOS:
             raise DBOSException(
                 "wake_queue is not supported on a sharded system database"
             )
-        if (
-            dbos._listening_queues is not None
-            and queue.name not in dbos._listening_queues
-        ):
-            raise DBOSException(f"This process does not listen to queue {queue.name}")
-        dbos._queue_wake_event(queue.name).set()
+        if dbos._listening_queues is not None and name not in dbos._listening_queues:
+            raise DBOSException(f"This process does not listen to queue {name}")
+        dbos._queue_wake_event(name).set()
 
     @classmethod
     def list_queues(
