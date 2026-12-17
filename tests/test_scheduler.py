@@ -2553,7 +2553,13 @@ def test_schedules_fire_through_the_shutdown_drain(
     retry_until_success(fired, interval=0.2, max_attempts=50)
     # Released inside the drain, so the workflow finishes before destroy returns.
     release = threading.Timer(3.0, blocking_event.set)
-    DBOS.start_workflow(blocked)
+    handle = DBOS.start_workflow(blocked)
+
+    # A direct start registers on its executor thread; the drain counts only what has.
+    def running() -> None:
+        assert handle.workflow_id in dbos._active_workflows_set.activeList()
+
+    retry_until_success(running, interval=0.05, max_attempts=200)
     started = time.time()
     release.start()
     try:

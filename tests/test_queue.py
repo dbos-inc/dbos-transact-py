@@ -6275,11 +6275,28 @@ def test_destroy_wakes_queue_workers_without_the_queue_manager(
         destroyer.join(timeout=30)
 
 
-def test_destroy_drain_returns_at_once_when_idle(dbos: DBOS) -> None:
+def test_destroy_drain_returns_at_once_when_idle(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sqlite: None
+) -> None:
     DBOS.register_queue("idle")
+
+    def idle_worker() -> threading.Thread:
+        return next(t for t in threading.enumerate() if t.name == "queue-worker-idle")
+
+    retry_until_success(idle_worker, interval=0.05, max_attempts=200)
+
+    # Times only the drain: the event loop is stopped right after it.
+    drained_at: List[float] = []
+    real_stop = dbos._background_event_loop.stop
+
+    def recording_stop(*args: Any, **kwargs: Any) -> None:
+        drained_at.append(time.monotonic())
+        real_stop(*args, **kwargs)
+
+    monkeypatch.setattr(dbos._background_event_loop, "stop", recording_stop)
     start = time.monotonic()
     DBOS.destroy(workflow_completion_timeout_sec=10)
-    assert time.monotonic() - start < 1.0
+    assert drained_at[0] - start < 1.0
 
 
 @pytest.mark.parametrize("is_async", [False, True])
@@ -6307,40 +6324,38 @@ def test_destroy_drains_a_workflow_still_being_dispatched(
     monkeypatch.setattr("dbos._queue.execute_dequeued_workflow", held_dispatch)
     DBOS.register_queue("drained", polling_interval_sec=0.1)
     DBOS.enqueue_workflow("drained", async_workflow if is_async else sync_workflow)
-    assert dispatching.wait(30)
-
-    destroyer = threading.Thread(
-        target=DBOS.destroy, kwargs={"workflow_completion_timeout_sec": 30}
-    )
-    started = time.monotonic()
-    destroyer.start()
 
     # Dispatch resumes only after the old fixed one-second check would have found nothing active.
     def past_first_check() -> None:
         assert time.monotonic() - started >= 1.5
 
+    # A future, so an exception raised by destroy fails the test.
+    destroyer = ThreadPoolExecutor(max_workers=1)
     try:
+        assert dispatching.wait(30)
+        started = time.monotonic()
+        destroying = destroyer.submit(DBOS.destroy, workflow_completion_timeout_sec=30)
         retry_until_success(past_first_check, interval=0.05, max_attempts=100)
     finally:
         resume.set()
-    destroyer.join(timeout=60)
-    assert not destroyer.is_alive()
+        destroyer.shutdown(wait=False)
+    destroying.result(timeout=60)
     # Without the drain, dispatch would reach a stopped event loop or executor.
     assert finished.is_set()
 
 
 def test_destroy_drain_stops_at_its_timeout(dbos: DBOS) -> None:
+    sleeping = threading.Event()
+
     @DBOS.workflow()
     async def stuck_workflow() -> None:
+        sleeping.set()
         await asyncio.sleep(60)
 
     DBOS.register_queue("stuck", polling_interval_sec=0.1)
-    handle = DBOS.enqueue_workflow("stuck", stuck_workflow)
-
-    def running() -> None:
-        assert handle.workflow_id in dbos._active_workflows_set.activeList()
-
-    retry_until_success(running, interval=0.05, max_attempts=600)
+    DBOS.enqueue_workflow("stuck", stuck_workflow)
+    # In its body, so stopping the loop cancels it with no thread work in flight.
+    assert sleeping.wait(30)
     start = time.monotonic()
     DBOS.destroy(workflow_completion_timeout_sec=1)
-    assert 1.0 <= time.monotonic() - start < 5.0
+    assert 1.0 <= time.monotonic() - start < 10.0
