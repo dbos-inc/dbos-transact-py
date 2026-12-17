@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import functools
 import gc
 import logging
@@ -33,7 +34,7 @@ from dbos._error import (
 )
 from dbos._event_loop import BackgroundEventLoop
 from dbos._schemas.system_database import SystemSchema
-from tests.conftest import retry_until_success
+from tests.conftest import retry_until_success, writing_as_owner
 
 
 @pytest.mark.asyncio
@@ -309,26 +310,27 @@ async def test_recv_async_cancelled_during_setup(dbos: DBOS) -> None:
         original_recv_check(*args, **kwargs)
 
     sys_db.recv_check = blocking_recv_check  # type: ignore[method-assign]
-    try:
-        recv_task = asyncio.create_task(
-            sys_db.recv_async(wfid, 100, 101, topic, timeout_seconds=10)
-        )
-        assert await asyncio.to_thread(in_setup.wait, 10)
-        # Cancel while the thread is mid-registration, then let it finish so
-        # the cancellation's synchronous cleanup can run to completion.
-        recv_task.cancel()
-        release_setup.set()
-        with pytest.raises(asyncio.CancelledError):
-            await recv_task
-        # Cleanup finished before CancelledError propagated.
-        assert sys_db.notifications_map.get(payload) is None
-    finally:
-        sys_db.recv_check = original_recv_check  # type: ignore[method-assign]
+    with writing_as_owner(sys_db, wfid):
+        try:
+            recv_task = asyncio.create_task(
+                sys_db.recv_async(wfid, 100, 101, topic, timeout_seconds=10)
+            )
+            assert await asyncio.to_thread(in_setup.wait, 10)
+            # Cancel while the thread is mid-registration, then let it finish so
+            # the cancellation's synchronous cleanup can run to completion.
+            recv_task.cancel()
+            release_setup.set()
+            with pytest.raises(asyncio.CancelledError):
+                await recv_task
+            # Cleanup finished before CancelledError propagated.
+            assert sys_db.notifications_map.get(payload) is None
+        finally:
+            sys_db.recv_check = original_recv_check  # type: ignore[method-assign]
 
-    # A later recv on the same workflow and topic still works and cleans up.
-    message = await sys_db.recv_async(wfid, 102, 103, topic, timeout_seconds=0.1)
-    assert message is None
-    assert sys_db.notifications_map.get(payload) is None
+        # A later recv on the same workflow and topic still works and cleans up.
+        message = await sys_db.recv_async(wfid, 102, 103, topic, timeout_seconds=0.1)
+        assert message is None
+        assert sys_db.notifications_map.get(payload) is None
 
 
 @pytest.mark.asyncio
@@ -409,11 +411,18 @@ async def test_async_wait_does_not_recheck_past_its_deadline(
     monkeypatch.setattr(sys_db, check_name, counting_check)
 
     timeout = 1.0
-    start = time.time()
-    if wait_op == "get_event":
-        assert await sys_db.get_event_async(wfid, "k", timeout) is None
-    else:
-        assert await sys_db.recv_async(wfid, 100, 101, "topic", timeout) is None
+    # recv records its step, so it runs as the workflow's owner.
+    owner = (
+        writing_as_owner(sys_db, wfid)
+        if wait_op == "recv"
+        else contextlib.nullcontext()
+    )
+    with owner:
+        start = time.time()
+        if wait_op == "get_event":
+            assert await sys_db.get_event_async(wfid, "k", timeout) is None
+        else:
+            assert await sys_db.recv_async(wfid, 100, 101, "topic", timeout) is None
     deadline = start + timeout
 
     late = [c for c in calls if c > deadline]

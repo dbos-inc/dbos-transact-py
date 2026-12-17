@@ -763,6 +763,7 @@ def queue_worker_thread(
 
         def dequeue() -> None:
             nonlocal contended, polled
+            owner_xid: Optional[str] = None
             try:
                 if not queue._has_partition_limits():
                     owner_xid = generate_uuid()
@@ -865,11 +866,17 @@ def queue_worker_thread(
                 elif dbos._sys_db.is_serialization_conflict(e):
                     # Backed off once per poll below, however many scopes conflicted.
                     contended = True
-                elif isinstance(e, OperationalError) or not stop_event.is_set():
-                    # Other database errors stay quiet while stopping, like any other exception.
-                    dbos.logger.warning(
-                        f"Exception encountered in queue thread for {queue.name}: {e}"
-                    )
+                else:
+                    if isinstance(e, OperationalError) or not stop_event.is_set():
+                        # Other database errors stay quiet while stopping, like any other exception.
+                        dbos.logger.warning(
+                            f"Exception encountered in queue thread for {queue.name}: {e}"
+                        )
+                    # The claim may have committed with its reply lost: start what its token holds.
+                    if owner_xid is not None:
+                        lost = dbos._sys_db.get_claimed_workflows(queue.name, owner_xid)
+                        polled += len(lost)
+                        start_dequeued_workflows(lost, owner_xid)
             except Exception as e:
                 if not stop_event.is_set():
                     # Only print the error if the thread is not stopping
