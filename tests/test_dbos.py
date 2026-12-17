@@ -3234,6 +3234,7 @@ def test_destroy_waits_for_queued_workflow_before_it_becomes_active(
         if timer.ident is not None:
             timer.join(timeout=5)
 
+
 def test_destroy(dbos: DBOS, config: DBOSConfig) -> None:
 
     @DBOS.workflow()
