@@ -106,6 +106,11 @@ def validate_enqueue_options(options: EnqueueOptions) -> None:
         raise DBOSException(
             f"Invalid priority {priority}. Priority must be between {MinPriority}~{MaxPriority}."
         )
+    workflow_timeout = options.get("workflow_timeout")
+    if workflow_timeout is not None and not workflow_timeout > 0:
+        raise DBOSException(
+            f"Invalid workflow timeout {workflow_timeout}. Timeouts must be positive."
+        )
     workflow_id = options.get("workflow_id")
     if workflow_id is not None:
         validate_workflow_id(workflow_id)
