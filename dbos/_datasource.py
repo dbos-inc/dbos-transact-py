@@ -47,7 +47,7 @@ from dbos._serialization import (
     serialize_exception,
     serialize_value,
 )
-from dbos._utils import retriable_postgres_exception
+from dbos._utils import render_db_url, retriable_postgres_exception
 
 from ._logger import dbos_logger
 
@@ -164,7 +164,7 @@ def _log_datasource_init(
     if has_engine:
         dbos_logger.info(f"Initializing {name} with custom engine")
     else:
-        printable_url = sa.make_url(database_url).render_as_string(hide_password=True)
+        printable_url = render_db_url(database_url)
         dbos_logger.info(f"Initializing DBOS {name} with URL: {printable_url}")
         if not database_url.startswith("sqlite"):
             dbos_logger.info(f"DBOS {name} engine parameters: {engine_kwargs}")

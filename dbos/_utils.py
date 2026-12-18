@@ -6,9 +6,11 @@ import sys
 import threading
 import uuid
 from types import TracebackType
-from typing import Any, Optional, Set, Tuple, Type
+from typing import Any, List, Optional, Set, Tuple, Type, Union
+from urllib.parse import unquote_plus
 
 from sqlalchemy.dialects.postgresql.base import PGDialect
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import DBAPIError
 
 INTERNAL_QUEUE_NAME = "_dbos_internal_queue"
@@ -202,6 +204,34 @@ def quote_literal(value: str) -> str:
     if "\\" in value:
         return "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
     return "'" + value.replace("'", "''") + "'"
+
+
+# libpq accepts these as URL query parameters. SQLAlchemy's hide_password
+# masks only the userinfo password, so a log of the rendered URL would
+# otherwise include them. Compared case-insensitively; the key spelling stays.
+_SECRET_QUERY_KEYS = frozenset({"password", "sslpassword"})
+
+
+def render_db_url(url: Union[str, URL]) -> str:
+    """Render a database URL safe to log or put in an error message.
+
+    ``URL.render_as_string(hide_password=True)`` masks the userinfo password.
+    ``password`` and ``sslpassword`` query parameters are replaced with
+    ``***`` as well. Every other parameter is left as SQLAlchemy renders it.
+    """
+    parsed = make_url(url)
+    rendered = parsed.render_as_string(hide_password=True)
+    base, separator, raw_query = rendered.partition("?")
+    if not separator:
+        return rendered
+    masked: List[str] = []
+    for part in raw_query.split("&"):
+        key, eq, _value = part.partition("=")
+        if eq and unquote_plus(key).lower() in _SECRET_QUERY_KEYS:
+            masked.append(f"{key}=***")
+        else:
+            masked.append(part)
+    return f"{base}?{'&'.join(masked)}"
 
 
 def sqlstate(driver_error: Optional[BaseException]) -> Optional[str]:
