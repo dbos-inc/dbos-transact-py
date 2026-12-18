@@ -106,6 +106,9 @@ def test_stream_read_offset(dbos: DBOS) -> None:
     assert list(DBOS.read_stream(wfid, stream_key, offset=5)) == []
     assert list(DBOS.read_stream(wfid, stream_key, offset=100)) == []
 
+    with pytest.raises(ValueError, match="offset must not be negative"):
+        list(DBOS.read_stream(wfid, stream_key, offset=-1))
+
 
 @pytest.mark.asyncio
 async def test_stream_read_offset_async(dbos: DBOS) -> None:
@@ -124,6 +127,9 @@ async def test_stream_read_offset_async(dbos: DBOS) -> None:
 
     values = [v async for v in DBOS.read_stream_async(wfid, stream_key, offset=3)]
     assert values == [3, 4]
+
+    with pytest.raises(ValueError, match="offset must not be negative"):
+        await anext(DBOS.read_stream_async(wfid, stream_key, offset=-1))
 
 
 def test_stream_read_values_returns_status_and_values(dbos: DBOS) -> None:
@@ -529,6 +535,8 @@ def test_stream_offset_past_close_while_writer_active(
     wfid = handle.workflow_id
 
     async def read_async() -> None:
+        with pytest.raises(ValueError, match="offset must not be negative"):
+            await client.read_stream_offset_async(wfid, "s", -1, timeout_seconds=0)
         assert [
             v
             async for v in client.read_stream_async(
@@ -541,6 +549,8 @@ def test_stream_offset_past_close_while_writer_active(
 
     try:
         assert closed.wait(timeout=10)
+        with pytest.raises(ValueError, match="offset must not be negative"):
+            client.read_stream_offset(wfid, "s", -1, timeout_seconds=0)
         # A zero timeout distinguishes an exhausted stream from one still awaiting a value.
         with pytest.raises(DBOSStreamTimeoutError) as exc:
             DBOS.read_stream_offset(wfid, "other", 5, timeout_seconds=0)
