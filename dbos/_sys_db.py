@@ -6818,24 +6818,50 @@ class SystemDatabase(ABC):
             return False
         with self.engine.begin() as c:
             res = c.execute(
-                sa.update(self.tables.workflow_status)
-                .where(*self._wf(self.tables.workflow_status, workflow_id))
-                .where(
-                    self.tables.workflow_status.c.status
-                    == WorkflowStatusString.PENDING.value
-                )
-                .where(self.tables.workflow_status.c.executor_id.in_(executor_ids))
-                .values(
-                    status=WorkflowStatusString.ENQUEUED.value,
-                    owner_xid=None,
-                    started_at_epoch_ms=None,
-                    updated_at=self._now_ms_sql(),
-                    queue_name=sa.func.coalesce(
-                        self.tables.workflow_status.c.queue_name, recovery_queue_name
-                    ),
+                self._reenqueue_for_recovery(executor_ids, recovery_queue_name).where(
+                    *self._wf(self.tables.workflow_status, workflow_id)
                 )
             )
             return res.rowcount > 0
+
+    @db_retry()
+    def reenqueue_batch_for_recovery(
+        self,
+        workflow_ids: List[str],
+        executor_ids: List[str],
+        recovery_queue_name: str,
+    ) -> Set[str]:
+        """reenqueue_for_recovery for many workflows in one statement. Returns the
+        IDs of those re-enqueued."""
+        if not workflow_ids or not executor_ids:
+            return set()
+        ws = self.tables.workflow_status
+        with self.engine.begin() as c:
+            rows = c.execute(
+                self._reenqueue_for_recovery(executor_ids, recovery_queue_name)
+                .where(*self._wf_in(ws, workflow_ids))
+                .returning(ws.c.workflow_uuid)
+            ).fetchall()
+            return {row[0] for row in rows}
+
+    def _reenqueue_for_recovery(
+        self, executor_ids: List[str], recovery_queue_name: str
+    ) -> sa.Update:
+        """The update returning these executors' PENDING workflows to a queue; the
+        caller names the workflows."""
+        ws = self.tables.workflow_status
+        return (
+            sa.update(ws)
+            .where(ws.c.status == WorkflowStatusString.PENDING.value)
+            .where(ws.c.executor_id.in_(executor_ids))
+            .values(
+                status=WorkflowStatusString.ENQUEUED.value,
+                owner_xid=None,
+                started_at_epoch_ms=None,
+                updated_at=self._now_ms_sql(),
+                queue_name=sa.func.coalesce(ws.c.queue_name, recovery_queue_name),
+            )
+        )
 
     T = TypeVar("T")
 
