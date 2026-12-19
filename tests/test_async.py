@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import functools
 import gc
+import inspect
 import logging
 import threading
 import time
@@ -1412,6 +1413,22 @@ async def test_submit_coroutine_from_own_loop_raises_instead_of_hanging() -> Non
             bg.submit_coroutine(coro)
     finally:
         bg.stop()
+
+
+def test_submit_coroutine_closes_a_coroutine_its_loop_refuses() -> None:
+    """A stopped loop refuses the coroutine before any task wraps it, so
+    submit_coroutine closes it instead of leaving it never awaited."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    bg.stop()
+
+    async def noop() -> None:
+        pass
+
+    coro = noop()
+    with pytest.raises(RuntimeError, match="Event loop is closed"):
+        bg.submit_coroutine(coro)
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
 # Regression: a concurrent end_workflow() (shutdown) could blank an async child's id while its registration ran in a to_thread worker, persisting empty ids.

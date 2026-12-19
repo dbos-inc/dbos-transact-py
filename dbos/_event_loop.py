@@ -127,4 +127,10 @@ class BackgroundEventLoop:
                 "thread, which would deadlock. Schedule the coroutine without "
                 "blocking instead."
             )
-        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except BaseException:
+            # A closed loop refuses the coroutine before anything wraps it in a task.
+            coro.close()
+            raise
+        return future.result()
