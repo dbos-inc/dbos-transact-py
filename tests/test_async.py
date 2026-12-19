@@ -1431,6 +1431,43 @@ def test_submit_coroutine_closes_a_coroutine_its_loop_refuses() -> None:
     assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
+def test_submit_coroutine_during_shutdown_closes_instead_of_hanging() -> None:
+    """A coroutine handed over in the loop's last iteration would be accepted but never
+    run, leaving the submitter blocked forever."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    last_iteration, returned = threading.Event(), threading.Event()
+    real_shutdown = bg._shutdown
+
+    async def shutdown_then_hold() -> None:
+        await real_shutdown()
+        last_iteration.set()
+        returned.wait(5)  # Only bounds the failure; a refused submit returns at once.
+
+    async def noop() -> None:
+        pass
+
+    coro = noop()
+    raised: List[BaseException] = []
+
+    def submit() -> None:
+        assert last_iteration.wait(10)
+        try:
+            bg.submit_coroutine(coro)
+        except BaseException as e:
+            raised.append(e)
+        returned.set()
+
+    bg._shutdown = shutdown_then_hold  # type: ignore[method-assign]
+    submitter = threading.Thread(target=submit, daemon=True)
+    submitter.start()
+    bg.stop()
+    submitter.join(10)
+    assert not submitter.is_alive()
+    assert [str(e) for e in raised] == ["Event loop is closed"]
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+
+
 # Regression: a concurrent end_workflow() (shutdown) could blank an async child's id while its registration ran in a to_thread worker, persisting empty ids.
 
 

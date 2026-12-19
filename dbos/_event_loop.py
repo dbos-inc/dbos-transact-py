@@ -28,6 +28,8 @@ class BackgroundEventLoop:
         self._running = False
         self._ready = threading.Event()
         self._executor: Optional[Executor] = None
+        self._accepting = threading.Lock()
+        self._closing = False
 
     def start(self, executor: Optional[Executor] = None) -> None:
         """Start the loop. Its asyncio.to_thread calls, such as each workflow's outcome
@@ -37,6 +39,7 @@ class BackgroundEventLoop:
             return
 
         self._executor = executor
+        self._closing = False
         self.set_main_loop()
         self._thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._thread.start()
@@ -46,7 +49,10 @@ class BackgroundEventLoop:
         if not self._running or self._loop is None or self._thread is None:
             return
 
-        asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
+        with self._accepting:
+            # A coroutine accepted before this is a task by the time _shutdown cancels it.
+            self._closing = True
+            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             dbos_logger.warning(
@@ -127,10 +133,15 @@ class BackgroundEventLoop:
                 "thread, which would deadlock. Schedule the coroutine without "
                 "blocking instead."
             )
-        try:
-            future = asyncio.run_coroutine_threadsafe(coro, loop)
-        except BaseException:
-            # A closed loop refuses the coroutine before anything wraps it in a task.
-            coro.close()
-            raise
+        with self._accepting:
+            if self._closing and loop is self._loop:
+                # Accepted now, it would land after _shutdown and never run.
+                coro.close()
+                raise RuntimeError("Event loop is closed")
+            try:
+                future = asyncio.run_coroutine_threadsafe(coro, loop)
+            except BaseException:
+                # A closed loop refuses the coroutine before anything wraps it in a task.
+                coro.close()
+                raise
         return future.result()
