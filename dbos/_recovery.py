@@ -10,6 +10,7 @@ from ._sys_db import GetPendingWorkflowsOutput
 if TYPE_CHECKING:
     from ._dbos import DBOS
 
+# Stays under bind-parameter limits (SQLite caps at 32766, libpq at 65535).
 RECOVERY_BATCH_SIZE = 4096
 
 
@@ -19,16 +20,19 @@ def _recover_workflows(
     executor_ids: List[str],
     stop_event: Optional[threading.Event] = None,
 ) -> List[GetPendingWorkflowsOutput]:
-    """Re-enqueue pending workflows through the queue's atomic ENQUEUED->PENDING dequeue."""
+    """Make pending workflows eligible for execution again; return those this call re-enqueued.
+
+    Recovery re-enqueues rather than executing directly, so that every recovered
+    workflow starts through the queue's atomic ENQUEUED->PENDING dequeue. That
+    handoff admits exactly one runner, which makes duplicate recovery requests
+    idempotent.
+    """
     sys_db = dbos._sys_db
-    # Leave room for the executor IDs and the fixed binds in the UPDATE.
-    limit = 999 if sys_db._is_sqlite else 65535
-    size = max(1, min(RECOVERY_BATCH_SIZE, limit - len(executor_ids) - 16))
     recovered: List[GetPendingWorkflowsOutput] = []
-    for start in range(0, len(workflows), size):
+    for start in range(0, len(workflows), RECOVERY_BATCH_SIZE):
         if stop_event is not None and stop_event.is_set():
             break
-        batch = workflows[start : start + size]
+        batch = workflows[start : start + RECOVERY_BATCH_SIZE]
         if not sys_db.sharded and len(batch) > 1:
             try:
                 ids = sys_db.reenqueue_batch_for_recovery(
