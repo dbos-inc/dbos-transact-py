@@ -23,6 +23,7 @@ from dbos._utils import GlobalParams, duration_to_ms, generate_uuid
 from ._sys_db import (
     SystemDatabase,
     WorkflowStatus,
+    refuse_self_target,
     rewind_targets,
     rewindable_status,
 )
@@ -91,6 +92,48 @@ def fork_workflow(
         conn=conn,
     )
     return forked_workflow_id
+
+
+def drop_deleted_datasource_checkpoints(
+    dbos: "DBOS",
+    workflow_ids: list[str],
+    *,
+    delete_children: bool,
+    caller_workflow_id: Optional[str] = None,
+) -> None:
+    """Drop the datasource checkpoints of workflows about to be deleted, so a
+    reused workflow ID cannot replay the deleted run's transaction results.
+    Runs before the system-database delete; checkpoint deletion is idempotent,
+    so a failed delete can be retried."""
+    ids = list(workflow_ids)
+    if delete_children:
+        seen = set(ids)
+        level = list(ids)
+        while level:
+            level = [
+                child["workflow_uuid"]
+                for child in dbos._sys_db.list_workflows(
+                    parent_workflow_id=level, load_input=False, load_output=False
+                )
+                if child["workflow_uuid"] not in seen
+            ]
+            seen.update(level)
+            ids.extend(level)
+    # Refuse before dropping anything: a refused delete must leave a live
+    # workflow's checkpoints intact.
+    refuse_self_target(
+        caller_workflow_id,
+        ids,
+        "delete",
+        descendant=caller_workflow_id not in workflow_ids,
+    )
+    for workflow_id in ids:
+        _delete_datasource_checkpoints(
+            dbos._registry.datasources,
+            workflow_id,
+            1,
+            dbos._background_event_loop.submit_coroutine,
+        )
 
 
 def delete_workflow(
