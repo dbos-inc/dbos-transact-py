@@ -51,6 +51,7 @@ from dbos._serialization import (
 from dbos._sys_db import SystemDatabase, WorkflowStatus
 from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, check_async, generate_uuid
 from dbos._workflow_commands import (
+    drop_deleted_datasource_checkpoints,
     drop_rewound_datasource_checkpoints,
     fork_workflow,
     rewind_workflows,
@@ -3307,6 +3308,14 @@ class DBOS:
             step_ctx = snapshot_step_context(reserve_sleep_id=False)
             caller = _calling_workflow_id(step_ctx)
 
+            def drop_checkpoints() -> None:
+                drop_deleted_datasource_checkpoints(
+                    _get_dbos_instance(),
+                    workflow_ids,
+                    delete_children=delete_children,
+                    caller_workflow_id=caller,
+                )
+
             def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Deleting workflow(s): {workflow_ids}")
                 delete_workflow(
@@ -3317,7 +3326,9 @@ class DBOS:
                     conn=c,
                 )
 
-            return _write_as_step(step_ctx, "DBOS.deleteWorkflow", fn)
+            return _write_as_step(
+                step_ctx, "DBOS.deleteWorkflow", fn, before=drop_checkpoints
+            )
 
     @classmethod
     async def delete_workflows_async(
@@ -3340,6 +3351,14 @@ class DBOS:
             caller = _calling_workflow_id(step_ctx)
             await cls._configure_asyncio_thread_pool()
 
+            def drop_checkpoints() -> None:
+                drop_deleted_datasource_checkpoints(
+                    _get_dbos_instance(),
+                    workflow_ids,
+                    delete_children=delete_children,
+                    caller_workflow_id=caller,
+                )
+
             def fn(c: Optional[sa.Connection]) -> None:
                 dbos_logger.info(f"Deleting workflow(s): {workflow_ids}")
                 delete_workflow(
@@ -3351,7 +3370,9 @@ class DBOS:
                 )
 
             return await asyncio.to_thread(
-                _write_as_step, step_ctx, "DBOS.deleteWorkflow", fn
+                lambda: _write_as_step(
+                    step_ctx, "DBOS.deleteWorkflow", fn, before=drop_checkpoints
+                )
             )
 
     @classmethod
