@@ -3173,7 +3173,16 @@ class SystemDatabase(ABC):
 
                 streams = self.tables.streams
 
-                # Copy streams for all applicable workflows.
+                # A rewind appends new writes after the old run's entries, so
+                # filtering by step can leave gaps. Readers need consecutive
+                # offsets starting at zero in each fork and stream.
+                fork_offset = (
+                    sa.func.row_number().over(
+                        partition_by=[mapping_subquery.c.fork_id, streams.c.key],
+                        order_by=streams.c.offset,
+                    )
+                    - 1
+                )
                 c.execute(
                     sa.insert(streams).from_select(
                         [
@@ -3192,7 +3201,7 @@ class SystemDatabase(ABC):
                             streams.c.key,
                             streams.c.value,
                             streams.c.serialization,
-                            streams.c.offset,
+                            fork_offset.label("offset"),
                         ).select_from(
                             mapping_subquery.join(
                                 streams,
