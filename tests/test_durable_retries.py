@@ -239,6 +239,77 @@ def test_durable_retries_replay_ignores_should_retry(dbos: DBOS) -> None:
     assert calls == 2
 
 
+def test_durable_retries_checkpoint_should_retry_error(dbos: DBOS) -> None:
+    calls = 0
+
+    def should_retry(e: BaseException) -> bool:
+        raise FatalError("invalid retry policy")
+
+    @DBOS.step(
+        durable_retries=True,
+        retries_allowed=True,
+        max_attempts=2,
+        should_retry=should_retry,
+    )
+    def step() -> None:
+        nonlocal calls
+        calls += 1
+        raise RetryableError("transient")
+
+    @DBOS.workflow()
+    def workflow() -> None:
+        step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid), pytest.raises(FatalError, match="invalid retry policy"):
+        workflow()
+    with pytest.raises(FatalError, match="invalid retry policy"):
+        reexecute_workflow_by_id(dbos, wfid).get_result()
+    assert calls == 1
+    assert journal(wfid) == [(1, step.__qualname__, True)]
+
+
+@pytest.mark.asyncio
+async def test_durable_retries_checkpoint_async_should_retry_error(dbos: DBOS) -> None:
+    calls = 0
+
+    async def should_retry(e: BaseException) -> bool:
+        if calls == 1:
+            return True
+        raise FatalError("invalid retry policy")
+
+    @DBOS.step(
+        durable_retries=True,
+        retries_allowed=True,
+        interval_seconds=0,
+        max_attempts=3,
+        should_retry=should_retry,
+    )
+    async def step() -> None:
+        nonlocal calls
+        calls += 1
+        raise RetryableError("transient")
+
+    @DBOS.workflow()
+    async def workflow() -> None:
+        await step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid), pytest.raises(FatalError, match="invalid retry policy"):
+        await workflow()
+    with pytest.raises(FatalError, match="invalid retry policy"):
+        await asyncio.to_thread(
+            lambda: reexecute_workflow_by_id(dbos, wfid).get_result()
+        )
+    assert calls == 2
+    name = step.__qualname__
+    assert await asyncio.to_thread(journal, wfid) == [
+        (1, name, True),
+        (2, "DBOS.sleep", False),
+        (3, name, True),
+    ]
+
+
 def test_durable_retries_backoff(dbos: DBOS) -> None:
     calls = 0
 

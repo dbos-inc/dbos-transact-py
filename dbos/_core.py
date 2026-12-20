@@ -2848,9 +2848,13 @@ def _invoke_step_durable_retries(
                         except DBOSWorkflowCancelledError:
                             raise
                         except Exception as error:
-                            retryable = should_retry is None or bool(
-                                should_retry(error)
-                            )
+                            try:
+                                retryable = should_retry is None or bool(
+                                    should_retry(error)
+                                )
+                            except Exception as predicate_error:
+                                # Replay the exception that reached the workflow.
+                                error, retryable = predicate_error, False
                             retried = settle_failure(
                                 ctx, start_ms, attempt, error, retryable, errors
                             )
@@ -2888,10 +2892,13 @@ def _invoke_step_durable_retries(
                         except Exception as error:
                             retryable = True
                             if should_retry is not None:
-                                verdict = should_retry(error)
-                                if inspect.isawaitable(verdict):
-                                    verdict = await verdict
-                                retryable = bool(verdict)
+                                try:
+                                    verdict = should_retry(error)
+                                    if inspect.isawaitable(verdict):
+                                        verdict = await verdict
+                                    retryable = bool(verdict)
+                                except Exception as predicate_error:
+                                    error, retryable = predicate_error, False
                             retried = await asyncio.to_thread(
                                 settle_failure,
                                 ctx,
