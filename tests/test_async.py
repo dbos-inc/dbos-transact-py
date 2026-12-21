@@ -1583,6 +1583,34 @@ def test_submit_coroutine_to_an_adopted_loop_that_closes() -> None:
     assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
 
 
+def test_submit_coroutine_interrupted_after_handover_leaves_it_running() -> None:
+    """An interrupt just after the loop accepts a coroutine must not close it mid-run."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    assert bg._loop is not None
+    started, release, finished = (threading.Event() for _ in range(3))
+
+    async def step() -> None:
+        started.set()
+        await asyncio.to_thread(release.wait, 10)
+        finished.set()
+
+    def interrupt(handover: int) -> None:
+        if handover == 1:
+            assert started.wait(10)
+            raise KeyboardInterrupt
+
+    _on_handover(bg._loop, interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            bg.submit_coroutine(step())
+        release.set()
+        assert finished.wait(10)
+    finally:
+        release.set()
+        bg.stop()
+
+
 def test_submit_coroutine_raises_the_coroutines_own_timeout() -> None:
     bg = BackgroundEventLoop()
     bg.start()

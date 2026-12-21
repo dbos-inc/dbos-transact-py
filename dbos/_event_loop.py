@@ -133,7 +133,7 @@ class BackgroundEventLoop:
             )
         try:
             future = asyncio.run_coroutine_threadsafe(coro, loop)
-        except BaseException:
+        except RuntimeError:
             # A closed loop refuses the coroutine before anything wraps it in a task.
             coro.close()
             raise
