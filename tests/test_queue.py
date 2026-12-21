@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import inspect
 import itertools
 import multiprocessing
 import multiprocessing.synchronize
@@ -1473,6 +1474,53 @@ def test_failed_async_handoff_releases_worker_slot(
     handle: WorkflowHandle[Any] = DBOS.enqueue_workflow("one_slot", workflow)
     assert result_within_30s(handle) == "ran"
     assert stranded.get_status().status == WorkflowStatusString.PENDING.value
+
+
+def test_dispatch_after_destroy_closed_the_loop_closes_its_coroutine(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default destroy() closes the event loop before it joins the queue workers, so
+    the loop refuses a workflow dispatched in between. Its coroutine is closed, not
+    leaked."""
+
+    @DBOS.workflow()
+    async def workflow() -> None:
+        pass
+
+    event_loop = dbos._background_event_loop
+    real_stop, real_submit = event_loop.stop, event_loop.submit_coroutine
+    dispatching, loop_closed, dispatched = (threading.Event() for _ in range(3))
+    submitted: List[Any] = []
+
+    # The worker has claimed the workflow and dispatches it only once the loop is closed.
+    def held_dispatch(instance: DBOS, status: Any, owner_xid: str) -> Any:
+        dispatching.set()
+        assert loop_closed.wait(30)
+        try:
+            return _core.execute_dequeued_workflow(instance, status, owner_xid)
+        finally:
+            dispatched.set()
+
+    def stop_then_release(*args: Any, **kwargs: Any) -> None:
+        real_stop(*args, **kwargs)
+        loop_closed.set()
+
+    def record(coro: Any) -> Any:
+        submitted.append(coro)
+        return real_submit(coro)
+
+    monkeypatch.setattr("dbos._queue.execute_dequeued_workflow", held_dispatch)
+    monkeypatch.setattr(event_loop, "stop", stop_then_release)
+    monkeypatch.setattr(event_loop, "submit_coroutine", record)
+
+    DBOS.register_queue("late", polling_interval_sec=0.05)
+    DBOS.enqueue_workflow("late", workflow)
+    assert dispatching.wait(30)
+    DBOS.destroy()
+    assert dispatched.wait(30)
+    assert [inspect.getcoroutinestate(coro) for coro in submitted] == [
+        inspect.CORO_CLOSED
+    ]
 
 
 @pytest.mark.parametrize("runs_before_submit_fails", [False, True])

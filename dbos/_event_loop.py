@@ -83,6 +83,8 @@ class BackgroundEventLoop:
         await asyncio.gather(*tasks, return_exceptions=True)
         # Suspended async generators are not tasks, but may still own resources.
         await self._loop.shutdown_asyncgens()
+        # Lets a coroutine that finished in this iteration deliver its result.
+        await asyncio.sleep(0)
         self._loop.stop()
 
     def set_main_loop(self) -> None:
@@ -127,4 +129,10 @@ class BackgroundEventLoop:
                 "thread, which would deadlock. Schedule the coroutine without "
                 "blocking instead."
             )
-        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            # A closed loop refuses the coroutine before anything wraps it in a task.
+            coro.close()
+            raise
+        return future.result()
