@@ -1,6 +1,4 @@
 import asyncio
-import concurrent.futures
-import inspect
 import threading
 from concurrent.futures import Executor
 from typing import Any, Coroutine, Optional, TypeVar
@@ -137,17 +135,4 @@ class BackgroundEventLoop:
             # A closed loop refuses the coroutine before anything wraps it in a task.
             coro.close()
             raise
-        while True:
-            try:
-                return future.result(timeout=1.0)
-            except concurrent.futures.TimeoutError:
-                # Read before done(), as a closed loop can no longer finish the coroutine.
-                closed = loop.is_closed()
-                # Finished just now, or the TimeoutError is the coroutine's own.
-                if future.done():
-                    return future.result()
-                # A loop that closed with the coroutine still scheduled never resolves it.
-                if closed:
-                    if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
-                        coro.close()
-                    raise RuntimeError("Event loop is closed") from None
+        return future.result()

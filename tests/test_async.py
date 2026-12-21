@@ -1,5 +1,4 @@
 import asyncio
-import concurrent.futures
 import contextlib
 import functools
 import gc
@@ -1465,35 +1464,6 @@ def _submit_in_thread(
     return thread, outcome
 
 
-def test_submit_coroutine_during_shutdown_closes_instead_of_hanging() -> None:
-    """A coroutine handed over in the loop's last iteration is accepted but never run,
-    which must not leave the submitter blocked forever."""
-    bg = BackgroundEventLoop()
-    bg.start()
-    last_iteration, handed_over = threading.Event(), threading.Event()
-    real_shutdown = bg._shutdown
-
-    async def shutdown_then_hold() -> None:
-        await real_shutdown()
-        assert bg._loop is not None
-        _on_handover(bg._loop, lambda _: handed_over.set())
-        last_iteration.set()
-        handed_over.wait(10)
-
-    async def noop() -> None:
-        pass
-
-    coro = noop()
-    bg._shutdown = shutdown_then_hold  # type: ignore[method-assign]
-    submitter, outcome = _submit_in_thread(bg, coro, last_iteration)
-    bg.stop()
-    submitter.join(10)
-    assert not submitter.is_alive()
-    assert handed_over.is_set()
-    assert [repr(e) for e in outcome] == ["RuntimeError('Event loop is closed')"]
-    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
-
-
 def test_submit_coroutine_finishing_as_the_loop_stops_returns_its_result() -> None:
     """A coroutine that finishes in the iteration that begins the shutdown still
     delivers its result."""
@@ -1550,39 +1520,6 @@ def test_submit_coroutine_runs_while_shutdown_waits_on_cleanup() -> None:
     assert not stopper.is_alive() and not cancelled.is_alive()
 
 
-def test_submit_coroutine_to_an_adopted_loop_that_closes() -> None:
-    """The application's own loop can also close on a coroutine it accepted but never ran."""
-    bg = BackgroundEventLoop()
-    app_loop = asyncio.new_event_loop()
-    last_iteration, handed_over = threading.Event(), threading.Event()
-
-    async def noop() -> None:
-        pass
-
-    async def adopt() -> None:
-        bg.set_main_loop()
-
-    def finish() -> None:
-        last_iteration.set()
-        handed_over.wait(10)
-        app_loop.stop()
-
-    coro = noop()
-    submitter, outcome = _submit_in_thread(bg, coro, last_iteration)
-    try:
-        app_loop.run_until_complete(adopt())
-        _on_handover(app_loop, lambda _: handed_over.set())
-        app_loop.call_soon(finish)
-        app_loop.run_forever()
-    finally:
-        app_loop.close()
-    submitter.join(10)
-    assert not submitter.is_alive()
-    assert handed_over.is_set()
-    assert [repr(e) for e in outcome] == ["RuntimeError('Event loop is closed')"]
-    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
-
-
 def test_submit_coroutine_interrupted_after_handover_leaves_it_running() -> None:
     """An interrupt just after the loop accepts a coroutine must not close it mid-run."""
     bg = BackgroundEventLoop()
@@ -1608,25 +1545,6 @@ def test_submit_coroutine_interrupted_after_handover_leaves_it_running() -> None
         assert finished.wait(10)
     finally:
         release.set()
-        bg.stop()
-
-
-def test_submit_coroutine_raises_the_coroutines_own_timeout() -> None:
-    bg = BackgroundEventLoop()
-    bg.start()
-
-    async def times_out() -> None:
-        raise concurrent.futures.TimeoutError("its own")
-
-    async def outlasts_a_wait() -> str:
-        await asyncio.sleep(1.2)
-        return "result"
-
-    try:
-        with pytest.raises(concurrent.futures.TimeoutError, match="its own"):
-            bg.submit_coroutine(times_out())
-        assert bg.submit_coroutine(outlasts_a_wait()) == "result"
-    finally:
         bg.stop()
 
 
