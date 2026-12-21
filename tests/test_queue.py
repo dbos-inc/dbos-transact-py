@@ -2,6 +2,7 @@ import asyncio
 import gc
 import inspect
 import itertools
+import json
 import multiprocessing
 import multiprocessing.synchronize
 import os
@@ -15,7 +16,7 @@ import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import pytest
 import sqlalchemy as sa
@@ -54,6 +55,7 @@ from dbos._queue import (
 from dbos._schemas.system_database import SystemSchema
 from dbos._shard_keys import scoped_shard_key
 from dbos._sys_db import DequeueStopReason, WorkflowStatusString
+from dbos._sys_db_postgres import PostgresSystemDatabase
 from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams
 from tests.conftest import (
     default_config,
@@ -66,6 +68,7 @@ from tests.conftest import (
     set_workflow_status,
     using_sharding,
     using_sqlite,
+    wait_for_listener,
 )
 
 
@@ -6108,6 +6111,7 @@ def test_queue_backs_off_once_per_poll_across_scopes() -> None:
 
     class ConflictingSysDb:
         sharded = True
+        queue_woken_at: Dict[str, float] = {}
 
         def dequeue_scopes(self, queue_name: str) -> List[Optional[str]]:
             # One full poll over three conflicting scopes, then stop.
@@ -6132,6 +6136,7 @@ def test_queue_backs_off_once_per_poll_across_scopes() -> None:
     fake_dbos: Any = types.SimpleNamespace(
         _sys_db=ConflictingSysDb(),
         _active_workflows_set=types.SimpleNamespace(count_for_queue=lambda name: 0),
+        _queue_local_wakes=set(),
         logger=types.SimpleNamespace(warning=warnings.append, debug=lambda msg: None),
     )
     fake_queue: Any = types.SimpleNamespace(
@@ -6163,6 +6168,7 @@ def test_queue_stops_visiting_scopes_once_the_worker_is_full() -> None:
 
     class ClaimingSysDb:
         sharded = True
+        queue_woken_at: Dict[str, float] = {}
 
         def dequeue_scopes(self, queue_name: str) -> List[Optional[str]]:
             polls.append(1)
@@ -6188,6 +6194,7 @@ def test_queue_stops_visiting_scopes_once_the_worker_is_full() -> None:
     fake_dbos: Any = types.SimpleNamespace(
         _sys_db=ClaimingSysDb(),
         _active_workflows_set=types.SimpleNamespace(count_for_queue=lambda name: 0),
+        _queue_local_wakes=set(),
         logger=types.SimpleNamespace(
             warning=lambda msg: None, debug=lambda msg: None, error=lambda msg: None
         ),
@@ -6299,6 +6306,411 @@ def test_wakes_during_a_poll_cause_one_more(
     retry_until_success(waiting_again, interval=0.05, max_attempts=200)
     assert wake_event.set_at_wait[1:] == [True, False]
     assert polls == 2
+
+
+def notify_queue_wake(dbos: DBOS, name: str, schema: Optional[str] = None) -> None:
+    """Send a queue wake as another process's broadcast would."""
+    payload = json.dumps({"schema": schema or dbos._sys_db.schema, "queue": name})
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.text("SELECT pg_notify('dbos_queues_channel', :payload)"),
+            {"payload": payload},
+        )
+
+
+def record_heard_wakes(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, forward: bool = True
+) -> List[str]:
+    """Record the name of each queue wake this process hears from the database, and pass it on unless told not to."""
+    heard: List[str] = []
+    listener = dbos._sys_db.queue_wake_listener
+    assert listener is not None
+
+    def recording_listener(name: str) -> None:
+        if forward:
+            listener(name)
+        heard.append(name)
+
+    monkeypatch.setattr(dbos._sys_db, "queue_wake_listener", recording_listener)
+    wait_for_listener(cast(PostgresSystemDatabase, dbos._sys_db))
+    return heard
+
+
+def hear_everything_sent(heard: List[str]) -> None:
+    """Return once every wake this process sent so far has been heard: two broadcasts in turn, so the second goes out
+    in a later batch than any sent before the first."""
+    for _ in range(2):
+        marker = f"marker-{uuid.uuid4()}"
+        DBOS.wake_queue(marker, all_executors=True)
+        retry_until_success(
+            lambda: heard.index(marker), interval=0.01, max_attempts=3000
+        )
+
+
+class CountingEvent(threading.Event):
+    """A wake event that counts how often it's set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.sets = 0
+
+    def set(self) -> None:
+        self.sets += 1
+        super().set()
+
+
+class WatchedEvent(threading.Event):
+    """A wake event that tells whether its worker is waiting on it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.waiting = False
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        self.waiting = True
+        try:
+            return super().wait(timeout)
+        finally:
+            self.waiting = False
+
+
+class FakeClock:
+    """A module's `time`, with a monotonic clock the test sets."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+class ShiftedClock:
+    """A module's `time`, whose monotonic clock runs ahead of the real one by what the test adds, so timers still run."""
+
+    def __init__(self) -> None:
+        self.ahead = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.ahead
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+class EdgeRandom:
+    """A module's `random`, whose uniform always draws the lowest or the highest value."""
+
+    def __init__(self, highest: bool) -> None:
+        self.highest = highest
+
+    def uniform(self, a: float, b: float) -> float:
+        return b if self.highest else a
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(random, name)
+
+
+def test_wake_queue_on_all_executors_wakes_this_process(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
+) -> None:
+    @DBOS.workflow()
+    def queued(x: int) -> int:
+        return x
+
+    # Not through its own wake heard back from the database.
+    monkeypatch.setattr(dbos._sys_db, "queue_wake_listener", None)
+    # Only a wake can dequeue from this queue during the test.
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    retry_until_success(
+        lambda: dbos._queue_wake_events["sleepy"], interval=0.05, max_attempts=200
+    )
+    handle = DBOS.enqueue_workflow("sleepy", queued, 1)
+    DBOS.wake_queue("sleepy", all_executors=True)
+    assert result_within_30s(handle) == 1
+
+    # The next wake is held back, so the queue polls often meanwhile, though its own wake never came back.
+    handle = DBOS.enqueue_workflow("sleepy", queued, 2)
+    DBOS.wake_queue("sleepy", all_executors=True)
+    assert result_within_30s(handle) == 2
+
+
+def test_a_wake_from_another_process_polls_the_queue(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    @DBOS.workflow()
+    def queued(x: int) -> int:
+        return x
+
+    heard = record_heard_wakes(dbos, monkeypatch)
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    retry_until_success(
+        lambda: dbos._queue_wake_events["sleepy"], interval=0.05, max_attempts=200
+    )
+    handle = DBOS.enqueue_workflow("sleepy", queued, 1)
+    notify_queue_wake(dbos, "sleepy")
+    assert result_within_30s(handle) == 1
+
+    # A wake for a queue in another system schema on this database isn't heard.
+    notify_queue_wake(dbos, "sleepy", schema="elsewhere")
+    notify_queue_wake(dbos, "marker")
+    retry_until_success(lambda: heard.index("marker"), interval=0.01, max_attempts=3000)
+    assert heard == ["sleepy", "marker"]
+    # One for a queue this process has no worker for wakes nothing here.
+    assert "marker" not in dbos._queue_wake_events
+
+
+@pytest.mark.parametrize("case", ["local-first", "heard-first", "interval-lowered"])
+def test_an_enqueue_whose_wake_was_held_back_is_polled_soon(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    """After a queue's wake, processes send no other for up to two seconds, so the queue must poll often meanwhile.
+    That holds when this process wakes it too, in either order, and after its interval was lowered while it ran.
+    """
+
+    @DBOS.workflow()
+    def queued(x: int) -> int:
+        return x
+
+    # The shortest jitter, and a wake's first poll as soon as allowed.
+    monkeypatch.setattr("dbos._queue.random", EdgeRandom(highest=False))
+    heard = record_heard_wakes(dbos, monkeypatch)
+    polls = 0
+    held = True
+    polling, release = threading.Event(), threading.Event()
+    real_poll = dbos._sys_db.poll_queue
+
+    def gated_poll(queue: Queue, *args: Any, **kwargs: Any) -> Any:
+        nonlocal polls
+        if queue.name == "sleepy" and held:
+            polling.set()
+            assert release.wait(30)
+        result = real_poll(queue, *args, **kwargs)
+        if queue.name == "sleepy":
+            polls += 1
+        return result
+
+    monkeypatch.setattr(dbos._sys_db, "poll_queue", gated_poll)
+    queue = DBOS.register_queue("sleepy", polling_interval_sec=3600)
+    retry_until_success(
+        lambda: dbos._queue_wake_events["sleepy"], interval=0.05, max_attempts=200
+    )
+    if case == "interval-lowered":
+        # The worker still waits out the old interval, decaying toward the new one.
+        queue.set_polling_interval_sec(60)
+
+    # Hold a poll, and wake the queue both from another process and from this one meanwhile.
+    DBOS.wake_queue("sleepy")
+    assert polling.wait(30)
+    for wake in ("local", "peer") if case == "local-first" else ("peer", "local"):
+        if wake == "local":
+            DBOS.wake_queue("sleepy")
+        else:
+            notify_queue_wake(dbos, "sleepy")
+            retry_until_success(
+                lambda: heard.index("sleepy"), interval=0.01, max_attempts=3000
+            )
+    held = False
+    release.set()
+
+    # The local wake polls once more at once. An enqueue after that whose wake was held back still runs.
+    retry_until_success(lambda: polls >= 2 or 1 / 0, interval=0.01, max_attempts=3000)
+    handle = DBOS.enqueue_workflow("sleepy", queued, 1)
+    assert result_within_30s(handle) == 1
+
+
+def test_wake_queue_on_all_executors_from_a_process_not_listening(
+    config: DBOSConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    cleanup_test_databases: None,
+    skip_with_sharding: None,
+) -> None:
+    DBOS.destroy(destroy_registry=True)
+    dbos = DBOS(config=config)
+    DBOS.listen_queues(["heard"])
+    try:
+        DBOS.launch()
+        heard = [] if using_sqlite() else record_heard_wakes(dbos, monkeypatch)
+        DBOS.wake_queue("unheard", all_executors=True)
+        with pytest.raises(DBOSException, match="does not listen to queue unheard"):
+            DBOS.wake_queue("unheard")
+        if not using_sqlite():
+            # It still went out, so other processes poll the queue.
+            retry_until_success(
+                lambda: heard.index("unheard"), interval=0.05, max_attempts=200
+            )
+    finally:
+        DBOS.destroy(destroy_registry=True)
+
+
+def test_queue_wakes_skip_the_notification_coalescing_wait(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    heard = record_heard_wakes(dbos, monkeypatch)
+    monkeypatch.setattr(sys_db, "_notification_coalesce_sec", 60.0)
+    DBOS.wake_queue("prompt", all_executors=True)
+    retry_until_success(lambda: heard.index("prompt"), interval=0.01, max_attempts=500)
+
+
+def test_queue_wake_broadcasts_are_paced(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    clock = ShiftedClock()
+    monkeypatch.setattr("dbos._sys_db_postgres.time", clock)
+    # A wake holds the queue's next one for the shortest time, one interval, made long so the test has slack.
+    monkeypatch.setattr("dbos._sys_db_postgres.random", EdgeRandom(highest=False))
+    monkeypatch.setattr(sys_db, "_queue_wake_min_interval_sec", 30.0)
+    # Only the hold from sending, not from hearing it back.
+    monkeypatch.setattr(sys_db, "_queue_wake_received", lambda name: None)
+    heard = record_heard_wakes(dbos, monkeypatch, forward=False)
+    # Stands in for the queue's worker, counting this process's own wakes of it.
+    local_wakes = CountingEvent()
+    dbos._queue_wake_events["hot"] = local_wakes
+
+    # A wake goes out at once, and wakes this process too; calls while it holds the next do neither.
+    # Each queue is paced on its own.
+    DBOS.wake_queue("hot", all_executors=True)
+    assert local_wakes.sets == 1
+    hear_everything_sent(heard)
+    for _ in range(100):
+        DBOS.wake_queue("hot", all_executors=True)
+    assert local_wakes.sets == 1
+    hear_everything_sent(heard)
+    assert heard.count("hot") == 1
+
+    clock.ahead += sys_db._queue_wake_min_interval_sec
+    DBOS.wake_queue("hot", all_executors=True)
+    assert local_wakes.sets == 2
+    hear_everything_sent(heard)
+    assert heard.count("hot") == 2
+
+
+def test_hearing_a_wake_holds_back_this_process_s_next(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    sys_db = cast(PostgresSystemDatabase, dbos._sys_db)
+    clock = ShiftedClock()
+    monkeypatch.setattr("dbos._sys_db_postgres.time", clock)
+    # The hold is its longest, two intervals, made long so the test has slack.
+    monkeypatch.setattr("dbos._sys_db_postgres.random", EdgeRandom(highest=True))
+    monkeypatch.setattr(sys_db, "_queue_wake_min_interval_sec", 30.0)
+    heard = record_heard_wakes(dbos, monkeypatch)
+
+    # As if another process's wake were heard.
+    sys_db._queue_wake_received("hot")
+    clock.ahead += sys_db._queue_wake_min_interval_sec
+    DBOS.wake_queue("hot", all_executors=True)
+    hear_everything_sent(heard)
+    assert "hot" not in heard
+
+    clock.ahead += sys_db._queue_wake_min_interval_sec
+    DBOS.wake_queue("hot", all_executors=True)
+    hear_everything_sent(heard)
+    assert heard.count("hot") == 1
+
+
+def test_queue_wakes_heard_are_paced(
+    dbos: DBOS,
+    monkeypatch: pytest.MonkeyPatch,
+    skip_with_sqlite: None,
+    skip_with_sharding: None,
+) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr("dbos._queue.time", clock)
+    monkeypatch.setattr("dbos._sys_db_postgres.time", clock)
+    monkeypatch.setattr("dbos._queue.random", EdgeRandom(highest=True))
+    # A default interval far longer than the test, so only a wake or the clock can cause a poll.
+    monkeypatch.setattr("dbos._queue.DEFAULT_QUEUE_POLLING_INTERVAL_SEC", 300.0)
+    polls: List[float] = []
+    real_poll = dbos._sys_db.poll_queue
+
+    def counting_poll(queue: Queue, *args: Any, **kwargs: Any) -> Any:
+        if queue.name == "sleepy":
+            polls.append(clock.now)
+        return real_poll(queue, *args, **kwargs)
+
+    monkeypatch.setattr(dbos._sys_db, "poll_queue", counting_poll)
+    heard = record_heard_wakes(dbos, monkeypatch)
+    # The worker started for the queue takes this event.
+    wake_event = WatchedEvent()
+    dbos._queue_wake_events["sleepy"] = wake_event
+    DBOS.register_queue("sleepy", polling_interval_sec=3600)
+
+    def hear(count: int) -> None:
+        """Wait until the worker has heard this many wakes and waits again."""
+        retry_until_success(
+            lambda: (
+                heard.count("sleepy") == count
+                and wake_event.waiting
+                and not wake_event.is_set()
+            )
+            or 1 / 0,
+            interval=0.01,
+            max_attempts=3000,
+        )
+
+    retry_until_success(
+        lambda: wake_event.waiting or 1 / 0, interval=0.05, max_attempts=200
+    )
+
+    # A quiet queue polls on a wake heard at a random point in the default interval (300 s here, and the latest
+    # point), however many wakes are heard meanwhile.
+    for _ in range(100):
+        notify_queue_wake(dbos, "sleepy")
+    hear(100)
+    clock.now += 300.1
+    notify_queue_wake(dbos, "sleepy")
+    retry_until_success(lambda: polls[0], interval=0.05, max_attempts=200)
+
+    # Then it polls at about the default interval, however many wakes are heard meanwhile. The jitter is wide (450 s at
+    # most here), so workers a wake sent polling together spread out.
+    for _ in range(100):
+        notify_queue_wake(dbos, "sleepy")
+    hear(201)
+    clock.now += 400.0
+    notify_queue_wake(dbos, "sleepy")
+    hear(202)
+    assert len(polls) == 1
+    clock.now += 50.0
+    notify_queue_wake(dbos, "sleepy")
+    retry_until_success(lambda: polls[1], interval=0.05, max_attempts=200)
+
+    # This process's own wake polls at once.
+    hear(203)
+    clock.now += 300.0
+    DBOS.wake_queue("sleepy")
+    retry_until_success(lambda: polls[2], interval=0.05, max_attempts=200)
+
+    # Quiet again, the queue polls on a wake heard at a random point in the default interval.
+    retry_until_success(
+        lambda: wake_event.waiting or 1 / 0, interval=0.01, max_attempts=3000
+    )
+    notify_queue_wake(dbos, "sleepy")
+    hear(204)
+    clock.now += 300.0
+    notify_queue_wake(dbos, "sleepy")
+    retry_until_success(lambda: polls[3], interval=0.05, max_attempts=200)
+    assert polls == [1300.1, 1750.1, 2050.1, 2350.1]
 
 
 def test_wake_queue_requires_a_listening_process(

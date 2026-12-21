@@ -538,10 +538,11 @@ class SerializedStepInfo(StepInfo):
 _dbos_null_topic = "__null__topic__"
 _dbos_stream_closed_sentinel = "__DBOS_STREAM_CLOSED__"
 
-# LISTEN/NOTIFY channels; streams and workflow_events are pushed by run_notifier, while notifications fires from an in-transaction DB trigger so recv is never woken before its row commits.
+# LISTEN/NOTIFY channels; streams, workflow_events and queues are pushed by run_notifier, while notifications fires from an in-transaction DB trigger so recv is never woken before its row commits.
 _dbos_notifications_channel = "dbos_notifications_channel"
 _dbos_workflow_events_channel = "dbos_workflow_events_channel"
 _dbos_streams_channel = "dbos_streams_channel"
+_dbos_queues_channel = "dbos_queues_channel"
 
 # Marks that a reader found nothing written at its offset. Not None, which is itself a valid stream value.
 _no_stream_value = object()
@@ -1127,6 +1128,12 @@ class SystemDatabase(ABC):
         self._pending_notifications: Dict[str, Set[str]] = {}
         self._notifier_lock = threading.Lock()
         self._notifier_condition = threading.Condition(self._notifier_lock)
+        # By queue name: until when this process sends no wake for it, as one was sent or received lately.
+        self._queue_wake_quiet_until: Dict[str, float] = {}
+        # By queue name: when this process last sent or heard its wake.
+        self.queue_woken_at: Dict[str, float] = {}
+        # Called with the name of each queue whose wake this process hears; without it, wakes are ignored.
+        self.queue_wake_listener: Optional[Callable[[str], None]] = None
 
         self._listener_thread_lock = threading.Lock()
         self._listener_running = False
@@ -5072,6 +5079,12 @@ class SystemDatabase(ABC):
     def run_notifier(self) -> None:
         """Background loop flushing coalesced NOTIFY payloads across all channels; no-op except on push-notification backends (Postgres + L/N)."""
         pass
+
+    def broadcast_queue_wake(self, name: str) -> bool:
+        """Ask every process listening to this system database to poll the queue. False if it held the wake back, as
+        one went out lately and the queue's workers still poll it every second; True where this backend can't send.
+        """
+        return True
 
     def recv(
         self,

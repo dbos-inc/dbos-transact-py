@@ -27,6 +27,7 @@ from typing import (
     Optional,
     Protocol,
     Sequence,
+    Set,
     Tuple,
     Type,
     TypedDict,
@@ -922,6 +923,8 @@ class DBOS:
         self._registry.dbos = self
         self._listening_queues: Optional[List[str]] = None
         self._queue_wake_events: Dict[str, threading.Event] = {}
+        # Queues woken by this process since their worker last checked, which poll at once rather than paced.
+        self._queue_local_wakes: Set[str] = set()
         # Stop background threads (queue thread, pollers like the scheduler and Kafka, etc.)
         self.background_thread_stop_events: List[threading.Event] = []
         self._executor_field: Optional[ThreadPoolExecutor] = None
@@ -1168,6 +1171,7 @@ class DBOS:
                 ),
                 sharding=self._config.get("sharding", False),
             )
+            self._sys_db.queue_wake_listener = self._wake_queue_from_peer
             if self._config.get("suspend_mode"):
                 # Entitlement checked at construction, with the other config-enabled features.
                 self._sys_db.suspend = _enterprise.load(
@@ -1763,16 +1767,30 @@ class DBOS:
         # setdefault is atomic, so a waker and the queue's worker share one event.
         return self._queue_wake_events.setdefault(name, threading.Event())
 
+    def _wake_queue_from_peer(self, name: str) -> None:
+        # Only queues this process has a worker for have an event.
+        event = self._queue_wake_events.get(name)
+        if event is not None:
+            event.set()
+
     @classmethod
-    def wake_queue(cls, name: str) -> None:
+    def wake_queue(cls, name: str, *, all_executors: bool = False) -> None:
         """
         Trigger an immediate poll of this queue on this process, instead of waiting for its next polling interval.
 
         After waking up the queue thread, this call returns immediately.
 
-        Only the queue thread of this process is woken.
+        By default, only the queue thread of this process is woken.
+
+        With `all_executors=True`, this also makes a best-effort attempt to wake the queue on every other process
+        listening to it, and this process needn't listen to it. It's rate-limited, so it is fine to call after every
+        enqueue: each process sends a queue's wake, and polls it itself, at most once every one to two seconds, and
+        for a few seconds after one, the queue's workers poll it about once a second. A process that misses a wake
+        polls at its usual interval.
+        It needs Postgres with LISTEN/NOTIFY; elsewhere, only this process is woken.
 
         :param name: The name of the queue to poll.
+        :param all_executors: Whether to wake this queue on every process, not just this one.
         """
         dbos = _get_dbos_instance()
         if not dbos._launched:
@@ -1781,8 +1799,13 @@ class DBOS:
             raise DBOSException(
                 "wake_queue is not supported on a sharded system database"
             )
+        if all_executors and not dbos._sys_db.broadcast_queue_wake(name):
+            return
         if dbos._listening_queues is not None and name not in dbos._listening_queues:
+            if all_executors:
+                return
             raise DBOSException(f"This process does not listen to queue {name}")
+        dbos._queue_local_wakes.add(name)
         dbos._queue_wake_event(name).set()
 
     @classmethod
