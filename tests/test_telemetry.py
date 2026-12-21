@@ -1193,6 +1193,44 @@ def test_otlp_logging_with_third_party_proxy_logger_provider(
         DBOS.destroy(destroy_registry=True)
 
 
+def test_otlp_traces_with_api_only_tracer_provider(
+    config: DBOSConfig,
+    setup_in_memory_otlp_collector: TestOtelType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A provider built on the OpenTelemetry API alone, like ddtrace's, has no
+    # add_span_processor. Configured trace endpoints must not crash DBOS().
+    class APIOnlyTracerProvider(trace.TracerProvider):
+        def get_tracer(self, *args: object, **kwargs: object) -> trace.Tracer:
+            return trace.NoOpTracer()
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        dbos_logger, "warning", lambda msg, *a, **k: warnings.append(str(msg))
+    )
+    monkeypatch.setattr(trace, "get_tracer_provider", APIOnlyTracerProvider)
+
+    DBOS.destroy(destroy_registry=True)
+    config["enable_otlp"] = True
+    config["otlp_traces_endpoints"] = ["http://localhost:4318/v1/traces"]
+    try:
+        DBOS(config=config)
+
+        @DBOS.workflow()
+        def api_only_workflow(x: int) -> int:
+            return x * 2
+
+        DBOS.launch()
+        assert api_only_workflow(2) == 4
+    finally:
+        DBOS.destroy(destroy_registry=True)
+
+    assert warnings == [
+        "Tracer provider does not support adding span processors, "
+        "skipping trace exporter setup."
+    ]
+
+
 @pytest.mark.parametrize("is_async", [False, True])
 def test_durable_retry_attempt_spans(
     config: DBOSConfig, setup_in_memory_otlp_collector: TestOtelType, is_async: bool

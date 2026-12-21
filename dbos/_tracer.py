@@ -86,9 +86,15 @@ class DBOSTracer:
                     tracer_provider = TracerProvider(resource=resource)
                     trace.set_tracer_provider(tracer_provider)
 
-                for e in otlp_traces_endpoints:
-                    processor = BatchSpanProcessor(OTLPSpanExporter(endpoint=e))
-                    tracer_provider.add_span_processor(processor)  # type: ignore
+                if hasattr(tracer_provider, "add_span_processor"):
+                    for e in otlp_traces_endpoints:
+                        processor = BatchSpanProcessor(OTLPSpanExporter(endpoint=e))
+                        tracer_provider.add_span_processor(processor)
+                else:
+                    dbos_logger.warning(
+                        "Tracer provider does not support adding span "
+                        "processors, skipping trace exporter setup."
+                    )
 
             if isinstance(tracer_provider, trace.ProxyTracerProvider):
                 dbos_logger.warning(
