@@ -818,7 +818,8 @@ def queue_worker_thread(
                     claimed = 0
                     for key in partition_keys:
                         if (
-                            worker_budget(queue, worker_load()) <= 0
+                            stop_event.is_set()
+                            or worker_budget(queue, worker_load()) <= 0
                             or claimed >= global_budget
                         ):
                             break
@@ -938,7 +939,7 @@ def queue_worker_thread(
 
 def queue_thread(stop_event: threading.Event, dbos: "DBOS") -> None:
     """Main queue manager thread that spawns and monitors worker threads for each queue."""
-    queue_threads: dict[str, threading.Thread] = {}
+    queue_threads = dbos._queue_worker_threads
     # Check interval for monitoring queue registration changes
     check_interval = 1.0
 

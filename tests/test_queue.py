@@ -38,7 +38,7 @@ from dbos import (
     _core,
 )
 from dbos._context import assert_current_dbos_context, get_workflow_start_options
-from dbos._core import prepare_enqueued_workflow
+from dbos._core import execute_dequeued_workflow, prepare_enqueued_workflow
 from dbos._dbos import WorkflowHandleAsync
 from dbos._debug_trigger import DebugAction, DebugTriggers
 from dbos._error import (
@@ -6162,6 +6162,70 @@ def test_queue_stops_visiting_scopes_once_the_worker_is_full() -> None:
     assert len(set(claimed_scopes)) == 2
 
 
+def test_partitioned_dequeue_stops_claiming_once_stopped() -> None:
+    """A worker stopped mid-poll claims from no further partitions, as shutdown waits on every claim."""
+    stop = threading.Event()
+    claimed_partitions: List[Optional[str]] = []
+
+    class StoppingSysDb:
+        sharded = True
+
+        def dequeue_scopes(self, queue_name: str) -> List[Optional[str]]:
+            return [None]
+
+        def _is_latest_version(self, app_version: str) -> bool:
+            return True
+
+        def get_queue_partitions(self, queue_name: str) -> List[str]:
+            return ["a", "b", "c", "d"]
+
+        def start_queued_workflows(
+            self,
+            queue: Any,
+            executor_id: str,
+            app_version: str,
+            key: str,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            # Shutdown begins while this claim is in flight.
+            claimed_partitions.append(key)
+            stop.set()
+            return [], None
+
+        def get_workflow_statuses(self, workflow_ids: List[str]) -> List[Any]:
+            return []
+
+    fake_dbos: Any = types.SimpleNamespace(
+        _sys_db=StoppingSysDb(),
+        _active_workflows_set=types.SimpleNamespace(
+            count_for_queue=lambda name: 0, count_for_partition=lambda name, key: 0
+        ),
+        logger=types.SimpleNamespace(
+            warning=lambda msg: None, debug=lambda msg: None, error=lambda msg: None
+        ),
+    )
+    fake_queue: Any = types.SimpleNamespace(
+        name="partitioned",
+        _polling_interval_sec=0.01,
+        database_backed_queue=False,
+        _has_partition_limits=lambda: True,
+        _partition_concurrency=2,
+        _concurrency=None,
+        _limiter=None,
+        _partition_limiter=None,
+        _worker_concurrency=None,
+        _partition_worker_concurrency=None,
+    )
+    worker = threading.Thread(
+        target=queue_worker_thread, args=(stop, fake_dbos, fake_queue), daemon=True
+    )
+    worker.start()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert len(claimed_partitions) == 1
+
+
 def test_wake_queue(dbos: DBOS, skip_with_sharding: None) -> None:
     @DBOS.workflow()
     def queued(x: int) -> int:
@@ -6307,3 +6371,91 @@ def test_destroy_wakes_queue_workers_without_the_queue_manager(
     finally:
         unstick.set()
         destroyer.join(timeout=30)
+
+
+def test_destroy_drain_returns_at_once_when_idle(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sqlite: None
+) -> None:
+    DBOS.register_queue("idle")
+
+    def idle_worker() -> threading.Thread:
+        return next(t for t in threading.enumerate() if t.name == "queue-worker-idle")
+
+    retry_until_success(idle_worker, interval=0.05, max_attempts=200)
+
+    # Times only the drain: the event loop is stopped right after it.
+    drained_at: List[float] = []
+    real_stop = dbos._background_event_loop.stop
+
+    def recording_stop(*args: Any, **kwargs: Any) -> None:
+        drained_at.append(time.monotonic())
+        real_stop(*args, **kwargs)
+
+    monkeypatch.setattr(dbos._background_event_loop, "stop", recording_stop)
+    start = time.monotonic()
+    DBOS.destroy(workflow_completion_timeout_sec=10)
+    assert drained_at[0] - start < 1.0
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_destroy_drains_a_workflow_still_being_dispatched(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    finished = threading.Event()
+
+    @DBOS.workflow()
+    def sync_workflow() -> None:
+        finished.set()
+
+    @DBOS.workflow()
+    async def async_workflow() -> None:
+        finished.set()
+
+    # The worker has claimed the workflow but not yet registered it as active.
+    dispatching, resume = threading.Event(), threading.Event()
+
+    def held_dispatch(instance: DBOS, status: Any, owner_xid: str) -> Any:
+        dispatching.set()
+        assert resume.wait(30)
+        return execute_dequeued_workflow(instance, status, owner_xid)
+
+    monkeypatch.setattr("dbos._queue.execute_dequeued_workflow", held_dispatch)
+    DBOS.register_queue("drained", polling_interval_sec=0.1)
+    DBOS.enqueue_workflow("drained", async_workflow if is_async else sync_workflow)
+
+    # Dispatch resumes only after the old fixed one-second check would have found nothing active.
+    def past_first_check() -> None:
+        assert time.monotonic() - started >= 1.5
+
+    # A future, so an exception raised by destroy fails the test.
+    destroyer = ThreadPoolExecutor(max_workers=1)
+    try:
+        assert dispatching.wait(30)
+        started = time.monotonic()
+        destroying = destroyer.submit(DBOS.destroy, workflow_completion_timeout_sec=10)
+        retry_until_success(past_first_check, interval=0.05, max_attempts=100)
+    finally:
+        resume.set()
+        destroyer.shutdown(wait=False)
+    # Unbounded, as each of destroy's waits is: the fixture's destroy must never overlap this one.
+    destroying.result()
+    assert time.monotonic() - started < 10.0
+    # Without the drain, dispatch would reach a stopped event loop or executor.
+    assert finished.is_set()
+
+
+def test_destroy_drain_stops_at_its_timeout(dbos: DBOS) -> None:
+    sleeping = threading.Event()
+
+    @DBOS.workflow()
+    async def stuck_workflow() -> None:
+        sleeping.set()
+        await asyncio.sleep(60)
+
+    DBOS.register_queue("stuck", polling_interval_sec=0.1)
+    DBOS.enqueue_workflow("stuck", stuck_workflow)
+    # In its body, so stopping the loop cancels it with no thread work in flight.
+    assert sleeping.wait(30)
+    start = time.monotonic()
+    DBOS.destroy(workflow_completion_timeout_sec=1)
+    assert 1.0 <= time.monotonic() - start < 10.0

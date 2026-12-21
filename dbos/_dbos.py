@@ -922,6 +922,8 @@ class DBOS:
         self._registry.dbos = self
         self._listening_queues: Optional[List[str]] = None
         self._queue_wake_events: Dict[str, threading.Event] = {}
+        # One worker thread per queue, kept by queue_thread; the shutdown drain joins them.
+        self._queue_worker_threads: Dict[str, threading.Thread] = {}
         # Stop background threads (queue thread, pollers like the scheduler and Kafka, etc.)
         self.background_thread_stop_events: List[threading.Event] = []
         self._executor_field: Optional[ThreadPoolExecutor] = None
@@ -1482,16 +1484,21 @@ class DBOS:
         for event in list(self._queue_wake_events.values()):
             event.set()
         if workflow_completion_timeout_sec > 0:
-            deadline = time.time() + workflow_completion_timeout_sec
-            while time.time() < deadline:
-                time.sleep(1)
-                active_workflows = len(self._active_workflows_set.activeList())
-                if active_workflows > 0:
-                    dbos_logger.info(
-                        f"Attempting to shut down DBOS. {active_workflows} workflows remain active. IDs: {self._active_workflows_set.activeList()}"
-                    )
-                else:
+            deadline = time.monotonic() + workflow_completion_timeout_sec
+            # Queue workers register every claim before exiting, so all dequeued workflows are then counted below.
+            for worker in list(self._queue_worker_threads.values()):
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
+            next_log = 0.0
+            while active_workflows := self._active_workflows_set.activeList():
+                now = time.monotonic()
+                if now >= deadline:
                     break
+                if now >= next_log:
+                    dbos_logger.info(
+                        f"Attempting to shut down DBOS. {len(active_workflows)} workflows remain active. IDs: {active_workflows}"
+                    )
+                    next_log = now + 1.0
+                time.sleep(min(0.01, deadline - now))
         # The upgrader runs through the wait above: a draining executor can hold the lock that keeps every other from upgrading. Its pass closes while the system database is still connected.
         if self.auto_upgrader is not None:
             self.auto_upgrader.stop()
