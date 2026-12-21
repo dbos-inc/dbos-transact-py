@@ -822,6 +822,49 @@ def test_rewind_drops_datasource_checkpoints(
         assert table_rows(second.engine) == ["b", "d", "d"]
 
 
+def test_delete_workflows_drops_datasource_checkpoints(
+    config: DBOSConfig, cleanup_test_databases: None, tmp_path: Any
+) -> None:
+    """A cancelled workflow's datasource checkpoints survive cancellation, so
+    delete_workflows must drop them: reusing the ID reruns its transactions
+    instead of replaying the cancelled run's results."""
+    with launched_with_datasources(config, tmp_path, 1) as (dbos, (ds,)):
+        with ds.engine.begin() as c:
+            c.execute(sa.text("CREATE TABLE counter (n INTEGER)"))
+            c.execute(sa.text("INSERT INTO counter VALUES (0)"))
+
+        @ds.transaction()
+        def bump() -> int:
+            session = ds.sql_session()
+            session.execute(sa.text("UPDATE counter SET n = n + 1"))
+            return int(session.execute(sa.text("SELECT n FROM counter")).scalar_one())
+
+        @DBOS.workflow()
+        def my_workflow() -> int:
+            result = bump()
+            DBOS.recv("go", timeout_seconds=30)
+            return result
+
+        workflow_id = str(uuid.uuid4())
+        with SetWorkflowID(workflow_id):
+            DBOS.start_workflow(my_workflow)
+        retry_until_success(
+            lambda: (
+                (_ for _ in ()).throw(AssertionError())
+                if not datasource_checkpoints(ds, workflow_id)
+                else None
+            )
+        )
+        DBOS.cancel_workflow(workflow_id)
+        DBOS.delete_workflows([workflow_id])
+        assert datasource_checkpoints(ds, workflow_id) == []
+
+        with SetWorkflowID(workflow_id):
+            handle = DBOS.start_workflow(my_workflow)
+        retry_until_success(lambda: DBOS.send(workflow_id, "x", topic="go"))
+        assert handle.get_result() == 2
+
+
 def track_sys_db_transactions(
     dbos: DBOS, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[[], bool]:
