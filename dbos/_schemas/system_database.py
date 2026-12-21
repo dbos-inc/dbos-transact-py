@@ -76,7 +76,14 @@ class SystemSchema:
         Column("delay_until_epoch_ms", BigInteger, nullable=True),
         Column("rate_limited", Boolean, nullable=False, server_default="false"),
         Column("completed_at", BigInteger, nullable=True),
-        Column("attributes", JSON().with_variant(JSONB(), "postgresql"), nullable=True),
+        # No attributes is SQL NULL, outside the partial index on attributes.
+        Column(
+            "attributes",
+            JSON(none_as_null=True).with_variant(
+                JSONB(none_as_null=True), "postgresql"
+            ),
+            nullable=True,
+        ),
         Column("schedule_name", Text, nullable=True),
         Column("debounce_deadline_epoch_ms", BigInteger, nullable=True),
         Column("is_debounced", Boolean, nullable=False, server_default="false"),

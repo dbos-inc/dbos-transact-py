@@ -1,7 +1,10 @@
+import asyncio
+import logging
 import threading
 import time
 import uuid
-from typing import Any, Callable, List, Optional
+from contextlib import contextmanager
+from typing import Any, Callable, Iterator, List, Optional
 
 import pytest
 import sqlalchemy as sa
@@ -15,6 +18,7 @@ from dbos import (
     SetWorkflowID,
     WorkflowHandle,
 )
+from dbos._context import get_local_dbos_context
 from dbos._error import (
     DBOSAwaitedWorkflowCancelledError,
     DBOSAwaitedWorkflowMaxRecoveryAttemptsExceeded,
@@ -218,6 +222,93 @@ def test_cancel_after_final_step(dbos: DBOS) -> None:
     assert steps_completed == 1  # step_one was already recorded, not re-run
 
     assert queue_entries_are_cleaned_up(dbos)
+
+
+class _WorkflowLogs(logging.Handler):
+    """DBOS warnings and errors, keyed by the workflow that logged them."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: List[tuple[Optional[str], str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        ctx = get_local_dbos_context()
+        self.records.append((ctx.workflow_id if ctx else None, record.levelname))
+
+    def levels(self, workflow_id: str) -> List[str]:
+        return [level for wfid, level in self.records if wfid == workflow_id]
+
+
+@contextmanager
+def _workflow_logs() -> Iterator[_WorkflowLogs]:
+    handler = _WorkflowLogs()
+    logging.getLogger("dbos").addHandler(handler)
+    try:
+        yield handler
+    finally:
+        logging.getLogger("dbos").removeHandler(handler)
+
+
+def test_own_cancellation_is_logged_once(dbos: DBOS) -> None:
+    # A run that adopts its own recorded cancellation already logs a warning; the
+    # DBOSAwaitedWorkflowCancelledError it then raises is not a new error.
+    started = threading.Event()
+    release = threading.Event()
+
+    @DBOS.step()
+    def step() -> None:
+        pass
+
+    @DBOS.workflow()
+    def cancelled_workflow() -> None:
+        started.set()
+        assert release.wait(30)
+        step()
+
+    with _workflow_logs() as logs:
+        handle = DBOS.start_workflow(cancelled_workflow)
+        assert started.wait(30)
+        DBOS.cancel_workflow(handle.workflow_id)
+        release.set()
+        # Resolves only after the run raised, so it has logged everything it will.
+        with pytest.raises(DBOSAwaitedWorkflowCancelledError):
+            handle.get_result()
+    assert logs.levels(handle.workflow_id) == ["WARNING"]
+
+
+@pytest.mark.asyncio
+async def test_awaited_child_cancellation_is_logged_as_an_error(dbos: DBOS) -> None:
+    # A parent that does not handle its child's cancellation fails, and that is an error.
+    child_id = str(uuid.uuid4())
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @DBOS.step()
+    async def step() -> None:
+        pass
+
+    @DBOS.workflow()
+    async def child_workflow() -> None:
+        started.set()
+        await release.wait()
+        await step()
+
+    @DBOS.workflow()
+    async def parent_workflow() -> None:
+        with SetWorkflowID(child_id):
+            child = await DBOS.start_workflow_async(child_workflow)
+        await child.get_result()
+
+    with _workflow_logs() as logs:
+        handle = await DBOS.start_workflow_async(parent_workflow)
+        await asyncio.wait_for(started.wait(), 30)
+        await DBOS.cancel_workflow_async(child_id)
+        release.set()
+        with pytest.raises(DBOSAwaitedWorkflowCancelledError):
+            await handle.get_result()
+    assert logs.levels(child_id) == ["WARNING"]
+    assert logs.levels(handle.workflow_id) == ["ERROR"]
+    assert (await handle.get_status()).status == "ERROR"
 
 
 def test_workflow_outcome_is_owned_by_the_pending_row(

@@ -1,10 +1,12 @@
 import asyncio
 import gc
 import inspect
+import itertools
 import multiprocessing
 import multiprocessing.synchronize
 import os
 import random
+import re
 import subprocess
 import threading
 import time
@@ -5499,6 +5501,38 @@ def test_wait_first_queue(dbos: DBOS) -> None:
     assert forked_handle.get_result() == expected
 
     assert queue_entries_are_cleaned_up(dbos)
+
+
+def test_delayed_promotion_query_plan(
+    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None
+) -> None:
+    """Even a generic plan must be able to find due workflows by the partial index."""
+    sys_db = dbos._sys_db
+    statements: List[str] = []
+    test_thread = threading.current_thread()
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if threading.current_thread() is test_thread and statement.startswith("UPDATE"):
+            statements.append(statement)
+
+    sa_event.listen(sys_db.engine, "before_cursor_execute", record)
+    try:
+        sys_db.transition_delayed_workflows()
+    finally:
+        sa_event.remove(sys_db.engine, "before_cursor_execute", record)
+
+    # Number psycopg's named binds or pg8000's positional binds as Postgres sees them.
+    (update,) = statements
+    positions = itertools.count(1)
+    generic = re.sub(r"%(?:\(\w+\))?s", lambda _: f"${next(positions)}", update)
+    with sys_db.engine.begin() as conn:
+        if (conn.dialect.server_version_info or ()) < (16,):
+            pytest.skip("EXPLAIN (GENERIC_PLAN) requires Postgres 16")
+        # Test eligibility without loading rows that leave index bloat for later tests.
+        conn.exec_driver_sql("SET LOCAL enable_seqscan = off")
+        plan = conn.exec_driver_sql(f"EXPLAIN (GENERIC_PLAN) {generic}").scalars()
+        details = "\n".join(plan)
+        assert "idx_workflow_status_delayed" in details, details
 
 
 def test_delay(
