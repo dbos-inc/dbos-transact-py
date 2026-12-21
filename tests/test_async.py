@@ -2,12 +2,14 @@ import asyncio
 import contextlib
 import functools
 import gc
+import inspect
+import itertools
 import logging
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional, cast
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional, Tuple, cast
 
 import pytest
 import sqlalchemy as sa
@@ -1411,6 +1413,138 @@ async def test_submit_coroutine_from_own_loop_raises_instead_of_hanging() -> Non
         with pytest.raises(RuntimeError, match="deadlock"):
             bg.submit_coroutine(coro)
     finally:
+        bg.stop()
+
+
+def test_submit_coroutine_closes_a_coroutine_its_loop_refuses() -> None:
+    """A stopped loop refuses the coroutine before any task wraps it, so
+    submit_coroutine closes it instead of leaving it never awaited."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    bg.stop()
+
+    async def noop() -> None:
+        pass
+
+    coro = noop()
+    with pytest.raises(RuntimeError, match="Event loop is closed"):
+        bg.submit_coroutine(coro)
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+
+
+def _on_handover(
+    loop: asyncio.AbstractEventLoop, callback: Callable[[int], None]
+) -> None:
+    """Call back with the running count of callbacks other threads have handed to the loop."""
+    real, count = loop.call_soon_threadsafe, itertools.count(1)
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        handle = real(*args, **kwargs)
+        callback(next(count))
+        return handle
+
+    setattr(loop, "call_soon_threadsafe", counted)
+
+
+def _submit_in_thread(
+    bg: BackgroundEventLoop, coro: Any, start: threading.Event
+) -> Tuple[threading.Thread, List[Any]]:
+    """Submit once start is set, collecting the result or the exception raised."""
+    outcome: List[Any] = []
+
+    def submit() -> None:
+        assert start.wait(10)
+        try:
+            outcome.append(bg.submit_coroutine(coro))
+        except BaseException as e:
+            outcome.append(e)
+
+    thread = threading.Thread(target=submit, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def test_submit_coroutine_finishing_as_the_loop_stops_returns_its_result() -> None:
+    """A coroutine that finishes in the iteration that begins the shutdown still
+    delivers its result."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    assert bg._loop is not None
+    submitted, stopping, start = (threading.Event() for _ in range(3))
+
+    async def finishes_at_once() -> str:
+        return "result"
+
+    # Hold the loop until it has both the coroutine and then the shutdown to run.
+    bg._loop.call_soon_threadsafe(stopping.wait, 10)
+    _on_handover(bg._loop, lambda n: (submitted if n == 1 else stopping).set())
+    submitter, outcome = _submit_in_thread(bg, finishes_at_once(), start)
+    start.set()
+    assert submitted.wait(10)
+    bg.stop()
+    submitter.join(10)
+    assert not submitter.is_alive()
+    assert outcome == ["result"]
+
+
+def test_submit_coroutine_runs_while_shutdown_waits_on_cleanup() -> None:
+    """A stopping loop still runs what it is given until its cancelled tasks finish
+    cleaning up: a refusal would be recorded as the calling workflow's error."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    running, cleaning, cleaned, start = (threading.Event() for _ in range(4))
+
+    async def slow_cleanup() -> None:
+        running.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            cleaning.set()
+            await asyncio.to_thread(cleaned.wait, 10)
+
+    async def step() -> str:
+        return "result"
+
+    start.set()
+    cancelled, _ = _submit_in_thread(bg, slow_cleanup(), start)
+    assert running.wait(10)
+    stopper = threading.Thread(target=bg.stop, daemon=True)
+    stopper.start()
+    try:
+        assert cleaning.wait(10)
+        assert bg.submit_coroutine(step()) == "result"
+    finally:
+        cleaned.set()
+    stopper.join(10)
+    cancelled.join(10)
+    assert not stopper.is_alive() and not cancelled.is_alive()
+
+
+def test_submit_coroutine_interrupted_after_handover_leaves_it_running() -> None:
+    """An interrupt just after the loop accepts a coroutine must not close it mid-run."""
+    bg = BackgroundEventLoop()
+    bg.start()
+    assert bg._loop is not None
+    started, release, finished = (threading.Event() for _ in range(3))
+
+    async def step() -> None:
+        started.set()
+        await asyncio.to_thread(release.wait, 10)
+        finished.set()
+
+    def interrupt(handover: int) -> None:
+        if handover == 1:
+            assert started.wait(10)
+            raise KeyboardInterrupt
+
+    _on_handover(bg._loop, interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            bg.submit_coroutine(step())
+        release.set()
+        assert finished.wait(10)
+    finally:
+        release.set()
         bg.stop()
 
 

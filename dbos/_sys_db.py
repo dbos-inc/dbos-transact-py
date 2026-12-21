@@ -6081,8 +6081,9 @@ class SystemDatabase(ABC):
             c.execute(
                 sa.update(self.tables.workflow_status)
                 .where(
+                    # A generic Postgres plan needs the literal to match idx_workflow_status_delayed.
                     self.tables.workflow_status.c.status
-                    == WorkflowStatusString.DELAYED.value
+                    == sa.literal_column(f"'{WorkflowStatusString.DELAYED.value}'")
                 )
                 # Strict: stored times are truncated to the millisecond.
                 .where(self.tables.workflow_status.c.delay_until_epoch_ms < now_ms)
