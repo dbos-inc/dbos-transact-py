@@ -112,6 +112,25 @@ def test_attributes_client(client: DBOSClient, dbos: DBOS) -> None:
     assert handle.get_status().attributes == {"source": "client"}
 
 
+def test_no_attributes_are_stored_as_sql_null(dbos: DBOS) -> None:
+    # The attributes index covers only rows WHERE attributes IS NOT NULL.
+    @DBOS.workflow()
+    def noop_workflow() -> None:
+        return None
+
+    handle = DBOS.start_workflow(noop_workflow)
+    handle.get_result()
+    ws = dbos._sys_db.tables.workflow_status
+    with dbos._sys_db.engine.begin() as c:
+        is_sql_null = c.execute(
+            sa.select(ws.c.attributes.is_(None)).where(
+                ws.c.workflow_uuid == handle.workflow_id
+            )
+        ).scalar_one()
+    assert is_sql_null
+    assert handle.get_status().attributes is None
+
+
 def test_attributes_list_filter(dbos: DBOS, skip_with_sqlite: None) -> None:
     @DBOS.workflow()
     def attr_workflow() -> None:

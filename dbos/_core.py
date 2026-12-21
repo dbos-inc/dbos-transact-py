@@ -1292,6 +1292,17 @@ class _UseOtelContext(AbstractContextManager[None, Literal[False]]):
         return False
 
 
+def _is_own_recorded_cancellation(
+    error: Exception, status: WorkflowStatusInternal
+) -> bool:
+    """Whether a run raised its own recorded cancellation, which it already logged as a
+    warning when it parked; an awaited child's cancellation is a different workflow."""
+    return (
+        isinstance(error, DBOSAwaitedWorkflowCancelledError)
+        and error.workflow_id == status["workflow_uuid"]
+    )
+
+
 def _execute_workflow_wthread(
     dbos: "DBOS",
     status: WorkflowStatusInternal,
@@ -1329,9 +1340,10 @@ def _execute_workflow_wthread(
                 ).then(_get_wf_invoke_func(dbos, status, entry.release))()
             except Exception as e:
                 # This path runs on the executor thread pool, not the event loop.
-                dbos.logger.error(
-                    f"Exception encountered in background workflow:", exc_info=e
-                )
+                if not _is_own_recorded_cancellation(e, status):
+                    dbos.logger.error(
+                        f"Exception encountered in background workflow:", exc_info=e
+                    )
                 raise
             finally:
                 entry.release()
@@ -1374,9 +1386,10 @@ async def _execute_workflow_async(
                 ).then(_get_wf_invoke_func(dbos, status, entry.release))
                 return await result()
             except Exception as e:
-                dbos.logger.error(
-                    f"Exception encountered in asynchronous workflow:", exc_info=e
-                )
+                if not _is_own_recorded_cancellation(e, status):
+                    dbos.logger.error(
+                        f"Exception encountered in asynchronous workflow:", exc_info=e
+                    )
                 raise
             finally:
                 entry.release()
