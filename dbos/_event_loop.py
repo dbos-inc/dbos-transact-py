@@ -1,4 +1,6 @@
 import asyncio
+import concurrent.futures
+import inspect
 import threading
 from concurrent.futures import Executor
 from typing import Any, Coroutine, Optional, TypeVar
@@ -28,8 +30,6 @@ class BackgroundEventLoop:
         self._running = False
         self._ready = threading.Event()
         self._executor: Optional[Executor] = None
-        self._accepting = threading.Lock()
-        self._closing = False
 
     def start(self, executor: Optional[Executor] = None) -> None:
         """Start the loop. Its asyncio.to_thread calls, such as each workflow's outcome
@@ -39,7 +39,6 @@ class BackgroundEventLoop:
             return
 
         self._executor = executor
-        self._closing = False
         self.set_main_loop()
         self._thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._thread.start()
@@ -49,10 +48,7 @@ class BackgroundEventLoop:
         if not self._running or self._loop is None or self._thread is None:
             return
 
-        with self._accepting:
-            # A coroutine accepted before this is a task by the time _shutdown cancels it.
-            self._closing = True
-            asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
+        asyncio.run_coroutine_threadsafe(self._shutdown(), self._loop)
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             dbos_logger.warning(
@@ -89,6 +85,8 @@ class BackgroundEventLoop:
         await asyncio.gather(*tasks, return_exceptions=True)
         # Suspended async generators are not tasks, but may still own resources.
         await self._loop.shutdown_asyncgens()
+        # Lets a coroutine that finished in this iteration deliver its result.
+        await asyncio.sleep(0)
         self._loop.stop()
 
     def set_main_loop(self) -> None:
@@ -133,15 +131,23 @@ class BackgroundEventLoop:
                 "thread, which would deadlock. Schedule the coroutine without "
                 "blocking instead."
             )
-        with self._accepting:
-            if self._closing and loop is self._loop:
-                # Accepted now, it would land after _shutdown and never run.
-                coro.close()
-                raise RuntimeError("Event loop is closed")
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except BaseException:
+            # A closed loop refuses the coroutine before anything wraps it in a task.
+            coro.close()
+            raise
+        while True:
             try:
-                future = asyncio.run_coroutine_threadsafe(coro, loop)
-            except BaseException:
-                # A closed loop refuses the coroutine before anything wraps it in a task.
-                coro.close()
-                raise
-        return future.result()
+                return future.result(timeout=1.0)
+            except concurrent.futures.TimeoutError:
+                # Read before done(), as a closed loop can no longer finish the coroutine.
+                closed = loop.is_closed()
+                # Finished just now, or the TimeoutError is the coroutine's own.
+                if future.done():
+                    return future.result()
+                # A loop that closed with the coroutine still scheduled never resolves it.
+                if closed:
+                    if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+                        coro.close()
+                    raise RuntimeError("Event loop is closed") from None
