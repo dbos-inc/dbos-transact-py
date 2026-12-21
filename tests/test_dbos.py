@@ -12,11 +12,13 @@ import time
 import types
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from typing import Any, Callable, List, Optional, Set, Tuple, TypeVar, cast
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
 
 # Public API
@@ -37,6 +39,7 @@ from dbos import (
     WorkflowStatusString,
 )
 from dbos import _enterprise as enterprise_module
+from dbos import _recovery as recovery_module
 from dbos import (
     _sys_db_postgres,
     _workflow_commands,
@@ -58,10 +61,16 @@ from dbos._error import (
     DBOSNonExistentWorkflowError,
     DBOSStepTimeoutError,
 )
+from dbos._recovery import startup_recovery_thread
 from dbos._schemas.system_database import SystemSchema
 from dbos._serialization import DBOSPortableJSON, DefaultSerializer
 from dbos._shard_keys import bind_shard_keys, shard_key_scope
-from dbos._sys_db import SystemDatabase, _dbos_null_topic, advisory_lock_key
+from dbos._sys_db import (
+    GetPendingWorkflowsOutput,
+    SystemDatabase,
+    _dbos_null_topic,
+    advisory_lock_key,
+)
 from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, duration_to_ms
 from dbos._workflow_commands import (
     BACKGROUND_JOBS_THREAD_NAME,
@@ -2405,6 +2414,173 @@ def test_recover_workflows_skips_stale_rows(
     stat = DBOS.get_workflow_status(wfid)
     assert stat is not None
     assert stat.status == "SUCCESS"
+
+
+def test_recovery_reenqueues_in_batches(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, skip_with_sharding: None
+) -> None:
+    """Recovery re-enqueues an executor's workflows a batch per statement, not a
+    statement each, both for named executors and for this one at startup."""
+
+    @DBOS.workflow()
+    def target_workflow(x: int) -> int:
+        return x
+
+    wfids = [str(uuid.uuid4()) for _ in range(5)]
+    for wfid in wfids:
+        with SetWorkflowID(wfid):
+            assert target_workflow(5) == 5
+
+    def orphan(executor_id: str) -> None:
+        with dbos._sys_db.engine.begin() as c:
+            c.execute(
+                sa.update(SystemSchema.workflow_status)
+                .values({"status": "PENDING", "executor_id": executor_id})
+                .where(SystemSchema.workflow_status.c.workflow_uuid.in_(wfids))
+            )
+
+    def updates_issued_by(recover: Callable[[], Any]) -> int:
+        """Run recover, then let the workflows it re-enqueued finish; return its UPDATEs."""
+        caller = threading.current_thread()
+        updates = 0
+
+        def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+            nonlocal updates
+            # The queue worker claiming the re-enqueued workflows writes too, on its own thread.
+            if threading.current_thread() is caller and statement.startswith("UPDATE"):
+                updates += 1
+
+        event.listen(dbos._sys_db.engine, "before_cursor_execute", record)
+        try:
+            recover()
+        finally:
+            event.remove(dbos._sys_db.engine, "before_cursor_execute", record)
+        for wfid in wfids:
+            assert DBOS.retrieve_workflow(wfid).get_result() == 5
+        return updates
+
+    def recover_dead_executor() -> None:
+        handles = DBOS.recover_workflows(["dead-executor"])
+        assert sorted(h.get_workflow_id() for h in handles) == sorted(wfids)
+
+    def recover_at_startup() -> None:
+        pending = dbos._sys_db.get_pending_workflows(
+            GlobalParams.executor_id, GlobalParams.app_version
+        )
+        assert sorted(w.workflow_id for w in pending) == sorted(wfids)
+        startup_recovery_thread(dbos, pending)
+
+    orphan("dead-executor")
+    assert updates_issued_by(recover_dead_executor) == 1
+    orphan(GlobalParams.executor_id)
+    assert updates_issued_by(recover_at_startup) == 1
+
+    # More workflows than one statement takes are re-enqueued a full batch at a time.
+    monkeypatch.setattr(recovery_module, "RECOVERY_BATCH_SIZE", 2)
+    orphan("dead-executor")
+    assert updates_issued_by(recover_dead_executor) == 3
+
+
+@pytest.fixture
+def pending_recovery_ids(dbos: DBOS, skip_with_sharding: None) -> List[str]:
+    # Keep these workflows on an unregistered queue so no worker drains it.
+    ids = [str(uuid.uuid4()) for _ in range(6)]
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.insert(SystemSchema.workflow_status).values(
+                status="PENDING",
+                executor_id="dead",
+                name="target",
+                queue_name="offline",
+                created_at=1,
+                updated_at=1,
+                priority=0,
+                application_name=dbos._sys_db.app_name,
+            ),
+            [{"workflow_uuid": wfid} for wfid in ids],
+        )
+    return ids
+
+
+def test_recovery_batch_race(
+    dbos: DBOS, pending_recovery_ids: List[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both recoverers read all six rows before either one writes."""
+    read = dbos._sys_db.get_pending_workflows
+    barrier = threading.Barrier(2)
+
+    def read_together(executor_id: str) -> List[GetPendingWorkflowsOutput]:
+        pending = read(executor_id)
+        assert len(pending) == len(pending_recovery_ids)
+        barrier.wait(timeout=10)
+        return pending
+
+    monkeypatch.setattr(dbos._sys_db, "get_pending_workflows", read_together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(DBOS.recover_workflows, [["dead"], ["dead"]]))
+    assert sorted(len(handles) for handles in results) == [0, 6]
+    assert sorted(
+        h.get_workflow_id() for handles in results for h in handles
+    ) == sorted(pending_recovery_ids)
+
+
+def test_recovery_batch_stale_rows(
+    dbos: DBOS, pending_recovery_ids: List[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer finishes one workflow and claims another after the read."""
+    ids = pending_recovery_ids[::-1]
+    stale = [GetPendingWorkflowsOutput(workflow_id=wfid) for wfid in ids]
+    monkeypatch.setattr(dbos._sys_db, "get_pending_workflows", lambda _: stale)
+    ws = SystemSchema.workflow_status
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(ws).where(ws.c.workflow_uuid == ids[1]).values(status="SUCCESS")
+        )
+        c.execute(
+            sa.update(ws).where(ws.c.workflow_uuid == ids[3]).values(executor_id="live")
+        )
+
+    handles = DBOS.recover_workflows(["dead"])
+    assert [h.get_workflow_id() for h in handles] == [ids[0], ids[2], ids[4], ids[5]]
+    with dbos._sys_db.engine.begin() as c:
+        assert (
+            c.execute(
+                sa.select(ws.c.status).where(ws.c.workflow_uuid == ids[1])
+            ).scalar_one()
+            == "SUCCESS"
+        )
+        assert c.execute(
+            sa.select(ws.c.status, ws.c.executor_id).where(ws.c.workflow_uuid == ids[3])
+        ).one() == ("PENDING", "live")
+
+
+def test_recovery_batch_failure(
+    dbos: DBOS, pending_recovery_ids: List[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail the middle batch after its UPDATE, then fail the same row individually."""
+    monkeypatch.setattr(recovery_module, "RECOVERY_BATCH_SIZE", 2)
+    pending = dbos._sys_db.get_pending_workflows("dead")
+    monkeypatch.setattr(dbos._sys_db, "get_pending_workflows", lambda _: pending)
+    bad_id = pending[2].workflow_id
+    failures = 0
+
+    def fail_update(_conn: Any, _cursor: Any, sql: str, params: Any, *_: Any) -> None:
+        nonlocal failures
+        if sql.startswith("UPDATE") and bad_id in str(params):
+            failures += 1
+            raise ValueError("rejected workflow")
+
+    engine = dbos._sys_db.engine
+    event.listen(engine, "after_cursor_execute", fail_update)
+    try:
+        handles = DBOS.recover_workflows(["dead"])
+    finally:
+        event.remove(engine, "after_cursor_execute", fail_update)
+    assert failures == 2
+    assert [h.get_workflow_id() for h in handles] == [
+        w.workflow_id for w in pending if w.workflow_id != bad_id
+    ]
+    assert [h.get_workflow_id() for h in DBOS.recover_workflows(["dead"])] == [bad_id]
 
 
 def test_recover_workflows_any_version(
