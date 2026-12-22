@@ -2999,6 +2999,9 @@ def invoke_step(
             f"Step being automatically retried (attempt {attempt + 1} of {attempts})",
             exc_info=error,
         )
+        delay = _retry_delay(
+            interval_seconds, backoff_rate, max_interval_seconds, attempt
+        )
         ctx = assert_current_dbos_context()
         span = ctx.get_current_dbos_span()
         if span:
@@ -3006,12 +3009,10 @@ def invoke_step(
                 f"Step attempt {attempt} failed",
                 {
                     "error": str(error),
-                    "retryIntervalSeconds": interval_seconds,
+                    "retryIntervalSeconds": delay,
                 },
             )
-        return _retry_delay(
-            interval_seconds, backoff_rate, max_interval_seconds, attempt
-        )
+        return delay
 
     def record_step_result(func: Callable[[], R]) -> R:
         ctx = assert_current_dbos_context()

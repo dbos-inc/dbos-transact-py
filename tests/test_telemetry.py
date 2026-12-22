@@ -1292,3 +1292,67 @@ def test_durable_retry_attempt_spans(
         StatusCode.OK,
     ]
     assert [s.status.description for s in spans[:2]] == ["fail 1", "fail 2"]
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_retry_event_records_backoff_delay(
+    config: DBOSConfig, setup_in_memory_otlp_collector: TestOtelType, is_async: bool
+) -> None:
+    exporter, _, _ = setup_in_memory_otlp_collector
+
+    DBOS.destroy(destroy_registry=True)
+    config["enable_otlp"] = True
+    DBOS(config=config)
+    DBOS.launch()
+
+    calls = 0
+
+    def attempt() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 5:
+            raise ValueError(f"fail {calls}")
+        return "ok"
+
+    @DBOS.step(
+        name="flaky_sync",
+        retries_allowed=True,
+        interval_seconds=0.01,
+        backoff_rate=2,
+        max_interval_seconds=0.03,
+        max_attempts=5,
+    )
+    def flaky_sync() -> str:
+        return attempt()
+
+    @DBOS.step(
+        name="flaky_async",
+        retries_allowed=True,
+        interval_seconds=0.01,
+        backoff_rate=2,
+        max_interval_seconds=0.03,
+        max_attempts=5,
+    )
+    async def flaky_async() -> str:
+        return attempt()
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        return flaky_sync()
+
+    @DBOS.workflow()
+    async def workflow_async() -> str:
+        return await flaky_async()
+
+    exporter.clear()
+    assert (asyncio.run(workflow_async()) if is_async else workflow()) == "ok"
+
+    name = "flaky_async" if is_async else "flaky_sync"
+    (span,) = retry_until_success(finished_spans(exporter, name, 1))
+    # The wait doubles after each failure and stops growing at max_interval_seconds.
+    assert [(e.attributes or {}).get("retryIntervalSeconds") for e in span.events] == [
+        0.01,
+        0.02,
+        0.03,
+        0.03,
+    ]
