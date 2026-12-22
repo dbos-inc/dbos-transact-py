@@ -4846,6 +4846,20 @@ def test_shard_keys_must_be_non_empty_strings() -> None:
         pass
 
 
+def test_enqueue_options_reject_non_positive_timeout() -> None:
+    for bad in (0, -5, float("nan")):
+        options: EnqueueOptions = {
+            "queue_name": "q",
+            "workflow_name": "w",
+            "workflow_timeout": bad,
+        }
+        with pytest.raises(DBOSException, match="Timeouts must be positive"):
+            validate_enqueue_options(options)
+    validate_enqueue_options(
+        {"queue_name": "q", "workflow_name": "w", "workflow_timeout": 0.001}
+    )
+
+
 def test_shard_keys_are_rejected_without_sharding(
     dbos: DBOS, client: DBOSClient, skip_with_sharding: None
 ) -> None:
