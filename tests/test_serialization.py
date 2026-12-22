@@ -508,6 +508,35 @@ def test_portable_error_with_unserializable_data(dbos: DBOS) -> None:
     assert isinstance(exc_info.value.data, str)
 
 
+class _APIError(Exception):
+    # Like OpenAI's errors, whose code is None when the response body has none.
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.code = None
+        self.status_code = 503
+        self.data = None
+        self.details = {"retryable": True}
+
+
+def test_portable_error_skips_none_attributes(dbos: DBOS) -> None:
+    """An attribute that is None must not hide a later one that has a value."""
+
+    @DBOS.workflow(serialization_type=WorkflowSerializationFormat.PORTABLE)
+    def raises_api_error() -> None:
+        raise _APIError("overloaded")
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        with pytest.raises(_APIError):
+            raises_api_error()
+
+    handle: WorkflowHandle[None] = DBOS.retrieve_workflow(wfid)
+    with pytest.raises(PortableWorkflowError) as exc_info:
+        handle.get_result()
+    assert exc_info.value.code == 503
+    assert exc_info.value.data == {"retryable": True}
+
+
 def test_serialize_exception_for_persistence_broken_str() -> None:
     """The error-persistence fallback must never itself raise, even when the
     exception is BOTH unpicklable AND has a __str__ that raises.
