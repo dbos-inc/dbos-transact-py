@@ -3337,6 +3337,79 @@ def test_nested_steps(dbos: DBOS) -> None:
     assert steps[0]["function_name"] == outer_step.__qualname__
 
 
+def test_destroy_idle_does_not_sleep_before_checking(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sleeps: List[float] = []
+    owner = threading.current_thread()
+
+    def record_sleep(delay: float) -> None:
+        if threading.current_thread() is owner:
+            sleeps.append(delay)
+        time.sleep(delay)
+
+    clock = types.SimpleNamespace(**{**vars(time), "sleep": record_sleep})
+    monkeypatch.setattr(sys.modules[DBOS.__module__], "time", clock)
+    DBOS.destroy(workflow_completion_timeout_sec=60)
+    assert not sleeps, "idle destroy slept before checking for work"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_destroy_waits_for_submitted_queued_workflow(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    from dbos import _core
+
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+
+    if asynchronous:
+        original_async = _core._execute_workflow_async
+
+        async def delay_async_registration(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            return await original_async(*args, **kwargs)
+
+        monkeypatch.setattr(_core, "_execute_workflow_async", delay_async_registration)
+    else:
+        original_sync = _core._execute_dequeued_wthread
+
+        def delay_sync_registration(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            assert release.wait(timeout=5)
+            return original_sync(*args, **kwargs)
+
+        monkeypatch.setattr(_core, "_execute_dequeued_wthread", delay_sync_registration)
+
+    @DBOS.workflow()
+    async def async_workflow() -> None:
+        completed.set()
+
+    @DBOS.workflow()
+    def sync_workflow() -> None:
+        completed.set()
+
+    queue = DBOS.register_queue("destroy-pending-task", polling_interval_sec=0.01)
+    timer = threading.Timer(0.1, release.set)
+    try:
+        if asynchronous:
+            queue.enqueue(async_workflow)
+        else:
+            queue.enqueue(sync_workflow)
+        assert entered.wait(timeout=5)
+        assert not completed.is_set()
+        timer.start()
+        DBOS.destroy(workflow_completion_timeout_sec=5)
+        assert completed.is_set()
+    finally:
+        release.set()
+        if timer.ident is not None:
+            timer.join(timeout=5)
+
+
 def test_destroy(dbos: DBOS, config: DBOSConfig) -> None:
 
     @DBOS.workflow()

@@ -1809,6 +1809,8 @@ def start_workflow(
         kwargs,
         _capture_otel_context(),
     )
+    dbos._workflow_futures.add(future)
+    future.add_done_callback(dbos._workflow_futures.discard)
     return WorkflowHandleFuture(
         new_child_workflow_id, future, dbos, shard_key=new_wf_ctx.shard_key
     )
