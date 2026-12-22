@@ -1,4 +1,7 @@
 import hashlib
+import json
+import math
+import random
 import time
 from contextlib import contextmanager
 from typing import (
@@ -37,6 +40,7 @@ from ._pg_driver import (
 from ._sys_db import (
     SystemDatabase,
     _dbos_notifications_channel,
+    _dbos_queues_channel,
     _dbos_streams_channel,
     _dbos_workflow_events_channel,
     advisory_lock_key,
@@ -489,6 +493,7 @@ class PostgresSystemDatabase(SystemDatabase):
                             _dbos_notifications_channel,
                             _dbos_workflow_events_channel,
                             _dbos_streams_channel,
+                            _dbos_queues_channel,
                         ],
                     )
                 while self._run_background_processes:
@@ -523,6 +528,12 @@ class PostgresSystemDatabase(SystemDatabase):
                                 dbos_logger.debug(
                                     f"Signaled streams event for {payload}"
                                 )
+                        elif channel == _dbos_queues_channel:
+                            listener = self.queue_wake_listener
+                            name = self._queue_wake_name(payload) if listener else None
+                            if listener is not None and name is not None:
+                                self._queue_wake_received(name)
+                                listener(name)
                         else:
                             dbos_logger.error(f"Unknown channel: {channel}")
             except Exception as e:
@@ -545,6 +556,49 @@ class PostgresSystemDatabase(SystemDatabase):
 
     # Longest the notifier waits before rechecking for work and shutdown without being woken; a backstop, as signals and stop wake it.
     _notifier_max_wait_sec: float = 1.0
+    # A queue's wake is sent about this often across all processes: the default queue polling interval.
+    _queue_wake_min_interval_sec: float = 1.0
+
+    def _queue_wake_hold(self, name: str, now: float) -> None:
+        """Hold the queue's next wake for one to two intervals, jittered so processes that hear the same wake don't all send the next.
+        Meanwhile this process's workers poll the queue often, even if its own wake never comes back.
+        """
+        self.queue_woken_at[name] = now
+        self._queue_wake_quiet_until[name] = max(
+            self._queue_wake_quiet_until.get(name, -math.inf),
+            now + self._queue_wake_min_interval_sec * random.uniform(1, 2),
+        )
+
+    def broadcast_queue_wake(self, name: str) -> bool:
+        """Send the queue's wake unless a process sent one lately: its workers are still polling at the default interval."""
+        if not self.use_listen_notify:
+            return True
+        payload = json.dumps({"schema": self.schema, "queue": name})
+        with self._notifier_condition:
+            now = time.monotonic()
+            if now < self._queue_wake_quiet_until.get(name, -math.inf):
+                return False
+            self._queue_wake_hold(name, now)
+            self._pending_notifications.setdefault(_dbos_queues_channel, set()).add(
+                payload
+            )
+            self._notifier_condition.notify()
+        return True
+
+    def _queue_wake_name(self, payload: Optional[str]) -> Optional[str]:
+        """The queue a wake is for, or None if it's for another system schema sharing this database."""
+        try:
+            wake = json.loads(payload or "")
+        except ValueError:
+            return None
+        if not isinstance(wake, dict) or wake.get("schema") != self.schema:
+            return None
+        name = wake.get("queue")
+        return name if isinstance(name, str) else None
+
+    def _queue_wake_received(self, name: str) -> None:
+        with self._notifier_condition:
+            self._queue_wake_hold(name, time.monotonic())
 
     def run_notifier(self) -> None:
         """Flush coalesced notifications after work arrives, keeping the async-notify queue lock off the write path."""
@@ -563,6 +617,10 @@ class PostgresSystemDatabase(SystemDatabase):
                 ):
                     return False
 
+                # Queue wakes are already paced, and a late one lets other processes send their own meanwhile.
+                # Streams and events keep the coalescing wait.
+                if self._pending_notifications.keys() == {_dbos_queues_channel}:
+                    return True
                 deadline = time.monotonic() + self._notification_coalesce_sec
                 while self._run_background_processes:
                     remaining = deadline - time.monotonic()

@@ -2119,8 +2119,10 @@ def test_sub_millisecond_observability_query_timeout_still_caps(
     sys_db = _make_sysdb(observability_query_timeout_sec=0.0005)
     try:
         assert sys_db._observability_query_timeout_ms == 1
-        with sys_db._observability_query() as c:
-            assert c.execute(sa.text("SHOW statement_timeout")).scalar() == "1ms"
+        # Not a SHOW: at 1ms, a stall can cancel even that or its commit.
+        with pytest.raises(DBOSQueryTimeoutError):
+            with sys_db._observability_query() as c:
+                c.execute(sa.text("SELECT pg_sleep(30)"))
     finally:
         sys_db.destroy()
 

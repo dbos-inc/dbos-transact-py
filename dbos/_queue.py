@@ -1,7 +1,9 @@
 import asyncio
+import math
 import random
 import sys
 import threading
+import time
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -33,6 +35,9 @@ if TYPE_CHECKING:
 
 
 DEFAULT_QUEUE_POLLING_INTERVAL_SEC = 1.0
+# How long a queue polls at the default interval after hearing a wake: half a second past the longest a process holds
+# its next wake after hearing one (PostgresSystemDatabase._queue_wake_min_interval_sec, times two).
+QUEUE_WAKE_WARM_SEC = 2.5
 
 # DBOS's own queues are named under this prefix, so users may not claim it.
 RESERVED_QUEUE_NAME_PREFIX = "_dbos_"
@@ -685,6 +690,8 @@ def queue_worker_thread(
     polling_interval = queue._polling_interval_sec
     # Whether any scope hit a serialization conflict during the current poll.
     contended = False
+    # When this worker's last poll started, or the worker did: a wake heard just before it started makes it warm.
+    last_poll = time.monotonic()
 
     def start_dequeued_workflows(workflow_ids: List[str], owner_xid: str) -> None:
         """Fetch the claimed workflows' statuses in one round trip, then dispatch each."""
@@ -743,12 +750,41 @@ def queue_worker_thread(
             min_polling_interval, min(polling_interval, max_polling_interval)
         )
 
-        # Wait for the polling interval with jitter, or until woken
-        wake_event.wait(timeout=polling_interval * random.uniform(0.95, 1.05))
+        # Wait for the polling interval with jitter, or until woken.
+        # While processes hold back wakes they'd send for this queue, as they heard one lately, it polls at the default
+        # interval, unless its last poll hit a conflict. It's warm until a poll starts after that.
+        interval = polling_interval * random.uniform(0.95, 1.05)
+        heard = dbos._sys_db.queue_woken_at.get(queue.name, -math.inf)
+        warm = last_poll < heard + QUEUE_WAKE_WARM_SEC
+        if warm and not contended:
+            # Jittered widely, as the workers a wake sent polling together would stay in step.
+            interval = min(
+                interval,
+                DEFAULT_QUEUE_POLLING_INTERVAL_SEC * random.uniform(0.5, 1.5),
+            )
+        deadline = time.monotonic() + interval
+        while wake_event.wait(timeout=max(0.0, deadline - time.monotonic())):
+            wake_event.clear()
+            if stop_event.is_set() or queue.name in dbos._queue_local_wakes:
+                break
+            # A wake heard from the database. A quiet queue's first poll is at a random point biased toward it: of the
+            # workers it woke, one polls almost at once and the rest spread over the second.
+            if not warm:
+                phase = DEFAULT_QUEUE_POLLING_INTERVAL_SEC * random.uniform(0, 1) ** 2
+                deadline = min(
+                    deadline,
+                    max(
+                        last_poll + 0.5 * DEFAULT_QUEUE_POLLING_INTERVAL_SEC,
+                        time.monotonic() + phase,
+                    ),
+                )
+                warm = True
         if stop_event.is_set():
             return
         # Cleared before the poll, so a wake during it causes another.
         wake_event.clear()
+        dbos._queue_local_wakes.discard(queue.name)
+        last_poll = time.monotonic()
 
         # This worker's load for the whole poll: running workflows, snapshotted at first
         # use, plus every claim since.
