@@ -1,9 +1,12 @@
 import asyncio
 import gc
+import inspect
+import itertools
 import multiprocessing
 import multiprocessing.synchronize
 import os
 import random
+import re
 import subprocess
 import threading
 import time
@@ -1471,6 +1474,53 @@ def test_failed_async_handoff_releases_worker_slot(
     handle: WorkflowHandle[Any] = DBOS.enqueue_workflow("one_slot", workflow)
     assert result_within_30s(handle) == "ran"
     assert stranded.get_status().status == WorkflowStatusString.PENDING.value
+
+
+def test_dispatch_after_destroy_closed_the_loop_closes_its_coroutine(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default destroy() closes the event loop before it joins the queue workers, so
+    the loop refuses a workflow dispatched in between. Its coroutine is closed, not
+    leaked."""
+
+    @DBOS.workflow()
+    async def workflow() -> None:
+        pass
+
+    event_loop = dbos._background_event_loop
+    real_stop, real_submit = event_loop.stop, event_loop.submit_coroutine
+    dispatching, loop_closed, dispatched = (threading.Event() for _ in range(3))
+    submitted: List[Any] = []
+
+    # The worker has claimed the workflow and dispatches it only once the loop is closed.
+    def held_dispatch(instance: DBOS, status: Any, owner_xid: str) -> Any:
+        dispatching.set()
+        assert loop_closed.wait(30)
+        try:
+            return _core.execute_dequeued_workflow(instance, status, owner_xid)
+        finally:
+            dispatched.set()
+
+    def stop_then_release(*args: Any, **kwargs: Any) -> None:
+        real_stop(*args, **kwargs)
+        loop_closed.set()
+
+    def record(coro: Any) -> Any:
+        submitted.append(coro)
+        return real_submit(coro)
+
+    monkeypatch.setattr("dbos._queue.execute_dequeued_workflow", held_dispatch)
+    monkeypatch.setattr(event_loop, "stop", stop_then_release)
+    monkeypatch.setattr(event_loop, "submit_coroutine", record)
+
+    DBOS.register_queue("late", polling_interval_sec=0.05)
+    DBOS.enqueue_workflow("late", workflow)
+    assert dispatching.wait(30)
+    DBOS.destroy()
+    assert dispatched.wait(30)
+    assert [inspect.getcoroutinestate(coro) for coro in submitted] == [
+        inspect.CORO_CLOSED
+    ]
 
 
 @pytest.mark.parametrize("runs_before_submit_fails", [False, True])
@@ -5451,6 +5501,38 @@ def test_wait_first_queue(dbos: DBOS) -> None:
     assert forked_handle.get_result() == expected
 
     assert queue_entries_are_cleaned_up(dbos)
+
+
+def test_delayed_promotion_query_plan(
+    dbos: DBOS, skip_with_sqlite: None, skip_with_sharding: None
+) -> None:
+    """Even a generic plan must be able to find due workflows by the partial index."""
+    sys_db = dbos._sys_db
+    statements: List[str] = []
+    test_thread = threading.current_thread()
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if threading.current_thread() is test_thread and statement.startswith("UPDATE"):
+            statements.append(statement)
+
+    sa_event.listen(sys_db.engine, "before_cursor_execute", record)
+    try:
+        sys_db.transition_delayed_workflows()
+    finally:
+        sa_event.remove(sys_db.engine, "before_cursor_execute", record)
+
+    # Number psycopg's named binds or pg8000's positional binds as Postgres sees them.
+    (update,) = statements
+    positions = itertools.count(1)
+    generic = re.sub(r"%(?:\(\w+\))?s", lambda _: f"${next(positions)}", update)
+    with sys_db.engine.begin() as conn:
+        if (conn.dialect.server_version_info or ()) < (16,):
+            pytest.skip("EXPLAIN (GENERIC_PLAN) requires Postgres 16")
+        # Test eligibility without loading rows that leave index bloat for later tests.
+        conn.exec_driver_sql("SET LOCAL enable_seqscan = off")
+        plan = conn.exec_driver_sql(f"EXPLAIN (GENERIC_PLAN) {generic}").scalars()
+        details = "\n".join(plan)
+        assert "idx_workflow_status_delayed" in details, details
 
 
 def test_delay(
