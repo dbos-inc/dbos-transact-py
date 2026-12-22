@@ -313,6 +313,28 @@ def test_rewind_keeps_stream_entries(dbos: DBOS) -> None:
     assert [row[0] for row in stream_rows(dbos, workflow_id, "log")] == [0, 1, 2, 3]
 
 
+def test_fork_after_rewind_keeps_streams_readable(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def writer(name: str) -> int:
+        run = run_count(name)
+        DBOS.write_stream("log", f"a{run}")
+        DBOS.write_stream("other", run)
+        DBOS.write_stream("log", f"b{run}")
+        DBOS.close_stream("log")
+        return run
+
+    workflow_id = start(writer, "fork-after-rewind")
+    assert DBOS.rewind_workflow(workflow_id).get_result() == 2
+
+    # Fork before the second log write. The two surviving writes are at
+    # offsets 0 and 2 in the original, but readers stop at the first gap.
+    fork = DBOS.fork_workflow(workflow_id, 3)
+    assert fork.get_result() == 3
+    assert list(DBOS.read_stream(fork.workflow_id, "log")) == ["a1", "a2", "b3"]
+    assert list(DBOS.read_stream(fork.workflow_id, "other")) == [1, 2]
+    assert list(DBOS.read_stream(workflow_id, "log")) == ["a1", "b1", "a2", "b2"]
+
+
 def test_rewind_reopens_a_closed_stream(dbos: DBOS) -> None:
     @DBOS.workflow()
     def writer(name: str) -> str:
