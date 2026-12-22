@@ -388,7 +388,7 @@ def _extract_code(err: Any) -> int | str | None:
             v = getattr(err, attr)
         except Exception:
             continue
-        if isinstance(v, (int, str)) or v is None:
+        if isinstance(v, (int, str)):
             return v
 
     return None
@@ -423,7 +423,7 @@ def exception_to_workflow_error_data(
             v = getattr(err, attr)
         except Exception:
             continue
-        if callable(v):
+        if v is None or callable(v):
             continue
         try:
             # Only include the attribute if it is portably serializable; otherwise
