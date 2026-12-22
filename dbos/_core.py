@@ -3822,6 +3822,8 @@ def read_stream(
     shard_key: Optional[str] = None,
 ) -> Generator[Any, Any, None]:
     """Yield a stream's values in order, checkpointing each one when read from a workflow."""
+    if offset < 0:
+        raise ValueError(f"offset must not be negative, got {offset}")
     if timeout_seconds is not None and timeout_seconds < 0:
         raise ValueError(f"timeout_seconds must not be negative, got {timeout_seconds}")
     # A zero or negative interval never waits, so the reader would spin on the database.
@@ -3943,6 +3945,8 @@ async def read_stream_async(
     shard_key: Optional[str] = None,
 ) -> AsyncGenerator[Any, None]:
     """Yield a stream's values in order, checkpointing each one when read from a workflow."""
+    if offset < 0:
+        raise ValueError(f"offset must not be negative, got {offset}")
     if timeout_seconds is not None and timeout_seconds < 0:
         raise ValueError(f"timeout_seconds must not be negative, got {timeout_seconds}")
     # A zero or negative interval never waits, so the reader would spin on the database.
