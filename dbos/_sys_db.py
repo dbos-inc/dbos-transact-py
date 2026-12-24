@@ -3741,10 +3741,13 @@ class SystemDatabase(ABC):
                 )
         else:
             query = sa.select(*load_columns).select_from(from_clause)
+        # Workflows can share a created_at, so the ID breaks ties: without it, pages read with limit and offset could repeat one workflow and skip another.
+        created_at = self.tables.workflow_status.c.created_at
+        tiebreaker = self.tables.workflow_status.c.workflow_uuid
         if sort_desc:
-            query = query.order_by(self.tables.workflow_status.c.created_at.desc())
+            query = query.order_by(created_at.desc(), tiebreaker.desc())
         else:
-            query = query.order_by(self.tables.workflow_status.c.created_at.asc())
+            query = query.order_by(created_at.asc(), tiebreaker.asc())
         if name_list:
             query = query.where(self.tables.workflow_status.c.name.in_(name_list))
         if schedule_name_list:

@@ -203,6 +203,35 @@ def test_list_workflow_limit(dbos: DBOS) -> None:
         assert output.workflow_id == str(i + 4)
 
 
+def test_list_workflow_pages_with_equal_timestamps(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def simple_workflow() -> None:
+        return
+
+    num_workflows = 20
+    for _ in range(num_workflows):
+        simple_workflow()
+
+    # Give every workflow the same creation time, as one batch insert does
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.update(dbos._sys_db.tables.workflow_status).values(created_at=1000)
+        )
+
+    # Paging through them returns each workflow exactly once, in a stable order
+    page_size = 3
+    expected = sorted(w.workflow_id for w in DBOS.list_workflows())
+    assert len(expected) == num_workflows
+    for sort_desc in (False, True):
+        paged: list[str] = []
+        for offset in range(0, num_workflows, page_size):
+            page = DBOS.list_workflows(
+                limit=page_size, offset=offset, sort_desc=sort_desc
+            )
+            paged.extend(w.workflow_id for w in page)
+        assert paged == (expected[::-1] if sort_desc else expected)
+
+
 def test_list_workflow_start_end_times(dbos: DBOS) -> None:
     @DBOS.workflow()
     def simple_workflow() -> None:
