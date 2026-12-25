@@ -3512,6 +3512,59 @@ class DBOS:
             ]
 
     @classmethod
+    def set_workflow_priority(
+        cls,
+        workflow_id: str,
+        priority: int,
+        *,
+        shard_key: Optional[str] = None,
+    ) -> None:
+        """Set the priority of an ENQUEUED or DELAYED workflow.
+
+        Priority is an integer from 0 to 2,147,483,647. Lower values are
+        dequeued first; 0 is the default and highest priority.
+        """
+        with bind_shard_keys({workflow_id: shard_key}):
+            check_async("set_workflow_priority")
+
+            def fn(c: Optional[sa.Connection]) -> None:
+                _get_dbos_instance()._sys_db.set_workflow_priority(
+                    workflow_id, priority, conn=c
+                )
+
+            _write_as_step(
+                snapshot_step_context(reserve_sleep_id=False),
+                "DBOS.setWorkflowPriority",
+                fn,
+            )
+
+    @classmethod
+    async def set_workflow_priority_async(
+        cls,
+        workflow_id: str,
+        priority: int,
+        *,
+        shard_key: Optional[str] = None,
+    ) -> None:
+        """Set the priority of an ENQUEUED or DELAYED workflow asynchronously.
+
+        Priority is an integer from 0 to 2,147,483,647. Lower values are
+        dequeued first; 0 is the default and highest priority.
+        """
+        with bind_shard_keys({workflow_id: shard_key}):
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            await cls._configure_asyncio_thread_pool()
+
+            def fn(c: Optional[sa.Connection]) -> None:
+                _get_dbos_instance()._sys_db.set_workflow_priority(
+                    workflow_id, priority, conn=c
+                )
+
+            await asyncio.to_thread(
+                _write_as_step, step_ctx, "DBOS.setWorkflowPriority", fn
+            )
+
+    @classmethod
     def set_workflow_delay(
         cls,
         workflow_id: str,
