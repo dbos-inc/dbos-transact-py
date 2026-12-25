@@ -1941,6 +1941,11 @@ _CLIENT_STEP_CASES: Dict[str, _ClientStepCase] = {
         lambda c, t: c.rewind_workflow(t.workflow_id),
         lambda c, t: c.rewind_workflow_async(t.workflow_id),
     ),
+    "set_workflow_priority": _ClientStepCase(
+        ["DBOSClient.setWorkflowPriority"],
+        lambda c, t: c.set_workflow_priority(t.workflow_id, 1),
+        lambda c, t: c.set_workflow_priority_async(t.workflow_id, 1),
+    ),
     "set_workflow_delay": _ClientStepCase(
         ["DBOSClient.setWorkflowDelay"],
         lambda c, t: c.set_workflow_delay(t.workflow_id, delay_seconds=1),

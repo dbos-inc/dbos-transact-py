@@ -1823,6 +1823,40 @@ class DBOSClient:
                 workflow_id, self._sys_db, shard_key=shard_key
             )
 
+    @_client_step("DBOSClient.setWorkflowPriority")
+    def set_workflow_priority(
+        self,
+        workflow_id: str,
+        priority: int,
+        *,
+        shard_key: Optional[str] = None,
+    ) -> None:
+        """Set the priority of an ENQUEUED or DELAYED workflow.
+
+        Priority is an integer from 0 to 2,147,483,647; lower values are
+        dequeued first. Requires a direct system database connection.
+        """
+        check_async("DBOSClient.set_workflow_priority", warn=True)
+        with bind_shard_keys({workflow_id: shard_key}):
+            self._sys_db.set_workflow_priority(workflow_id, priority)
+
+    @_client_step("DBOSClient.setWorkflowPriority")
+    async def set_workflow_priority_async(
+        self,
+        workflow_id: str,
+        priority: int,
+        *,
+        shard_key: Optional[str] = None,
+    ) -> None:
+        """Set the priority of an ENQUEUED or DELAYED workflow asynchronously.
+
+        Requires a direct system database connection.
+        """
+        with bind_shard_keys({workflow_id: shard_key}):
+            await asyncio.to_thread(
+                self.set_workflow_priority, workflow_id, priority, shard_key=shard_key
+            )
+
     @_client_step("DBOSClient.setWorkflowDelay")
     def set_workflow_delay(
         self,

@@ -53,6 +53,7 @@ from dbos._utils import (
 from ._context import (
     DBOSContext,
     EnterDBOSStepCtx,
+    MaxPriority,
     WorkflowIDReusePolicy,
     current_owner_xid,
     get_local_dbos_context,
@@ -2199,6 +2200,50 @@ class SystemDatabase(ABC):
         if queue_partition_key is not None:
             values["queue_partition_key"] = queue_partition_key
         return values
+
+    def set_workflow_priority(
+        self,
+        workflow_id: str,
+        priority: int,
+        *,
+        conn: Optional[sa.Connection] = None,
+    ) -> None:
+        """Set the priority of an ENQUEUED or DELAYED workflow."""
+        if (
+            not isinstance(priority, int)
+            or isinstance(priority, bool)
+            or not 0 <= priority <= MaxPriority
+        ):
+            raise DBOSException(
+                f"Invalid priority {priority}. Priority must be an integer between 0 and {MaxPriority}."
+            )
+
+        def _do(c: sa.Connection) -> None:
+            ws = self.tables.workflow_status
+            c.execute(
+                sa.update(ws)
+                .where(*self._wf(ws, workflow_id))
+                .where(
+                    ws.c.status.in_(
+                        [
+                            WorkflowStatusString.ENQUEUED.value,
+                            WorkflowStatusString.DELAYED.value,
+                        ]
+                    )
+                )
+                .values(priority=priority, updated_at=self._now_ms_sql())
+            )
+
+        if conn is not None:
+            _do(conn)
+            return
+
+        @db_retry(sys_db=self)
+        def _standalone() -> None:
+            with self.engine.begin() as c:
+                _do(c)
+
+        _standalone()
 
     def set_workflow_delay(
         self,

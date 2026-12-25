@@ -597,6 +597,54 @@ def test_update_missing_workflow_attributes_is_recorded(dbos: DBOS) -> None:
     assert status is not None and status.attributes is None
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_set_workflow_priority_commits_with_its_step(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, mode: str, skip_with_sharding: None
+) -> None:
+    DBOS.register_queue(QUEUE)
+
+    @DBOS.workflow()
+    def target() -> None:
+        pass
+
+    target_id = _delayed(target)
+    status = DBOS.get_workflow_status(target_id)
+    assert status is not None and status.priority == 0
+
+    @DBOS.workflow()
+    def reprioritize() -> None:
+        DBOS.set_workflow_priority(target_id, 7)
+
+    @DBOS.workflow()
+    async def reprioritize_async() -> None:
+        await DBOS.set_workflow_priority_async(target_id, 7)
+
+    _fail_record_once(dbos, monkeypatch, "DBOS.setWorkflowPriority")
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        handle = DBOS.start_workflow(
+            reprioritize if mode == "sync" else reprioritize_async
+        )
+    with pytest.raises(RuntimeError, match="crash before checkpoint commit"):
+        handle.get_result()
+
+    # A failed step checkpoint rolls back the priority update too.
+    status = DBOS.get_workflow_status(target_id)
+    assert status is not None and status.priority == 0
+    assert _steps(wfid) == []
+
+    _recover(dbos, wfid)
+    status = DBOS.get_workflow_status(target_id)
+    assert status is not None and status.priority == 7
+    assert _steps(wfid) == [(1, "DBOS.setWorkflowPriority")]
+
+    # A completed step must not overwrite a later priority on replay.
+    DBOS.set_workflow_priority(target_id, 3)
+    _recover(dbos, wfid)
+    status = DBOS.get_workflow_status(target_id)
+    assert status is not None and status.priority == 3
+
+
 def _management_workflow(dbos: DBOS) -> Tuple[Any, Any]:
     """A workflow making every write management call, and the workflows it targets."""
 
