@@ -5691,6 +5691,81 @@ def test_set_workflow_delay(dbos: DBOS) -> None:
     assert handle2.get_status().status == WorkflowStatusString.SUCCESS.value
 
 
+@pytest.mark.parametrize("api", ["dbos", "dbos_async", "client", "client_async"])
+def test_set_workflow_priority(dbos: DBOS, client: DBOSClient, api: str) -> None:
+    queue = "test_set_workflow_priority_queue"
+    DBOS.register_queue(queue, concurrency=1, polling_interval_sec=0.1)
+    started = threading.Event()
+    release = threading.Event()
+    order: List[str] = []
+
+    @DBOS.workflow()
+    def task(name: str) -> str:
+        if name == "blocker":
+            started.set()
+            assert release.wait(timeout=30)
+        order.append(name)
+        return name
+
+    def set_priority(wfid: str, priority: int) -> None:
+        if api == "dbos":
+            DBOS.set_workflow_priority(wfid, priority)
+        elif api == "dbos_async":
+            asyncio.run(DBOS.set_workflow_priority_async(wfid, priority))
+        elif api == "client":
+            client.set_workflow_priority(wfid, priority)
+        else:
+            asyncio.run(client.set_workflow_priority_async(wfid, priority))
+
+    with SetEnqueueOptions(priority=2):
+        blocker = DBOS.enqueue_workflow(queue, task, "blocker")
+    try:
+        assert started.wait(timeout=10)
+        with SetEnqueueOptions(priority=9):
+            promoted = DBOS.enqueue_workflow(queue, task, "promoted")
+        with SetEnqueueOptions(priority=3):
+            other = DBOS.enqueue_workflow(queue, task, "other")
+        with SetEnqueueOptions(priority=5, delay_seconds=3600):
+            delayed = DBOS.enqueue_workflow(queue, task, "delayed")
+
+        assert promoted.get_status().status == WorkflowStatusString.ENQUEUED.value
+        before_delay = delayed.get_status()
+        assert before_delay.status == WorkflowStatusString.DELAYED.value
+        assert blocker.get_status().status == WorkflowStatusString.PENDING.value
+
+        # A lower priority number goes first, including the default value 0.
+        set_priority(promoted.workflow_id, 0)
+        assert promoted.get_status().priority == 0
+        set_priority(delayed.workflow_id, 2**31 - 1)
+        after_delay = delayed.get_status()
+        assert after_delay.priority == 2**31 - 1
+        assert after_delay.status == before_delay.status
+        assert after_delay.delay_until_epoch_ms == before_delay.delay_until_epoch_ms
+
+        # A worker that owns the workflow must not have its priority changed.
+        set_priority(blocker.workflow_id, 1)
+        assert blocker.get_status().priority == 2
+        invalid_priorities: List[Any] = [-1, 2**31, 1.5, True]
+        for invalid in invalid_priorities:
+            with pytest.raises(DBOSException, match="Invalid priority"):
+                set_priority(other.workflow_id, invalid)
+        assert other.get_status().priority == 3
+
+        set_priority("missing-workflow", 1)
+        DBOS.cancel_workflow(delayed.workflow_id)
+        set_priority(delayed.workflow_id, 4)
+        assert delayed.get_status().priority == 2**31 - 1
+    finally:
+        release.set()
+
+    assert result_within_30s(blocker) == "blocker"
+    assert result_within_30s(promoted) == "promoted"
+    assert result_within_30s(other) == "other"
+    assert order == ["blocker", "promoted", "other"]
+    set_priority(promoted.workflow_id, 4)
+    assert promoted.get_status().priority == 0
+
+
 def test_enqueued_async_workflow_survives_gc(dbos: DBOS) -> None:
     """Regression test for https://github.com/dbos-inc/dbos-transact-py/issues/710"""
 
