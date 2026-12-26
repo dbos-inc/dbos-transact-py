@@ -2799,11 +2799,13 @@ def _invoke_step_durable_retries(
             )
         result = new_result(ctx, start_ms)
         try:
-            # Read it back too: recovery must be able to decode what is recorded.
-            serialized, serialization = serialize_exception(
-                final if final is not None else error, None, dbos._serializer
-            )
-            deserialize_exception(serialized, serialization, dbos._serializer)
+            # Read it back too: recovery must be able to decode what is recorded. Check the
+            # attempt's own exception first, as the final one replaces it if it is unreadable.
+            for recorded in (error, final) if final is not None else (error,):
+                serialized, serialization = serialize_exception(
+                    recorded, None, dbos._serializer
+                )
+                deserialize_exception(serialized, serialization, dbos._serializer)
         except Exception as cause:
             final = DBOSUnserializableStepError(
                 step_name,

@@ -34,6 +34,7 @@ from dbos._sys_db_postgres import PostgresSystemDatabase
 
 from .conftest import (
     queue_entries_are_cleaned_up,
+    reexecute_workflow_by_id,
     retry_until_success,
     set_workflow_status,
     using_pg8000,
@@ -810,6 +811,76 @@ def test_keyboardinterrupt_during_retries(dbos: DBOS) -> None:
     recovery_handles = DBOS._recover_pending_workflows()
     assert len(recovery_handles) == 1
     assert recovery_handles[0].get_result() == recovery_handles[0].workflow_id
+
+
+class KeywordOnlyError(Exception):
+    """Pickles, but cannot be unpickled, like httpx.HTTPStatusError."""
+
+    def __init__(self, message: str, *, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class LockHoldingError(Exception):
+    """Cannot be pickled at all."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.lock = threading.Lock()
+
+
+@pytest.mark.parametrize("kind", ["keyword", "lock"])
+@pytest.mark.parametrize("caught", [True, False])
+def test_exhausted_retries_with_unpicklable_errors(
+    dbos: DBOS, kind: str, caught: bool
+) -> None:
+    calls = 0
+    raised: list[Exception] = []
+
+    @DBOS.step(retries_allowed=True, interval_seconds=0, max_attempts=2)
+    def primary() -> str:
+        nonlocal calls
+        calls += 1
+        if kind == "keyword":
+            raise KeywordOnlyError("rate limited", status=429)
+        raise LockHoldingError("rate limited")
+
+    @DBOS.step()
+    def fallback() -> str:
+        return "fallback"
+
+    @DBOS.workflow()
+    def workflow() -> str:
+        try:
+            return primary()
+        except DBOSMaxStepRetriesExceeded as e:
+            raised.append(e)
+            if caught:
+                return fallback()
+            raise
+
+    wfid = str(uuid.uuid4())
+    if caught:
+        with SetWorkflowID(wfid):
+            assert workflow() == "fallback"
+        # Recovery takes the same branch as the first run, without retrying the step.
+        assert reexecute_workflow_by_id(dbos, wfid).get_result() == "fallback"
+    else:
+        with SetWorkflowID(wfid):
+            with pytest.raises(DBOSMaxStepRetriesExceeded):
+                workflow()
+        with pytest.raises(DBOSMaxStepRetriesExceeded):
+            DBOS.retrieve_workflow(wfid).get_result()
+    assert calls == 2
+
+    # The live exception keeps the originals; the recorded one names them.
+    name = "KeywordOnlyError" if kind == "keyword" else "LockHoldingError"
+    live = raised[0]
+    assert isinstance(live, DBOSMaxStepRetriesExceeded)
+    assert [type(e).__name__ for e in live.errors] == [name, name]
+    recorded = DBOS.list_workflow_steps(wfid)[0]["error"]
+    assert isinstance(recorded, DBOSMaxStepRetriesExceeded)
+    assert [str(e) for e in recorded.errors] == [f"{name}: rate limited"] * 2
 
 
 class BadException(Exception):

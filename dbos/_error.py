@@ -1,7 +1,10 @@
 """Errors thrown by DBOS."""
 
+import pickle
 from enum import Enum
 from typing import Any, List, Optional, Sequence
+
+from ._serialization import _safe_str
 
 
 class DBOSException(Exception):
@@ -258,6 +261,15 @@ class DBOSNotAuthorizedError(DBOSException):
         return (self.__class__, (self.msg,))
 
 
+def _picklable_error(error: Exception) -> Exception:
+    """Return the exception if pickle can save and reload it, else a plain one naming it."""
+    try:
+        pickle.loads(pickle.dumps(error))
+        return error
+    except Exception:
+        return Exception(f"{type(error).__name__}: {_safe_str(error)}")
+
+
 class DBOSMaxStepRetriesExceeded(DBOSException):
     """Exception raised when a step was retried the maximimum number of times without success."""
 
@@ -273,8 +285,10 @@ class DBOSMaxStepRetriesExceeded(DBOSException):
         )
 
     def __reduce__(self) -> Any:
-        # Tell pickle how to reconstruct this object
-        return (self.__class__, (self.step_name, self.max_retries, self.errors))
+        # Tell pickle how to reconstruct this object. The step's own exceptions may not
+        # survive pickling, and must not stop this one from being recorded and recovered.
+        errors = [_picklable_error(e) for e in self.errors]
+        return (self.__class__, (self.step_name, self.max_retries, errors))
 
 
 class DBOSStepTimeoutError(DBOSException):
