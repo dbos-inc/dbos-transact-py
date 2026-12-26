@@ -49,7 +49,14 @@ from dbos._serialization import (
     serialize_value,
 )
 from dbos._sys_db import SystemDatabase, WorkflowStatus
-from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, check_async, generate_uuid
+from dbos._utils import (
+    INTERNAL_QUEUE_NAME,
+    GlobalParams,
+    check_async,
+    generate_uuid,
+    sleep_until,
+    sleep_until_async,
+)
 from dbos._workflow_commands import (
     drop_rewound_datasource_checkpoints,
     fork_workflow,
@@ -2653,7 +2660,7 @@ class DBOS:
         cur_ctx = snapshot_step_context()
         record = record_sleep_suspend if suspend else record_sleep
         duration = record(_get_dbos_instance(), cur_ctx, seconds)
-        time.sleep(duration)
+        sleep_until(time.time() + duration)
 
     @classmethod
     async def sleep_async(cls, seconds: float, *, suspend: bool = False) -> None:
@@ -2671,7 +2678,7 @@ class DBOS:
         duration = await asyncio.to_thread(
             record, _get_dbos_instance(), cur_ctx, seconds
         )
-        await asyncio.sleep(duration)
+        await sleep_until_async(time.time() + duration)
 
     @classmethod
     async def asyncio_wait(

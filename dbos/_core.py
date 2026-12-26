@@ -38,7 +38,7 @@ from typing import (
 )
 
 from dbos._outcome import DeferredResult, Immediate, NoResult, Outcome, Pending
-from dbos._utils import GlobalParams
+from dbos._utils import GlobalParams, sleep_until, sleep_until_async
 
 from ._context import (
     OTEL_CARRIER_ATTRIBUTE,
@@ -2874,7 +2874,7 @@ def _invoke_step_durable_retries(
             except _AttemptRetried as failed:
                 retried = failed.retried
             errors.append(retried.error)
-            time.sleep(max(0.0, retried.sleep_end_time - time.time()))
+            sleep_until(retried.sleep_end_time)
         raise AssertionError("the last attempt returns or raises")
 
     async def run_async() -> R:
@@ -2923,7 +2923,7 @@ def _invoke_step_durable_retries(
             except _AttemptRetried as failed:
                 retried = failed.retried
             errors.append(retried.error)
-            await asyncio.sleep(max(0.0, retried.sleep_end_time - time.time()))
+            await sleep_until_async(retried.sleep_end_time)
         raise AssertionError("the last attempt returns or raises")
 
     return run_async() if is_async else run_sync()
