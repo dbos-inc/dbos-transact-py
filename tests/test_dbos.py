@@ -71,7 +71,13 @@ from dbos._sys_db import (
     _dbos_null_topic,
     advisory_lock_key,
 )
-from dbos._utils import INTERNAL_QUEUE_NAME, GlobalParams, duration_to_ms
+from dbos._utils import (
+    INTERNAL_QUEUE_NAME,
+    GlobalParams,
+    duration_to_ms,
+    sleep_until,
+    sleep_until_async,
+)
 from dbos._workflow_commands import (
     BACKGROUND_JOBS_THREAD_NAME,
     BackgroundLease,
@@ -1011,6 +1017,82 @@ def test_sleep(dbos: DBOS) -> None:
         assert test_sleep_workflow(1.5) == sleep_uuid
     # Completed replay returns the recorded result without re-running the sleep.
     assert sleep_counter == 1
+
+
+@pytest.mark.parametrize("kind", ["sleep", "sleep_async", "backoff", "backoff_async"])
+def test_sleep_ends_on_time_after_suspend(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    attempts = 0
+    retry: Any = {
+        "durable_retries": True,
+        "retries_allowed": True,
+        "interval_seconds": 20,
+        "max_attempts": 2,
+    }
+
+    def fail_once() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise Exception("fail")
+
+    @DBOS.step(**retry)
+    def step() -> None:
+        fail_once()
+
+    @DBOS.step(**retry)
+    async def step_async() -> None:
+        fail_once()
+
+    @DBOS.workflow()
+    def workflow() -> None:
+        if kind == "sleep":
+            DBOS.sleep(20)
+        else:
+            step()
+
+    @DBOS.workflow()
+    async def workflow_async() -> None:
+        if kind == "sleep_async":
+            await DBOS.sleep_async(20)
+        else:
+            await step_async()
+
+    monkeypatch.setattr("dbos._utils._SLEEP_RECHECK_SEC", 0.1)
+    handle = DBOS.start_workflow(workflow_async if kind.endswith("async") else workflow)
+
+    def asleep() -> None:
+        steps = DBOS.list_workflow_steps(handle.workflow_id)
+        assert "DBOS.sleep" in [s["function_name"] for s in steps]
+
+    retry_until_success(asleep, interval=0.1, max_attempts=100)
+    time.sleep(0.5)  # The end time is recorded just before the sleep starts.
+
+    # A suspend moves the wall clock ahead, but a sleep in progress does not count it.
+    wall_clock = time.time
+    monkeypatch.setattr(time, "time", lambda: wall_clock() + 20)
+    resumed = time.monotonic()
+    handle.get_result()
+    assert time.monotonic() - resumed < 10
+
+
+def test_sleep_ends_if_wall_clock_stands_still(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = time.time()
+    parts: List[float] = []
+
+    async def sleep_async(seconds: float) -> None:
+        parts.append(seconds)
+
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "sleep", parts.append)
+    sleep_until(now + 25)
+    assert sum(parts) == pytest.approx(25)
+
+    parts.clear()
+    monkeypatch.setattr(asyncio, "sleep", sleep_async)
+    asyncio.run(sleep_until_async(now + 25))
+    assert sum(parts) == pytest.approx(25)
 
 
 def test_send_recv(dbos: DBOS, config: DBOSConfig) -> None:

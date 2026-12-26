@@ -4,6 +4,7 @@ import math
 import os
 import sys
 import threading
+import time
 import uuid
 from types import TracebackType
 from typing import Any, Optional, Set, Tuple, Type
@@ -17,6 +18,33 @@ INTERNAL_QUEUE_NAME = "_dbos_internal_queue"
 def duration_to_ms(seconds: float) -> int:
     """Round a duration up to whole milliseconds, ignoring float noise."""
     return math.ceil(round(seconds * 1000, 6))
+
+
+# How often a durable sleep compares the wall clock with its end time.
+_SLEEP_RECHECK_SEC = 10.0
+
+
+def sleep_until(end_time: float) -> None:
+    """Sleep until the wall clock reaches end_time, in seconds since the epoch.
+
+    On Linux and macOS, a sleep does not count the time the machine is suspended, so
+    one sleep for all of the time left could end late. Sleep in short parts, and read
+    the wall clock after each. The parts never add up to more than the time left at the
+    start, so a clock that is set back, or frozen by a test, can't make it longer."""
+    remaining = end_time - time.time()
+    while remaining > 0:
+        part = min(remaining, _SLEEP_RECHECK_SEC)
+        time.sleep(part)
+        remaining = min(remaining - part, end_time - time.time())
+
+
+async def sleep_until_async(end_time: float) -> None:
+    """Async version of sleep_until."""
+    remaining = end_time - time.time()
+    while remaining > 0:
+        part = min(remaining, _SLEEP_RECHECK_SEC)
+        await asyncio.sleep(part)
+        remaining = min(remaining - part, end_time - time.time())
 
 
 def sqlite_has_subsec() -> bool:
