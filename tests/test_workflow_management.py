@@ -2016,6 +2016,53 @@ def test_fork_replacement_children(dbos: DBOS) -> None:
     assert forked_result == 1020
 
 
+@pytest.mark.parametrize("use_client", [False, True])
+def test_fork_replays_wait_first_with_replacement_child(
+    dbos: DBOS, client: DBOSClient, use_client: bool
+) -> None:
+    @DBOS.workflow()
+    def child() -> str:
+        assert DBOS.workflow_id is not None
+        return DBOS.workflow_id
+
+    @DBOS.workflow()
+    def parent() -> list[str]:
+        pending: list[WorkflowHandle[Any]] = [
+            DBOS.start_workflow(child) for _ in range(2)
+        ]
+        wait_first = client.wait_first if use_client else DBOS.wait_first
+        order: list[str] = []
+        while pending:
+            winner = wait_first(pending, polling_interval_sec=0.01)
+            order.append(winner.workflow_id)
+            pending.remove(winner)
+        return order
+
+    original = DBOS.start_workflow(parent)
+    first, second = original.get_result()
+    replacement = DBOS.fork_workflow(first, 1)
+    assert replacement.get_result() == replacement.workflow_id
+
+    # Replay both starts and both waits. Only the first winner was replaced.
+    fork = DBOS.fork_workflow(
+        original.workflow_id, 5, replacement_children={first: replacement.workflow_id}
+    )
+    assert fork.get_result() == [replacement.workflow_id, second]
+    assert original.get_result() == [first, second]
+
+    @DBOS.workflow()
+    def observer() -> str:
+        return DBOS.wait_first([DBOS.retrieve_workflow(first)]).workflow_id
+
+    # A parent can also wait for a workflow it did not start.
+    observed = DBOS.start_workflow(observer)
+    assert observed.get_result() == first
+    observed_fork = DBOS.fork_workflow(
+        observed.workflow_id, 3, replacement_children={first: replacement.workflow_id}
+    )
+    assert observed_fork.get_result() == first
+
+
 def test_get_all_events(dbos: DBOS) -> None:
     @DBOS.workflow()
     def event_workflow() -> str:
