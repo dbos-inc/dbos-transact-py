@@ -2843,6 +2843,55 @@ class SystemDatabase(ABC):
             priority=status[14],
         )
 
+    def _remap_wait_first_results(
+        self, c: sa.Connection, mapping: sa.Subquery, replacements: dict[str, str]
+    ) -> None:
+        # wait_first checkpoints the winning ID as its output, not as child_workflow_id.
+        # Replaying the wait must select the same child even if its handle changed.
+        oo = self.tables.operation_outputs
+        checkpoints = c.execute(
+            sa.select(
+                mapping.c.fork_id,
+                oo.c.function_id,
+                oo.c.child_workflow_id,
+                oo.c.output,
+                oo.c.serialization,
+            )
+            .where(
+                *self._scoped(oo),
+                oo.c.workflow_uuid == mapping.c.orig_id,
+                oo.c.function_id < mapping.c.start_step,
+                sa.or_(
+                    oo.c.child_workflow_id.in_(list(replacements)),
+                    oo.c.function_name.in_(["DBOS.waitFirst", "DBOSClient.waitFirst"]),
+                ),
+            )
+            .order_by(oo.c.function_id)
+        )
+        started: set[tuple[str, str]] = set()
+        updates = []
+        for fork_id, step, child, output, serialization in checkpoints:
+            if child is not None:
+                started.add((fork_id, child))
+                continue
+            winner = deserialize_value(output, serialization, self.serializer)
+            if isinstance(winner, str) and (fork_id, winner) in started:
+                new_output, _ = serialize_value_as(
+                    replacements[winner], serialization, self.serializer
+                )
+                updates.append(dict(fork_id=fork_id, step=step, winner=new_output))
+        if updates:
+            c.execute(
+                sa.update(oo)
+                .where(
+                    *self._scoped(oo),
+                    oo.c.workflow_uuid == sa.bindparam("fork_id"),
+                    oo.c.function_id == sa.bindparam("step"),
+                )
+                .values(output=sa.bindparam("winner")),
+                updates,
+            )
+
     def fork_workflow(
         self,
         original_workflow_ids: list[str],
@@ -3092,6 +3141,11 @@ class SystemDatabase(ABC):
                         ),
                     )
                 )
+
+                if replacement_children:
+                    self._remap_wait_first_results(
+                        c, mapping_subquery, replacement_children
+                    )
 
                 weh = self.tables.workflow_events_history
 
