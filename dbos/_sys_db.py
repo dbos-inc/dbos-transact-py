@@ -5197,6 +5197,69 @@ class SystemDatabase(ABC):
         """Listen for database notifications using database-specific mechanisms."""
         pass
 
+    def _poll_event_map(
+        self,
+        event_map: ThreadSafeEventDict,
+        table: sa.Table,
+        workflow_column: str,
+        key_column: str,
+        *predicates: sa.ColumnElement[bool],
+    ) -> None:
+        waiters = event_map.snapshot()
+        # Each VALUES row has three parameters. Keep even full batches below
+        # SQLite's legacy limit of 999 parameters.
+        batch_size = 1 if self.sharded else 200
+        for offset in range(0, len(waiters), batch_size):
+            batch = waiters[offset : offset + batch_size]
+            if len(batch) == 1:
+                # Retain single-workflow queries for sharded databases, where
+                # _wf also supplies the routing predicate.
+                _, (workflow_id, key, shard_key), _ = batch[0]
+                query = (
+                    sa.select(sa.literal(0))
+                    .where(
+                        *self._wf(
+                            table, workflow_id, workflow_column, shard_key=shard_key
+                        ),
+                        table.c[key_column] == key,
+                        *predicates,
+                    )
+                    .limit(1)
+                )
+            else:
+                for _, (workflow_id, _, shard_key), _ in batch:
+                    self._reject_shard_key(workflow_id, shard_key)
+                keys = (
+                    sa.values(
+                        sa.column("ordinal", sa.Integer),
+                        sa.column("workflow_id", sa.Text),
+                        sa.column("wait_key", sa.Text),
+                    )
+                    .data(
+                        [
+                            (index, workflow_id, key)
+                            for index, (_, (workflow_id, key, _), _) in enumerate(batch)
+                        ]
+                    )
+                    .cte("waiters")
+                )
+                # Only existence matters, even if a stream or notification
+                # has many matching rows. Match the pair, not each key alone.
+                query = sa.select(keys.c.ordinal).where(
+                    sa.exists(
+                        sa.select(sa.literal(1)).where(
+                            table.c[workflow_column] == keys.c.workflow_id,
+                            table.c[key_column] == keys.c.wait_key,
+                            *predicates,
+                        )
+                    )
+                )
+            with self.engine.begin() as conn:
+                for index in conn.execute(query).scalars():
+                    payload, _, signal = batch[index]
+                    signal.set()
+                    dbos_logger.debug(f"Signaled event for {payload}")
+
     def _notification_listener_polling(self) -> None:
         """Poll for notifications and workflow events"""
 
@@ -5205,76 +5268,27 @@ class SystemDatabase(ABC):
                 # Poll at the configured interval
                 time.sleep(self._notification_listener_polling_interval_sec)
 
-                # Check all entries in the notifications_map
-                for (
-                    payload,
-                    (dest_uuid, topic, dest_key),
-                    event,
-                ) in self.notifications_map.snapshot():
-                    with self.engine.begin() as conn:
-                        result = conn.execute(
-                            sa.select(sa.literal(1))
-                            .where(
-                                *self._wf(
-                                    self.tables.notifications,
-                                    dest_uuid,
-                                    "destination_uuid",
-                                    shard_key=dest_key,
-                                ),
-                                self.tables.notifications.c.topic == topic,
-                                self.tables.notifications.c.consumed == False,
-                            )
-                            .limit(1)
-                        )
-                        if result.fetchone():
-                            event.set()
-                            dbos_logger.debug(f"Signaled event for {payload}")
-
-                # Check all entries in the workflow_events_map
-                for (
-                    payload,
-                    (workflow_uuid, key, wf_key),
-                    event,
-                ) in self.workflow_events_map.snapshot():
-                    with self.engine.begin() as conn:
-                        result = conn.execute(
-                            sa.select(sa.literal(1))
-                            .where(
-                                *self._wf(
-                                    self.tables.workflow_events,
-                                    workflow_uuid,
-                                    shard_key=wf_key,
-                                ),
-                                self.tables.workflow_events.c.key == key,
-                            )
-                            .limit(1)
-                        )
-                        if result.fetchone():
-                            event.set()
-                            dbos_logger.debug(f"Signaled event for {payload}")
-
-                # Check all entries in the streams_map. A stream reader re-reads
-                # at its own offset on wakeup, so any row for (workflow_uuid, key)
-                # is a sufficient hint to re-check.
-                for (
-                    payload,
-                    (workflow_uuid, key, wf_key),
-                    event,
-                ) in self.streams_map.snapshot():
-                    with self.engine.begin() as conn:
-                        result = conn.execute(
-                            sa.select(sa.literal(1))
-                            .where(
-                                *self._wf(
-                                    self.tables.streams, workflow_uuid, shard_key=wf_key
-                                ),
-                                self.tables.streams.c.key == key,
-                            )
-                            .limit(1)
-                        )
-                        if result.fetchone():
-                            event.set()
-                            dbos_logger.debug(f"Signaled event for {payload}")
+                self._poll_event_map(
+                    self.notifications_map,
+                    self.tables.notifications,
+                    "destination_uuid",
+                    "topic",
+                    self.tables.notifications.c.consumed == False,
+                )
+                self._poll_event_map(
+                    self.workflow_events_map,
+                    self.tables.workflow_events,
+                    "workflow_uuid",
+                    "key",
+                )
+                # A stream reader re-reads at its own offset on wakeup, so any
+                # row for (workflow_uuid, key) is sufficient to re-check.
+                self._poll_event_map(
+                    self.streams_map,
+                    self.tables.streams,
+                    "workflow_uuid",
+                    "key",
+                )
 
             except Exception as e:
                 if self._run_background_processes:
