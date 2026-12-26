@@ -62,6 +62,8 @@ try:
 
     if attempts == 0:
         print("Failed to start PostgreSQL.")
+        sys.exit(1)
 
 except subprocess.CalledProcessError as error:
     print(f"Error starting PostgreSQL in Docker: {error}")
+    sys.exit(1)
