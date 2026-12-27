@@ -294,7 +294,7 @@ class DBOSStepTimeoutError(DBOSException):
 
 
 class DBOSUnserializableStepError(DBOSException):
-    """Exception raised when a durably retried step's exception cannot be checkpointed and read back."""
+    """Exception raised when a step's exception cannot be checkpointed or read back."""
 
     def __init__(self, step_name: str, step_id: int, reason: str) -> None:
         self.step_name = step_name

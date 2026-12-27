@@ -3033,12 +3033,28 @@ def invoke_step(
             # an outcome — let the step be re-run on resume.
             raise
         except Exception as error:
-            serialized_e, serialization = serialize_exception(
-                error, None, dbos._serializer
-            )
+            # A workflow can catch the failure and move on. Leaving a gap in the
+            # journal would run the step again on recovery, possibly after compensation.
+            fallback = None
+            try:
+                serialized_e, serialization = serialize_exception(
+                    error, None, dbos._serializer
+                )
+            except Exception as cause:
+                fallback = DBOSUnserializableStepError(
+                    step_name,
+                    ctx.function_id,
+                    f"raised {type(error).__qualname__}, which could not be "
+                    f"checkpointed ({type(cause).__qualname__}).",
+                )
+                serialized_e, serialization = serialize_exception(
+                    fallback, None, dbos._serializer
+                )
             step_output["error"] = serialized_e
             step_output["serialization"] = serialization
             dbos._sys_db.record_operation_result(step_output)
+            if fallback is not None:
+                raise fallback from error
             raise
         serialized_r, serialization = serialize_value(output, None, dbos._serializer)
         step_output["output"] = serialized_r

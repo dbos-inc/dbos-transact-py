@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 import time
@@ -20,7 +21,7 @@ from dbos import (
 )
 from dbos._client import DBOSClient
 from dbos._core import _serialize_exception_for_persistence
-from dbos._error import DBOSQueryTimeoutError
+from dbos._error import DBOSQueryTimeoutError, DBOSUnserializableStepError
 from dbos._schemas.system_database import SystemSchema
 from dbos._serialization import (
     DBOSDefaultSerializer,
@@ -31,7 +32,7 @@ from dbos._serialization import (
     deserialize_exception,
 )
 from dbos._sys_db import WorkflowStatusString
-from tests.conftest import set_workflow_status
+from tests.conftest import reexecute_workflow_by_id, set_workflow_status
 
 
 class JsonSerializer(Serializer):
@@ -537,6 +538,67 @@ def test_serialize_exception_for_persistence_broken_str() -> None:
     # And it round-trips to a readable, generic error naming the original class.
     restored = deserialize_exception(out, None, DBOSDefaultSerializer)
     assert "_BrokenStrUnpicklable" in repr(restored)
+
+
+def test_unpicklable_step_error_does_not_repeat_on_recovery(dbos: DBOS) -> None:
+    calls: List[str] = []
+    caught: List[Exception] = []
+
+    @DBOS.step()
+    def ship() -> None:
+        calls.append("ship")
+        if len(calls) == 1:
+            raise ValueError(threading.Lock())
+
+    @DBOS.step()
+    def refund() -> None:
+        calls.append("refund")
+
+    @DBOS.workflow()
+    def order() -> str:
+        try:
+            ship()
+        except Exception as exc:
+            caught.append(exc)
+            refund()
+            return "refunded"
+        return "shipped"
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        assert order() == "refunded"
+    assert reexecute_workflow_by_id(dbos, wfid).get_result() == "refunded"
+    assert calls == ["ship", "refund"]
+    live, replayed = caught
+    assert isinstance(live, DBOSUnserializableStepError)
+    assert isinstance(live.__cause__, ValueError)
+    assert isinstance(replayed, DBOSUnserializableStepError)
+    assert str(live) == str(replayed)
+
+
+@pytest.mark.asyncio
+async def test_unpicklable_async_step_error_is_recorded(dbos: DBOS) -> None:
+    calls = 0
+
+    @DBOS.step()
+    async def step() -> None:
+        nonlocal calls
+        calls += 1
+        raise ValueError(threading.Lock())
+
+    @DBOS.workflow()
+    async def workflow() -> None:
+        await step()
+
+    wfid = str(uuid.uuid4())
+    with SetWorkflowID(wfid):
+        with pytest.raises(DBOSUnserializableStepError):
+            await workflow()
+    with pytest.raises(DBOSUnserializableStepError):
+        await asyncio.to_thread(
+            lambda: reexecute_workflow_by_id(dbos, wfid).get_result()
+        )
+    assert calls == 1
 
 
 def test_query_timeout_error_round_trips() -> None:
