@@ -472,6 +472,90 @@ def test_recv_ignores_a_stale_waiters_wake(dbos: DBOS) -> None:
         dbos._sys_db.notifications_map.pop(payload, stale_event)
 
 
+def test_recv_does_not_wake_a_different_topic_with_the_same_payload(dbos: DBOS) -> None:
+    """A workflow ID containing :: and a topic containing :: can share a NOTIFY payload."""
+    prefix = str(uuid.uuid4())
+    dest = f"{prefix}::turn"
+    registry = dbos._sys_db.notifications_map
+    payload, components = dbos._sys_db._waiter(prefix, "turn::answer")
+    other = LoopAwareEvent()
+    registry.add(payload, other, components)
+    received = threading.Event()
+
+    @DBOS.workflow()
+    def receiver() -> str:
+        value = DBOS.recv("answer", timeout_seconds=10)
+        received.set()
+        return str(value)
+
+    try:
+        with SetWorkflowID(dest):
+            handle = DBOS.start_workflow(receiver)
+
+        def waiting() -> None:
+            # The durable sleep is recorded after the initial read found no message.
+            assert _step_names(dest)
+
+        retry_until_success(waiting, interval=0.01, max_attempts=300)
+        DBOS.send(dest, "hello", "answer")
+        assert received.wait(timeout=3)
+        assert handle.get_result() == "hello"
+        assert not other.is_set()
+    finally:
+        registry.pop(payload, other)
+
+
+def test_workflow_events_with_the_same_payload_do_not_share_a_signal(
+    dbos: DBOS,
+) -> None:
+    prefix = str(uuid.uuid4())
+    sys_db = dbos._sys_db
+    # These two spellings both produce prefix:::done on the wire.
+    first = sys_db.get_event_setup(prefix, ":done")
+    second = sys_db.get_event_setup(prefix + ":", "done")
+    assert not first[0] and not second[0]
+
+    @DBOS.workflow()
+    def writer() -> None:
+        DBOS.set_event(":done", "ready")
+
+    try:
+        with SetWorkflowID(prefix):
+            writer()
+        assert first[1].wait(timeout=3)
+        assert not second[1].is_set()
+    finally:
+        sys_db.workflow_events_map.pop(first[3], first[1])
+        sys_db.workflow_events_map.pop(second[3], second[1])
+
+
+def test_ambiguous_notify_checks_the_address_even_with_one_waiter(dbos: DBOS) -> None:
+    """A NOTIFY for an unregistered address must not end a different wait."""
+    prefix = str(uuid.uuid4())
+
+    @DBOS.workflow()
+    def writer() -> None:
+        DBOS.set_event("done", "ready")
+
+    with SetWorkflowID(prefix + ":"):
+        writer()
+
+    registry = ThreadSafeEventDict()
+    payload = f"{prefix}:::done"
+    other, matching = LoopAwareEvent(), LoopAwareEvent()
+    registry.add(payload, other, (prefix, ":done", None))
+    registry.notify(payload, dbos._sys_db.get_event_check)
+    assert not other.is_set()
+
+    registry.add(payload, matching, (prefix + ":", "done", None))
+    registry.notify(payload, dbos._sys_db.get_event_check)
+    assert matching.is_set() and not other.is_set()
+    registry.pop(payload, matching)
+    assert registry.get(payload) is not None
+    registry.pop(payload, other)
+    assert registry.snapshot() == []
+
+
 def test_active_entries_release_their_own_bucket() -> None:
     """A resumed workflow's executions can sit in different queues; each release removes its own."""
     active = ActiveWorkflowById()
