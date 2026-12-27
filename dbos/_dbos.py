@@ -23,6 +23,7 @@ from typing import (
     Dict,
     Generator,
     Generic,
+    Iterable,
     List,
     Optional,
     Protocol,
@@ -2306,6 +2307,60 @@ class DBOS:
             return await dbos._sys_db.call_coroutine_as_step(
                 fn, "DBOS.getResult", step_ctx
             )
+
+    @classmethod
+    def wait_all(
+        cls,
+        handles: List[WorkflowHandle[R]],
+        *,
+        polling_interval_sec: float = DEFAULT_POLLING_INTERVAL,
+    ) -> List[WorkflowHandle[R]]:
+        """Wait for every workflow to reach a terminal status, without fetching results.
+
+        Return the handles in input order, including duplicates. Failed and
+        cancelled children count as finished. Call get_result() on individual
+        handles to read values or raise their errors. An ID with no status row
+        remains pending. Inside a workflow this records one durable step.
+        """
+        check_async("wait_all")
+        if not handles:
+            return []
+        step_ctx = snapshot_step_context(reserve_sleep_id=False)
+        db = _get_dbos_instance()._sys_db
+        keys = _wait_all_keys(handles)
+        caller = step_ctx.workflow_id if step_ctx and step_ctx.is_workflow() else None
+
+        def wait() -> None:
+            db.await_all_workflow_ids(list(keys), polling_interval_sec, caller)
+
+        with bind_shard_keys(keys):
+            db.call_function_as_step(wait, "DBOS.waitAll", step_ctx)
+        return handles
+
+    @classmethod
+    async def wait_all_async(
+        cls,
+        handles: List[WorkflowHandleAsync[R]],
+        *,
+        polling_interval_sec: float = DEFAULT_POLLING_INTERVAL,
+    ) -> List[WorkflowHandleAsync[R]]:
+        """Async version of :meth:`wait_all`. Concurrent waits share status polling."""
+        if not handles:
+            return []
+        step_ctx = snapshot_step_context(reserve_sleep_id=False)
+        await cls._configure_asyncio_thread_pool()
+        db = _get_dbos_instance()._sys_db
+        keys = _wait_all_keys(handles)
+        caller = step_ctx.workflow_id if step_ctx and step_ctx.is_workflow() else None
+
+        async def wait() -> None:
+            await db.await_all_workflow_ids_async(
+                list(keys), polling_interval_sec, caller
+            )
+
+        with bind_shard_keys(keys):
+            await db.call_coroutine_as_step(wait, "DBOS.waitAll", step_ctx)
+        return handles
 
     @classmethod
     def wait_first(
@@ -5520,3 +5575,15 @@ class DBOSConfiguredInstance:
     def __init__(self, config_name: str) -> None:
         self.config_name = config_name
         _get_or_create_dbos_registry().register_instance(self)
+
+
+def _wait_all_keys(
+    handles: Iterable[Union[WorkflowHandle[Any], WorkflowHandleAsync[Any]]],
+) -> Dict[str, Optional[str]]:
+    """Deduplicate the polling set but never silently change a shard binding."""
+    keys: Dict[str, Optional[str]] = {}
+    for handle in handles:
+        key = keys.setdefault(handle.workflow_id, handle.shard_key)
+        if key != handle.shard_key:
+            raise ValueError("Conflicting shard keys for the same workflow ID")
+    return keys
