@@ -496,33 +496,17 @@ class PostgresSystemDatabase(SystemDatabase):
                         dbos_logger.debug(
                             f"Received notification on channel: {channel}, payload: {payload}"
                         )
+                        if not payload:
+                            continue
                         if channel == _dbos_notifications_channel:
-                            if payload:
-                                event = self.notifications_map.get(payload)
-                                if event is None:
-                                    continue
-                                event.set()
-                                dbos_logger.debug(
-                                    f"Signaled notifications event for {payload}"
-                                )
+                            self.notifications_map.notify(payload, self.recv_check)
                         elif channel == _dbos_workflow_events_channel:
-                            if payload:
-                                event = self.workflow_events_map.get(payload)
-                                if event is None:
-                                    continue
-                                event.set()
-                                dbos_logger.debug(
-                                    f"Signaled workflow_events event for {payload}"
-                                )
+                            self.workflow_events_map.notify(
+                                payload, self.get_event_check
+                            )
                         elif channel == _dbos_streams_channel:
-                            if payload:
-                                event = self.streams_map.get(payload)
-                                if event is None:
-                                    continue
-                                event.set()
-                                dbos_logger.debug(
-                                    f"Signaled streams event for {payload}"
-                                )
+                            # A stream reader re-checks its own offset on every wake.
+                            self.streams_map.notify(payload)
                         else:
                             dbos_logger.error(f"Unknown channel: {channel}")
             except Exception as e:

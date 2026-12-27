@@ -610,12 +610,35 @@ class ThreadSafeEventDict:
     """Waiters by key. Each waiter keeps its own event, so one waiter's wake or clear never affects another."""
 
     def __init__(self) -> None:
-        self._dict: Dict[str, KeySignal] = {}
+        # Distinct workflow/topic pairs can have the same wire payload.
+        self._dict: Dict[str, Dict[WaiterComponents, KeySignal]] = {}
         self._lock = threading.Lock()
 
     def get(self, key: str) -> Optional[KeySignal]:
+        """Return the signal when the payload identifies a single registered address."""
         with self._lock:
-            return self._dict.get(key)
+            bucket = self._dict.get(key)
+            if bucket is None or len(bucket) != 1:
+                return None
+            return next(iter(bucket.values()))
+
+    def notify(
+        self,
+        key: str,
+        check: Optional[Callable[[str, str, KeySignal], None]] = None,
+    ) -> None:
+        """Dispatch a NOTIFY payload without holding the registry lock during a database check."""
+        with self._lock:
+            signals = list(self._dict.get(key, {}).values())
+        # Even one registered waiter may hear a different address's notification.
+        # find/rfind also catches overlapping separators in "wf:::topic".
+        ambiguous = key.find("::") != key.rfind("::")
+        for signal in signals:
+            if ambiguous and check is not None:
+                workflow_id, name, _ = signal.components
+                check(workflow_id, name, signal)
+            else:
+                signal.set()
 
     def add(
         self,
@@ -625,30 +648,40 @@ class ThreadSafeEventDict:
     ) -> None:
         """Register event as a waiter on key."""
         with self._lock:
-            signal = self._dict.get(key)
+            bucket = self._dict.setdefault(key, {})
+            signal = bucket.get(components)
             if signal is None:
                 signal = KeySignal(components)
-                self._dict[key] = signal
+                bucket[components] = signal
             with signal._lock:
                 signal._waiters.add(event)
 
     def pop(self, key: str, event: LoopAwareEvent) -> None:
         """Unregister one waiter, dropping the key with its last waiter."""
         with self._lock:
-            signal = self._dict.get(key)
-            if signal is None:
+            bucket = self._dict.get(key)
+            if bucket is None:
                 dbos_logger.warning(f"Key {key} not found in event dictionary.")
                 return
-            with signal._lock:
-                signal._waiters.discard(event)
-                empty = not signal._waiters
-            if empty:
+            for components, signal in bucket.items():
+                with signal._lock:
+                    if event not in signal._waiters:
+                        continue
+                    signal._waiters.remove(event)
+                    if not signal._waiters:
+                        del bucket[components]
+                break
+            if not bucket:
                 del self._dict[key]
 
     def snapshot(self) -> List[Tuple[str, WaiterComponents, KeySignal]]:
         """Return a snapshot of (key, components, signal) for every entry."""
         with self._lock:
-            return [(key, s.components, s) for key, s in self._dict.items()]
+            return [
+                (key, components, signal)
+                for key, bucket in self._dict.items()
+                for components, signal in bucket.items()
+            ]
 
 
 # Return type of the recv/get_event setup phases: either a cached result
@@ -5019,7 +5052,7 @@ class SystemDatabase(ABC):
         self,
         workflow_uuid: str,
         topic: Optional[str],
-        event: LoopAwareEvent,
+        event: Union[LoopAwareEvent, KeySignal],
     ) -> None:
         """Poll the database directly for a pending notification and signal the event if found.
         Used as a fallback in case the notification listener thread drops a notification.
@@ -5881,7 +5914,7 @@ class SystemDatabase(ABC):
         self,
         target_uuid: str,
         key: str,
-        event: LoopAwareEvent,
+        event: Union[LoopAwareEvent, KeySignal],
     ) -> None:
         """Poll the database directly for a workflow event and signal the event if found.
         Used as a fallback in case the notification listener thread drops a notification.
