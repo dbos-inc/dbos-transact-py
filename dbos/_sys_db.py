@@ -3531,6 +3531,46 @@ class SystemDatabase(ABC):
             await self._await_status(watched, polling_interval)
 
     @db_retry()
+    def _remaining_workflow_ids(
+        self, pending: List[str], caller: Optional[str]
+    ) -> List[str]:
+        # The status-only reader already chunks large sets and uses the polling
+        # limiter. A not-yet-created handle must not satisfy the barrier.
+        statuses = self.get_workflow_status_values(
+            pending + [caller] if caller else pending
+        )
+        if caller and statuses.get(caller) == WorkflowStatusString.CANCELLED.value:
+            raise DBOSWorkflowCancelledError(
+                f"Workflow {caller} is cancelled. Aborting function."
+            )
+        return [
+            wfid
+            for wfid in pending
+            if wfid not in statuses or statuses[wfid] in _NOT_COMPLETE_STATUSES
+        ]
+
+    def await_all_workflow_ids(
+        self, workflow_ids: List[str], polling_interval: float, caller: Optional[str]
+    ) -> None:
+        pending = workflow_ids
+        while pending:
+            pending = self._remaining_workflow_ids(pending, caller)
+            if pending:
+                time.sleep(polling_interval)
+
+    async def await_all_workflow_ids_async(
+        self, workflow_ids: List[str], polling_interval: float, caller: Optional[str]
+    ) -> None:
+        pending = workflow_ids
+        while pending:
+            pending = await asyncio.to_thread(
+                self._remaining_workflow_ids, pending, caller
+            )
+            if pending:
+                watched = pending + [caller] if caller else pending
+                await self._await_status(self._watched(watched), polling_interval)
+
+    @db_retry()
     def check_first_workflow_id(self, workflow_ids: List[str]) -> Union[NoResult, str]:
         """Check if at least one of the given workflows has completed.
 
