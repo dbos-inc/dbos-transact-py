@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import threading
 import uuid
@@ -11,7 +12,9 @@ from sqlalchemy.exc import OperationalError
 from dbos import DBOS, DBOSConfig, SetEnqueueOptions, SetWorkflowID
 from dbos import _dbos as dbos_module
 from dbos._error import (
+    DBOSAwaitedWorkflowCancelledError,
     DBOSNonExistentWorkflowsError,
+    DBOSUnexpectedStepError,
     DBOSWorkflowArchiveNotConfiguredError,
 )
 from dbos._schemas.system_database import SystemSchema
@@ -781,3 +784,155 @@ def test_concurrent_register_queue_with_a_small_pool(
         assert results == {n: n for n in names}
     finally:
         DBOS.destroy(destroy_registry=True)
+
+
+@pytest.mark.parametrize("how", ["handle", "retrieved", "direct"])
+def test_child_result_replays_after_child_is_deleted(dbos: DBOS, how: str) -> None:
+    child_id = str(uuid.uuid4())
+
+    @DBOS.workflow()
+    def child() -> str:
+        return "child result"
+
+    @DBOS.workflow()
+    def parent() -> str:
+        with SetWorkflowID(child_id):
+            if how == "direct":
+                return child()
+            handle = DBOS.start_workflow(child)
+        if how == "retrieved":
+            handle = DBOS.retrieve_workflow(child_id)
+        return handle.get_result()
+
+    handle = DBOS.start_workflow(parent)
+    assert handle.get_result() == "child result"
+    steps = _steps(handle.workflow_id)
+    assert steps[-1][1] == "DBOS.getResult"
+
+    # As retention does once the child is old enough, even while its parent still runs.
+    DBOS.delete_workflow(child_id)
+    forked = DBOS.fork_workflow(handle.workflow_id, len(steps) + 1)
+    waiter = threading.Thread(target=forked.get_result, daemon=True)
+    waiter.start()
+    waiter.join(timeout=10)
+    assert not waiter.is_alive(), "the replay waits for a child that is gone"
+    assert forked.get_result() == "child result"
+    assert _steps(forked.workflow_id) == steps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["handle", "retrieved", "direct"])
+async def test_child_result_replays_after_child_is_deleted_async(
+    dbos: DBOS, how: str
+) -> None:
+    child_id = str(uuid.uuid4())
+
+    @DBOS.workflow()
+    async def child() -> str:
+        return "child result"
+
+    @DBOS.workflow()
+    async def parent() -> str:
+        with SetWorkflowID(child_id):
+            if how == "direct":
+                return await child()
+            handle = await DBOS.start_workflow_async(child)
+        if how == "retrieved":
+            handle = await DBOS.retrieve_workflow_async(child_id)
+        return await handle.get_result()
+
+    handle = await DBOS.start_workflow_async(parent)
+    assert await handle.get_result() == "child result"
+    steps = await DBOS.list_workflow_steps_async(handle.workflow_id)
+    assert steps[-1]["function_name"] == "DBOS.getResult"
+
+    await DBOS.delete_workflow_async(child_id)
+    forked = await DBOS.fork_workflow_async(handle.workflow_id, len(steps) + 1)
+    assert await asyncio.wait_for(forked.get_result(), 10) == "child result"
+
+
+def test_get_result_replays_the_recorded_error(dbos: DBOS) -> None:
+    child_id = str(uuid.uuid4())
+
+    @DBOS.workflow()
+    def child() -> str:
+        DBOS.recv("go", timeout_seconds=60)
+        return "late result"
+
+    @DBOS.workflow()
+    def parent() -> str:
+        with SetWorkflowID(child_id):
+            handle = DBOS.start_workflow(child)
+        DBOS.cancel_workflow(child_id)
+        try:
+            return handle.get_result()
+        except DBOSAwaitedWorkflowCancelledError:
+            return "cancelled"
+
+    handle = DBOS.start_workflow(parent)
+    assert handle.get_result() == "cancelled"
+    steps = _steps(handle.workflow_id)
+
+    # The child now succeeds, but the parent already saw it cancelled.
+    DBOS.send(child_id, "now", "go")
+    late: Any = DBOS.resume_workflow(child_id).get_result()
+    assert late == "late result"
+    forked = DBOS.fork_workflow(handle.workflow_id, len(steps) + 1)
+    assert forked.get_result() == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_get_results_replay_in_call_order(dbos: DBOS) -> None:
+    ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+
+    @DBOS.workflow()
+    async def child(name: str, seconds: float) -> str:
+        await asyncio.sleep(seconds)
+        return name
+
+    @DBOS.workflow()
+    async def parent() -> List[str]:
+        handles = []
+        for child_id, name, seconds in zip(ids, ["slow", "fast"], [1.0, 0.0]):
+            with SetWorkflowID(child_id):
+                handles.append(await DBOS.start_workflow_async(child, name, seconds))
+        return list(await asyncio.gather(*[h.get_result() for h in handles]))
+
+    handle = await DBOS.start_workflow_async(parent)
+    assert await handle.get_result() == ["slow", "fast"]
+    steps = await DBOS.list_workflow_steps_async(handle.workflow_id)
+    assert [s["child_workflow_id"] for s in steps[2:]] == ids
+
+    for child_id in ids:
+        await DBOS.delete_workflow_async(child_id)
+    forked = await DBOS.fork_workflow_async(handle.workflow_id, len(steps) + 1)
+    assert await asyncio.wait_for(forked.get_result(), 10) == ["slow", "fast"]
+
+
+def test_get_result_refuses_another_childs_record(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    def child(name: str) -> str:
+        return name
+
+    @DBOS.workflow()
+    def parent() -> List[str]:
+        handles = [DBOS.start_workflow(child, name) for name in ("a", "b")]
+        return [h.get_result() for h in handles]
+
+    handle = DBOS.start_workflow(parent)
+    assert handle.get_result() == ["a", "b"]
+
+    # Concurrent waits used to be recorded in completion order, so an old history can hold them swapped.
+    oo = SystemSchema.operation_outputs
+    with dbos._sys_db.engine.begin() as c:
+        for old, new in ((3, 99), (4, 3), (99, 4)):
+            c.execute(
+                sa.update(oo)
+                .where(
+                    oo.c.workflow_uuid == handle.workflow_id, oo.c.function_id == old
+                )
+                .values(function_id=new)
+            )
+    forked = DBOS.fork_workflow(handle.workflow_id, 5)
+    with pytest.raises(DBOSUnexpectedStepError):
+        forked.get_result()
