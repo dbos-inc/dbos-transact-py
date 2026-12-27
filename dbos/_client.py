@@ -77,10 +77,12 @@ from dbos._external_storage import (
     check_external_stores,
 )
 from dbos._scheduler import (
+    ScheduleUpdate,
     backfill_schedule,
     check_schedule_partition,
     schedule_shard_key,
     trigger_schedule,
+    update_schedule_definition,
 )
 from dbos._serialization import (
     DefaultSerializer,
@@ -2746,6 +2748,22 @@ class DBOSClient:
     async def delete_schedule_async(self, name: str) -> None:
         """Async version of :meth:`delete_schedule`."""
         await asyncio.to_thread(self.delete_schedule, name)
+
+    @_client_step("DBOSClient.updateSchedule")
+    def update_schedule(self, name: str, updates: ScheduleUpdate) -> None:
+        """Patch an existing schedule. Omitted definition fields stay unchanged."""
+        check_async("DBOSClient.update_schedule", warn=True)
+
+        def update() -> None:
+            with self._sys_db.engine.begin() as c:
+                update_schedule_definition(self._sys_db, c, name, updates)
+
+        _retried_in_workflow(self._sys_db, update)
+
+    @_client_step("DBOSClient.updateSchedule")
+    async def update_schedule_async(self, name: str, updates: ScheduleUpdate) -> None:
+        """Async version of :meth:`update_schedule`."""
+        await asyncio.to_thread(self.update_schedule, name, updates)
 
     @_client_step("DBOSClient.pauseSchedule")
     def pause_schedule(self, name: str) -> None:
