@@ -28,6 +28,7 @@ from ._durable_object import DurableObject, DurableObjectState
 from ._external_storage import ExternalObjectRef, ExternalStore
 from ._kafka_message import KafkaMessage
 from ._queue import Queue
+from ._scheduler import ScheduleUpdate
 from ._serialization import (
     DBOSPortableJSONSerializer,
     PortableWorkflowError,
@@ -48,6 +49,7 @@ from ._workflow_archive import WorkflowArchive
 from .cli.migration import run_dbos_database_migrations
 
 __all__ = [
+    "ScheduleUpdate",
     "DBOSConfig",
     "DBOS",
     "DBOSClient",

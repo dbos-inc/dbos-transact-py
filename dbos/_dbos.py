@@ -121,11 +121,13 @@ from ._registrations import (
 from ._roles import default_required_roles, required_roles
 from ._scheduler import (
     ScheduledWorkflow,
+    ScheduleUpdate,
     backfill_schedule,
     check_schedule_partition,
     dynamic_scheduler_loop,
     schedule_shard_key,
     trigger_schedule,
+    update_schedule_definition,
 )
 from ._sys_db import (
     _SHARDED_RESET_REFUSED,
@@ -4605,6 +4607,48 @@ class DBOS:
         step_ctx = snapshot_step_context(reserve_sleep_id=False)
         await cls._configure_asyncio_thread_pool()
         await asyncio.to_thread(cls._delete_schedule, step_ctx, name)
+
+    @classmethod
+    def update_schedule(cls, name: str, updates: ScheduleUpdate) -> None:
+        """Update an existing schedule without replacing its target, status or cursor.
+
+        Set only the fields to change. Explicit None clears cron_timezone or
+        queue_name, or stores a None context. Active schedules adopt changes
+        on reconciliation. Previously enqueued runs are unaffected.
+        """
+        cls._update_schedule(
+            snapshot_step_context(reserve_sleep_id=False), name, updates
+        )
+
+    @classmethod
+    async def update_schedule_async(cls, name: str, updates: ScheduleUpdate) -> None:
+        """Async version of :meth:`update_schedule`."""
+        step_ctx = snapshot_step_context(reserve_sleep_id=False)
+        await cls._configure_asyncio_thread_pool()
+        await asyncio.to_thread(cls._update_schedule, step_ctx, name, updates)
+
+    @classmethod
+    def _update_schedule(
+        cls, step_ctx: Optional[DBOSContext], name: str, updates: ScheduleUpdate
+    ) -> None:
+        dbos = _get_dbos_instance()
+
+        def update(c: sa.Connection) -> None:
+            update_schedule_definition(
+                dbos._sys_db, c, name, updates, dbos._registry.internal_queue_map
+            )
+
+        if step_ctx and step_ctx.is_workflow():
+            with EnterDBOSStepCtx({"name": "updateSchedule"}, step_ctx) as step:
+                dbos._sys_db.call_txn_as_step(
+                    step.workflow_id,
+                    step.curr_step_function_id,
+                    "DBOS.updateSchedule",
+                    update,
+                )
+        else:
+            with dbos._sys_db.engine.begin() as c:
+                update(c)
 
     @classmethod
     def pause_schedule(cls, name: str) -> None:

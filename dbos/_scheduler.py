@@ -12,11 +12,14 @@ from typing import (
     Coroutine,
     Dict,
     List,
+    Mapping,
     Optional,
     Tuple,
+    TypedDict,
 )
 from zoneinfo import ZoneInfo
 
+import sqlalchemy as sa
 from croniter import croniter
 
 from ._error import DBOSException
@@ -36,6 +39,78 @@ ScheduledWorkflow = (
 
 # Most scheduled runs enqueued in one transaction.
 _FIRE_BATCH_SIZE = 1000
+
+
+class ScheduleUpdate(TypedDict, total=False):
+    """Changes to an existing schedule. Omitted keys retain their current value.
+
+    Pass None to clear a time zone or queue, or to store a null context.
+    The schedule's workflow, partition key and runtime state are immutable here.
+    """
+
+    schedule: str
+    context: Any
+    automatic_backfill: bool
+    cron_timezone: Optional[str]
+    queue_name: Optional[str]
+
+
+def update_schedule_definition(
+    db: "SystemDatabase",
+    conn: sa.Connection,
+    name: str,
+    updates: ScheduleUpdate,
+    queues: Optional[Mapping[str, "Queue"]] = None,
+) -> None:
+    """Validate and patch only the requested columns in the caller's transaction."""
+    unknown = set(updates) - ScheduleUpdate.__annotations__.keys()
+    if unknown:
+        raise DBOSException(f"Unknown schedule fields: {sorted(unknown)}")
+    values: Dict[str, Any] = dict(updates)
+    if "schedule" in updates:
+        cron = updates["schedule"]
+        if not isinstance(cron, str) or not croniter.is_valid(
+            cron, second_at_beginning=True
+        ):
+            raise DBOSException(f"Invalid cron schedule: '{cron}'")
+    tz = updates.get("cron_timezone")
+    if tz is not None:
+        try:
+            ZoneInfo(tz)
+        except (KeyError, ValueError, TypeError):
+            raise DBOSException(f"Invalid timezone: '{tz}'")
+    if "automatic_backfill" in updates and not isinstance(
+        updates["automatic_backfill"], bool
+    ):
+        raise DBOSException("automatic_backfill must be a boolean")
+    if "context" in updates:
+        values["context"] = db.serializer.serialize(updates["context"])
+
+    table = db.tables.workflow_schedules
+    where = (*db._global(table), table.c.schedule_name == name)
+    if "queue_name" in updates and updates["queue_name"] == "":
+        raise DBOSException("Pass a queue name or None to clear the queue")
+    if not values or "queue_name" in updates:
+        row = conn.execute(
+            sa.select(table.c.queue_partition_key).where(*where).with_for_update()
+        ).first()
+        if row is None:
+            raise DBOSException(f"Schedule '{name}' not found")
+        if not values:
+            return
+        queue_name = updates["queue_name"]
+        queue = None
+        if queue_name is not None:
+            queue = (queues or {}).get(queue_name) or db.get_queue(
+                queue_name, conn=conn
+            )
+            if queues is not None and queue is None:
+                raise DBOSException(f"Queue '{queue_name}' is not declared")
+        check_schedule_partition(queue, queue_name, row[0])
+
+    result = conn.execute(sa.update(table).where(*where).values(**values))
+    if result.rowcount == 0:
+        raise DBOSException(f"Schedule '{name}' not found")
 
 
 def check_schedule_partition(
