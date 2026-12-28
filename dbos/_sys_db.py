@@ -4326,6 +4326,7 @@ class SystemDatabase(ABC):
         function_name: str,
         started_at_epoch_ms: int,
         error: Exception,
+        child_workflow_id: Optional[str] = None,
     ) -> None:
         """Checkpoint an internal operation's failure so a replay re-raises it instead of re-running."""
         try:
@@ -4348,7 +4349,7 @@ class SystemDatabase(ABC):
                 "output": None,
                 "error": serialized_e,
                 "serialization": serialization,
-                "child_workflow_id": None,
+                "child_workflow_id": child_workflow_id,
             }
         )
 
@@ -4450,6 +4451,8 @@ class SystemDatabase(ABC):
         function_id: int,
         function_name: str,
         conn: Union[sa.Connection, Session],
+        *,
+        awaited_workflow_id: Optional[str] = None,
     ) -> Optional[RecordedResult]:
         keys = self._wf_values(workflow_id)
         params: Dict[str, Any] = {
@@ -4530,6 +4533,19 @@ class SystemDatabase(ABC):
                 recorded_name=recorded_function_name,
             )
 
+        # The same operation on another workflow holds that workflow's result, not this one's.
+        if (
+            awaited_workflow_id is not None
+            and child_workflow_id is not None
+            and awaited_workflow_id != child_workflow_id
+        ):
+            raise DBOSUnexpectedStepError(
+                workflow_id=workflow_id,
+                step_id=function_id,
+                expected_name=f"{function_name} of {awaited_workflow_id}",
+                recorded_name=f"{function_name} of {child_workflow_id}",
+            )
+
         result: RecordedResult = {
             "output": output,
             "error": error,
@@ -4547,13 +4563,18 @@ class SystemDatabase(ABC):
         function_name: str,
         *,
         owner_key: Optional[str] = None,
+        awaited_workflow_id: Optional[str] = None,
     ) -> Optional[RecordedResult]:
         with (
             self._own_key(workflow_id, key=owner_key),
             self._single_statement_connection() as c,
         ):
             return self._check_operation_execution_txn(
-                workflow_id, function_id, function_name, c
+                workflow_id,
+                function_id,
+                function_name,
+                c,
+                awaited_workflow_id=awaited_workflow_id,
             )
 
     def _find_fork_descendants_txn(
@@ -6867,13 +6888,21 @@ class SystemDatabase(ABC):
     T = TypeVar("T")
 
     def call_function_as_step(
-        self, fn: Callable[[], T], function_name: str, ctx: Optional[DBOSContext]
+        self,
+        fn: Callable[[], T],
+        function_name: str,
+        ctx: Optional[DBOSContext],
+        *,
+        child_workflow_id: Optional[str] = None,
     ) -> T:
         start_time = int(time.time() * 1000)
         if not (ctx and ctx.is_workflow()):
             return fn()
         res = self.check_operation_execution(
-            ctx.workflow_id, ctx.function_id, function_name
+            ctx.workflow_id,
+            ctx.function_id,
+            function_name,
+            awaited_workflow_id=child_workflow_id,
         )
         if res is not None:
             return cast(SystemDatabase.T, self._replay_recorded(res, function_name))
@@ -6885,7 +6914,12 @@ class SystemDatabase(ABC):
             # Recorded so a replay re-raises it rather than re-running the operation; an operation
             # that should survive transient database errors must retry them itself.
             self._record_operation_error(
-                ctx.workflow_id, ctx.function_id, function_name, start_time, e
+                ctx.workflow_id,
+                ctx.function_id,
+                function_name,
+                start_time,
+                e,
+                child_workflow_id,
             )
             raise
         serval, serialization = serialize_value(result, None, self.serializer)
@@ -6898,7 +6932,7 @@ class SystemDatabase(ABC):
                 "output": serval,
                 "serialization": serialization,
                 "error": None,
-                "child_workflow_id": None,
+                "child_workflow_id": child_workflow_id,
             }
         )
         return result
@@ -6908,6 +6942,8 @@ class SystemDatabase(ABC):
         fn: Callable[[], Awaitable[T]],
         function_name: str,
         ctx: Optional[DBOSContext],
+        *,
+        child_workflow_id: Optional[str] = None,
     ) -> T:
         start_time = int(time.time() * 1000)
         if not (ctx and ctx.is_workflow()):
@@ -6917,6 +6953,7 @@ class SystemDatabase(ABC):
             ctx.workflow_id,
             ctx.function_id,
             function_name,
+            awaited_workflow_id=child_workflow_id,
         )
         if res is not None:
             return cast(SystemDatabase.T, self._replay_recorded(res, function_name))
@@ -6934,6 +6971,7 @@ class SystemDatabase(ABC):
                 function_name,
                 start_time,
                 e,
+                child_workflow_id,
             )
             raise
         serval, serialization = serialize_value(result, None, self.serializer)
@@ -6947,7 +6985,7 @@ class SystemDatabase(ABC):
                 "output": serval,
                 "serialization": serialization,
                 "error": None,
-                "child_workflow_id": None,
+                "child_workflow_id": child_workflow_id,
             },
         )
         return result

@@ -63,6 +63,7 @@ from ._context import (
     get_workflow_start_options,
     otel_carrier_from_attributes,
     restore_otel_carrier,
+    snapshot_step_context,
 )
 from ._enqueue_options import (
     EnqueueOptions,
@@ -216,48 +217,33 @@ class WorkflowHandleFuture(Generic[R]):
         suspend: bool = False,
     ) -> R:
         with bind_shard_keys({self.workflow_id: self.shard_key}):
-            if suspend:
-                hooks, waiter_id = result_suspend_hooks(
-                    self.dbos, get_local_dbos_context()
-                )
-                hooks.result_suspend(waiter_id, [self.workflow_id])
-            return self._get_result(polling_interval_sec)
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            hooks = result_suspend_hooks(self.dbos, step_ctx) if suspend else None
+
+            def fn() -> R:
+                if hooks is not None:
+                    hooks[0].result_suspend(hooks[1], [self.workflow_id])
+                return self._get_result(polling_interval_sec)
+
+            return self.dbos._sys_db.call_function_as_step(
+                fn, "DBOS.getResult", step_ctx, child_workflow_id=self.workflow_id
+            )
 
     def _get_result(self, polling_interval_sec: float) -> R:
-        start_time = int(time.time() * 1000)
         try:
-            try:
-                r = self.future.result()
-            # If the handle was cancelled, check the database
-            except (
-                DBOSWorkflowCancelledError,
-                DBOSAwaitedWorkflowCancelledError,
-                DBOSWorkflowSuspendedError,
-            ):
-                r = self.dbos._sys_db.await_workflow_result(
+            return self.future.result()
+        # If the handle was cancelled, check the database
+        except (
+            DBOSWorkflowCancelledError,
+            DBOSAwaitedWorkflowCancelledError,
+            DBOSWorkflowSuspendedError,
+        ):
+            return cast(
+                R,
+                self.dbos._sys_db.await_workflow_result(
                     self.workflow_id, polling_interval_sec
-                )
-        except Exception as e:
-            serialized_e, serialization = serialize_exception(
-                e, None, self.dbos._serializer
+                ),
             )
-            self.dbos._sys_db.record_get_result(
-                self.workflow_id,
-                None,
-                serialized_e,
-                serialization,
-                started_at_epoch_ms=start_time,
-            )
-            raise
-        serialized_r, serialization = serialize_value(r, None, self.dbos._serializer)
-        self.dbos._sys_db.record_get_result(
-            self.workflow_id,
-            serialized_r,
-            None,
-            serialization,
-            started_at_epoch_ms=start_time,
-        )
-        return r
 
     def get_status(self) -> WorkflowStatus:
         stat = self.dbos.get_workflow_status(self.workflow_id, shard_key=self.shard_key)
@@ -283,40 +269,25 @@ class WorkflowHandlePolling(Generic[R]):
         suspend: bool = False,
     ) -> R:
         with bind_shard_keys({self.workflow_id: self.shard_key}):
-            if suspend:
-                hooks, waiter_id = result_suspend_hooks(
-                    self.dbos, get_local_dbos_context()
-                )
-                hooks.result_suspend(waiter_id, [self.workflow_id])
-            return self._get_result(polling_interval_sec)
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            hooks = result_suspend_hooks(self.dbos, step_ctx) if suspend else None
+
+            def fn() -> R:
+                if hooks is not None:
+                    hooks[0].result_suspend(hooks[1], [self.workflow_id])
+                return self._get_result(polling_interval_sec)
+
+            return self.dbos._sys_db.call_function_as_step(
+                fn, "DBOS.getResult", step_ctx, child_workflow_id=self.workflow_id
+            )
 
     def _get_result(self, polling_interval_sec: float) -> R:
-        start_time = int(time.time() * 1000)
-        try:
-            r: R = self.dbos._sys_db.await_workflow_result(
+        return cast(
+            R,
+            self.dbos._sys_db.await_workflow_result(
                 self.workflow_id, polling_interval_sec
-            )
-        except Exception as e:
-            serialized_e, serialization = serialize_exception(
-                e, None, self.dbos._serializer
-            )
-            self.dbos._sys_db.record_get_result(
-                self.workflow_id,
-                None,
-                serialized_e,
-                serialization,
-                started_at_epoch_ms=start_time,
-            )
-            raise
-        serialized_r, serialization = serialize_value(r, None, self.dbos._serializer)
-        self.dbos._sys_db.record_get_result(
-            self.workflow_id,
-            serialized_r,
-            None,
-            serialization,
-            started_at_epoch_ms=start_time,
+            ),
         )
-        return r
 
     def get_status(self) -> WorkflowStatus:
         stat = self.dbos.get_workflow_status(self.workflow_id, shard_key=self.shard_key)
@@ -349,54 +320,37 @@ class WorkflowHandleAsyncTask(Generic[R]):
         suspend: bool = False,
     ) -> R:
         with bind_shard_keys({self.workflow_id: self.shard_key}):
-            if suspend:
-                hooks, waiter_id = result_suspend_hooks(
-                    self.dbos, get_local_dbos_context()
-                )
-                # to_thread copies the context, so the hook sees this execution's owner token.
-                await asyncio.to_thread(
-                    hooks.result_suspend, waiter_id, [self.workflow_id]
-                )
-            return await self._get_result(polling_interval_sec)
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            hooks = result_suspend_hooks(self.dbos, step_ctx) if suspend else None
+
+            async def fn() -> R:
+                if hooks is not None:
+                    # to_thread copies the context, so the hook sees this execution's owner token.
+                    await asyncio.to_thread(
+                        hooks[0].result_suspend, hooks[1], [self.workflow_id]
+                    )
+                return await self._get_result(polling_interval_sec)
+
+            return await self.dbos._sys_db.call_coroutine_as_step(
+                fn, "DBOS.getResult", step_ctx, child_workflow_id=self.workflow_id
+            )
 
     async def _get_result(self, polling_interval_sec: float) -> R:
-        start_time = int(time.time() * 1000)
         try:
-            try:
-                # A cancelled waiter must not cancel the shared result future.
-                r = await asyncio.shield(self.task)
-            # If the handle was cancelled, check the database
-            except (
-                DBOSWorkflowCancelledError,
-                DBOSAwaitedWorkflowCancelledError,
-                DBOSWorkflowSuspendedError,
-            ):
-                r = await self.dbos._sys_db.await_workflow_result_async(
+            # A cancelled waiter must not cancel the shared result future.
+            return await asyncio.shield(self.task)
+        # If the handle was cancelled, check the database
+        except (
+            DBOSWorkflowCancelledError,
+            DBOSAwaitedWorkflowCancelledError,
+            DBOSWorkflowSuspendedError,
+        ):
+            return cast(
+                R,
+                await self.dbos._sys_db.await_workflow_result_async(
                     self.workflow_id, polling_interval_sec
-                )
-        except Exception as e:
-            serialized_e, serialization = serialize_exception(
-                e, None, self.dbos._serializer
+                ),
             )
-            await asyncio.to_thread(
-                self.dbos._sys_db.record_get_result,
-                self.workflow_id,
-                None,
-                serialized_e,
-                serialization,
-                started_at_epoch_ms=start_time,
-            )
-            raise
-        serialized_r, serialization = serialize_value(r, None, self.dbos._serializer)
-        await asyncio.to_thread(
-            self.dbos._sys_db.record_get_result,
-            self.workflow_id,
-            serialized_r,
-            None,
-            serialization,
-            started_at_epoch_ms=start_time,
-        )
-        return r
 
     async def get_status(self) -> WorkflowStatus:
         stat = await asyncio.to_thread(
@@ -428,46 +382,28 @@ class WorkflowHandleAsyncPolling(Generic[R]):
         suspend: bool = False,
     ) -> R:
         with bind_shard_keys({self.workflow_id: self.shard_key}):
-            if suspend:
-                hooks, waiter_id = result_suspend_hooks(
-                    self.dbos, get_local_dbos_context()
-                )
-                # to_thread copies the context, so the hook sees this execution's owner token.
-                await asyncio.to_thread(
-                    hooks.result_suspend, waiter_id, [self.workflow_id]
-                )
-            return await self._get_result(polling_interval_sec)
+            step_ctx = snapshot_step_context(reserve_sleep_id=False)
+            hooks = result_suspend_hooks(self.dbos, step_ctx) if suspend else None
+
+            async def fn() -> R:
+                if hooks is not None:
+                    # to_thread copies the context, so the hook sees this execution's owner token.
+                    await asyncio.to_thread(
+                        hooks[0].result_suspend, hooks[1], [self.workflow_id]
+                    )
+                return await self._get_result(polling_interval_sec)
+
+            return await self.dbos._sys_db.call_coroutine_as_step(
+                fn, "DBOS.getResult", step_ctx, child_workflow_id=self.workflow_id
+            )
 
     async def _get_result(self, polling_interval_sec: float) -> R:
-        start_time = int(time.time() * 1000)
-        try:
-            r: R = await self.dbos._sys_db.await_workflow_result_async(
-                self.workflow_id,
-                polling_interval_sec,
-            )
-        except Exception as e:
-            serialized_e, serialization = serialize_exception(
-                e, None, self.dbos._serializer
-            )
-            await asyncio.to_thread(
-                self.dbos._sys_db.record_get_result,
-                self.workflow_id,
-                None,
-                serialized_e,
-                serialization,
-                started_at_epoch_ms=start_time,
-            )
-            raise
-        serialized_r, serialization = serialize_value(r, None, self.dbos._serializer)
-        await asyncio.to_thread(
-            self.dbos._sys_db.record_get_result,
-            self.workflow_id,
-            serialized_r,
-            None,
-            serialization,
-            started_at_epoch_ms=start_time,
+        return cast(
+            R,
+            await self.dbos._sys_db.await_workflow_result_async(
+                self.workflow_id, polling_interval_sec
+            ),
         )
-        return r
 
     async def get_status(self) -> WorkflowStatus:
         stat = await asyncio.to_thread(
@@ -2316,6 +2252,20 @@ def workflow_wrapper(
                         r["error"], r["serialization"], dbos._sys_db.serializer
                     )
                 elif r and r["child_workflow_id"]:
+                    # A recorded outcome is replayed; the child's own row may have changed or be gone.
+                    assert resctx is not None
+                    recorded = dbos._sys_db.check_operation_execution(
+                        parent_wfid,
+                        resctx.function_id,
+                        "DBOS.getResult",
+                        owner_key=parent_shard_key,
+                        awaited_workflow_id=r["child_workflow_id"],
+                    )
+                    if recorded is not None:
+                        return cast(
+                            R,
+                            dbos._sys_db._replay_recorded(recorded, "DBOS.getResult"),
+                        )
                     return _deferred_workflow_result(
                         dbos,
                         r["child_workflow_id"],
