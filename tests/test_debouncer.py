@@ -1,8 +1,9 @@
+import asyncio
 import threading
 import time
 import types
 import uuid
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import pytest
 import sqlalchemy as sa
@@ -1365,3 +1366,260 @@ def test_debounce_never_moves_a_run(dbos: DBOS) -> None:
     status = holder.get_status()
     assert (status.status, status.queue_partition_key) == ("DELAYED", "b")
     DBOS.cancel_workflow(holder.workflow_id)
+
+
+def _forget_step(dbos: DBOS, workflow_id: str, function_id: int) -> None:
+    """Drop a step's record, as when the process dies after its effect and before its record."""
+    with dbos._sys_db.engine.begin() as c:
+        c.execute(
+            sa.delete(SystemSchema.operation_outputs).where(
+                SystemSchema.operation_outputs.c.workflow_uuid == workflow_id,
+                SystemSchema.operation_outputs.c.function_id == function_id,
+            )
+        )
+
+
+@pytest.mark.parametrize("workflow_id", [None, "pinned"])
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_debounce_in_a_workflow_is_a_step(
+    dbos: DBOS, client: DBOSClient, mode: str, workflow_id: Optional[str]
+) -> None:
+    runs = []
+
+    @DBOS.workflow()
+    def workflow(x: int) -> int:
+        runs.append(x)
+        return x
+
+    @DBOS.step()
+    def a_step() -> None:
+        pass
+
+    DBOS.register_queue("test-queue")
+    options: EnqueueOptions = {
+        "workflow_name": get_dbos_func_name(workflow),
+        "queue_name": "test-queue",
+    }
+    if workflow_id is not None:
+        options["workflow_id"] = workflow_id
+    debouncer = DebouncerClient(client, options)
+
+    @DBOS.workflow()
+    def parent() -> str:
+        handle: WorkflowHandle[int] = debouncer.debounce("key", 0.1, 1)
+        a_step()
+        return handle.workflow_id
+
+    @DBOS.workflow()
+    async def parent_async() -> str:
+        handle: WorkflowHandleAsync[int] = await debouncer.debounce_async("key", 0.1, 1)
+        a_step()
+        return handle.workflow_id
+
+    parent_handle = DBOS.start_workflow(parent if mode == "sync" else parent_async)
+    parent_id = parent_handle.workflow_id
+    child_id = cast(str, parent_handle.get_result())
+    assert child_id == workflow_id or child_id == f"test-app:{parent_id}-1"
+    assert [
+        (s["function_id"], s["function_name"], s["child_workflow_id"])
+        for s in DBOS.list_workflow_steps(parent_id)
+    ] == [
+        (1, "DBOSClient.debounce", child_id),
+        (2, get_dbos_func_name(a_step), None),
+    ]
+    child_handle: WorkflowHandle[int] = DBOS.retrieve_workflow(child_id)
+    assert child_handle.get_status().parent_workflow_id == parent_id
+    assert child_handle.get_result() == 1
+
+    # The debounced workflow has run and released its key, so only the record stops a replay from starting another.
+    assert reexecute_workflow_by_id(dbos, parent_id).get_result() == child_id
+    # Likewise if the parent died before the step was recorded.
+    _forget_step(dbos, parent_id, 1)
+    assert reexecute_workflow_by_id(dbos, parent_id).get_result() == child_id
+    assert len(DBOS.list_workflows(name=get_dbos_func_name(workflow))) == 1
+    assert runs == [1]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_debounce_in_a_workflow_replays_its_error(
+    dbos: DBOS, client: DBOSClient, mode: str
+) -> None:
+    @DBOS.workflow()
+    def workflow(x: int) -> int:
+        return x
+
+    DBOS.register_queue("test-queue")
+    name = get_dbos_func_name(workflow)
+    options: EnqueueOptions = {"workflow_name": name, "queue_name": "test-queue"}
+    debouncer = DebouncerClient(client, options)
+
+    @DBOS.workflow()
+    def parent() -> None:
+        debouncer.debounce("key", 0.1, 1)
+
+    @DBOS.workflow()
+    async def parent_async() -> None:
+        await debouncer.debounce_async("key", 0.1, 1)
+
+    # A workflow that is not debounced holds the key.
+    holder: WorkflowHandle[int] = client.enqueue(
+        {
+            **options,
+            "deduplication_id": debounce_deduplication_id(name, "key", _identity()),
+            "delay_seconds": 1000000,
+        },
+        0,
+    )
+    parent_handle = DBOS.start_workflow(parent if mode == "sync" else parent_async)
+    with pytest.raises(DBOSQueueDeduplicatedError) as first:
+        parent_handle.get_result()
+
+    # The key is free now, but the replay raises what the step recorded.
+    DBOS.cancel_workflow(holder.workflow_id)
+    with pytest.raises(DBOSQueueDeduplicatedError) as replayed:
+        reexecute_workflow_by_id(dbos, parent_handle.workflow_id).get_result()
+    assert str(replayed.value) == str(first.value)
+    steps = DBOS.list_workflow_steps(parent_handle.workflow_id)
+    assert [(s["function_name"], s["child_workflow_id"]) for s in steps] == [
+        ("DBOSClient.debounce", None)
+    ]
+    assert len(DBOS.list_workflows(name=name)) == 1
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_debounces_in_one_workflow(
+    dbos: DBOS, client: DBOSClient, mode: str
+) -> None:
+    @DBOS.workflow()
+    def workflow(x: int) -> int:
+        return x
+
+    DBOS.register_queue("test-queue")
+    debouncer = DebouncerClient(
+        client,
+        {"workflow_name": get_dbos_func_name(workflow), "queue_name": "test-queue"},
+    )
+    calls = [("a", 1), ("b", 2), ("a", 3)]
+
+    @DBOS.workflow()
+    def parent() -> list[str]:
+        handles: list[WorkflowHandle[int]] = [
+            debouncer.debounce(key, 1000000, x) for key, x in calls
+        ]
+        return [h.workflow_id for h in handles]
+
+    @DBOS.workflow()
+    async def parent_async() -> list[str]:
+        # Started together, the first two still take their steps in call order.
+        handles: list[WorkflowHandleAsync[int]] = list(
+            await asyncio.gather(
+                *(debouncer.debounce_async(k, 1000000, x) for k, x in calls[:2])
+            )
+        )
+        handles.append(await debouncer.debounce_async("a", 1000000, 3))
+        return [h.workflow_id for h in handles]
+
+    parent_handle = DBOS.start_workflow(parent if mode == "sync" else parent_async)
+    parent_id = parent_handle.workflow_id
+    a, b = f"test-app:{parent_id}-1", f"test-app:{parent_id}-2"
+    assert parent_handle.get_result() == [a, b, a]
+    steps = DBOS.list_workflow_steps(parent_id)
+    assert [(s["function_id"], s["child_workflow_id"]) for s in steps] == [
+        (1, a),
+        (2, b),
+        (3, a),
+    ]
+    status = DBOS.retrieve_workflow(a).get_status()
+    assert status.input is not None and status.input["args"] == (3,)
+
+    # A replay extends nothing: it neither moves the delay nor puts back the first call's arguments.
+    assert reexecute_workflow_by_id(dbos, parent_id).get_result() == [a, b, a]
+    replayed = DBOS.retrieve_workflow(a).get_status()
+    assert replayed.delay_until_epoch_ms == status.delay_until_epoch_ms
+    assert replayed.input == status.input
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_client_debounce_in_a_step_is_not_a_step(
+    dbos: DBOS, client: DBOSClient, mode: str
+) -> None:
+    @DBOS.workflow()
+    def workflow(x: int) -> int:
+        return x
+
+    DBOS.register_queue("test-queue")
+    debouncer = DebouncerClient(
+        client,
+        {"workflow_name": get_dbos_func_name(workflow), "queue_name": "test-queue"},
+    )
+
+    @DBOS.step()
+    def debounce_step() -> str:
+        handle: WorkflowHandle[int] = debouncer.debounce("key", 0.1, 1)
+        return handle.workflow_id
+
+    @DBOS.step()
+    async def debounce_step_async() -> str:
+        handle: WorkflowHandleAsync[int] = await debouncer.debounce_async("key", 0.1, 1)
+        return handle.workflow_id
+
+    @DBOS.workflow()
+    def parent() -> str:
+        return debounce_step()
+
+    @DBOS.workflow()
+    async def parent_async() -> str:
+        return await debounce_step_async()
+
+    parent_handle = DBOS.start_workflow(parent if mode == "sync" else parent_async)
+    child_id = cast(str, parent_handle.get_result())
+    assert parent_handle.workflow_id not in child_id
+    assert DBOS.retrieve_workflow(child_id).get_status().parent_workflow_id is None
+    step = debounce_step if mode == "sync" else debounce_step_async
+    assert [
+        (s["function_name"], s["child_workflow_id"])
+        for s in DBOS.list_workflow_steps(parent_handle.workflow_id)
+    ] == [(get_dbos_func_name(step), None)]
+
+
+@pytest.mark.parametrize("workflow_id", [None, "pinned"])
+def test_client_debounce_step_run_again_leaves_later_debounces_alone(
+    dbos: DBOS, client: DBOSClient, workflow_id: Optional[str]
+) -> None:
+    @DBOS.workflow()
+    def workflow(x: int) -> int:
+        return x
+
+    DBOS.register_queue("test-queue")
+    options: EnqueueOptions = {
+        "workflow_name": get_dbos_func_name(workflow),
+        "queue_name": "test-queue",
+    }
+    other = DebouncerClient(client, {**options})
+    if workflow_id is not None:
+        options["workflow_id"] = workflow_id
+    debouncer = DebouncerClient(client, options)
+
+    @DBOS.workflow()
+    def parent() -> str:
+        handle: WorkflowHandle[int] = debouncer.debounce("key", 0.1, 1)
+        return handle.workflow_id
+
+    parent_handle = DBOS.start_workflow(parent)
+    child_id = parent_handle.get_result()
+    child_handle: WorkflowHandle[int] = DBOS.retrieve_workflow(child_id)
+    assert child_handle.get_result() == 1
+
+    # The step started its workflow, which ran, then crashed before it was recorded. The key now belongs to someone else.
+    later: WorkflowHandle[int] = other.debounce("key", 1000000, 2)
+    assert later.workflow_id != child_id
+    before = later.get_status()
+    _forget_step(dbos, parent_handle.workflow_id, 1)
+    assert (
+        reexecute_workflow_by_id(dbos, parent_handle.workflow_id).get_result()
+        == child_id
+    )
+    after = later.get_status()
+    assert after.delay_until_epoch_ms == before.delay_until_epoch_ms
+    assert after.input == before.input
+    assert len(DBOS.list_workflows(name=get_dbos_func_name(workflow))) == 2

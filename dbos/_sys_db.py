@@ -2411,6 +2411,18 @@ class SystemDatabase(ABC):
 
         return _standalone()
 
+    @db_retry()
+    def is_workflow_created_by(self, workflow_id: str, creator_xid: str) -> bool:
+        """Whether this workflow exists and was inserted under creator_xid."""
+        ws = self.tables.workflow_status
+        with self._single_statement_connection() as c:
+            row = c.execute(
+                sa.select(ws.c.workflow_uuid).where(
+                    *self._wf(ws, workflow_id), ws.c.creator_xid == creator_xid
+                )
+            ).fetchone()
+        return row is not None
+
     def update_workflow_attributes(
         self,
         workflow_ids: Union[str, Sequence[str]],
