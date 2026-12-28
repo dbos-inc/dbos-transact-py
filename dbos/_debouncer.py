@@ -23,12 +23,17 @@ from typing import (
 import sqlalchemy as sa
 
 from dbos._client import (
+    _DEBOUNCE_STEP,
     DBOSClient,
     EnqueueOptions,
     WorkflowHandleClientAsyncPolling,
     WorkflowHandleClientPolling,
+    _client_child_workflow_id,
+    _client_step_context,
+    _client_step_creator_xid,
 )
 from dbos._context import (
+    DBOSContext,
     EnterDBOSStepCtx,
     SetWorkflowDebounce,
     SetWorkflowID,
@@ -482,6 +487,39 @@ class DebouncerClient:
     def debounce(
         self, debounce_key: str, debounce_period_sec: float, *args: Any, **kwargs: Any
     ) -> "WorkflowHandle[R]":
+        ctx = _client_step_context("debounce")
+        workflow_id = self._debounce_step(
+            ctx, debounce_key, debounce_period_sec, args, kwargs
+        )
+        return WorkflowHandleClientPolling[R](workflow_id, self.client._sys_db)
+
+    def _debounce_step(
+        self,
+        parent: Optional[DBOSContext],
+        debounce_key: str,
+        debounce_period_sec: float,
+        args: Tuple[Any, ...],
+        kwargs: Dict[str, Any],
+    ) -> str:
+        """Debounce a workflow. From a workflow body, the debounce is a step of the calling
+        workflow that records the debounced workflow as its child."""
+        return self.client._run_child_step(
+            parent,
+            _DEBOUNCE_STEP,
+            self.workflow_options.get("shard_key"),
+            lambda: self._debounce_from(
+                parent, debounce_key, debounce_period_sec, args, kwargs
+            ),
+        )
+
+    def _debounce_from(
+        self,
+        parent: Optional[DBOSContext],
+        debounce_key: str,
+        debounce_period_sec: float,
+        args: Tuple[Any, ...],
+        kwargs: Dict[str, Any],
+    ) -> str:
         # The workflow options must not set a deduplication_id, duplication policy, reject reuse policy, delay, or priority.
         _reject_conflicting_options(
             has_deduplication_id=self.workflow_options.get("deduplication_id")
@@ -524,6 +562,18 @@ class DebouncerClient:
             target_app = self.client._sys_db.app_name
         serialization_type = self.workflow_options.get("serialization_type")
 
+        workflow_id = self.workflow_options.get("workflow_id")
+        if parent is not None:
+            if workflow_id is None:
+                workflow_id = _client_child_workflow_id(
+                    parent, self.workflow_options.get("shard_key")
+                )
+            # This step started the workflow, then crashed before it was recorded. Bouncing again could overwrite a later debounce that now holds the key.
+            if self.client._sys_db.is_workflow_created_by(
+                workflow_id, _client_step_creator_xid(parent)
+            ):
+                return workflow_id
+
         while True:
             # Try to extend an existing debounced workflow for this key first, so the dedup key is the sole coalescing mechanism.
             inputs, serialization = serialize_args(
@@ -548,7 +598,7 @@ class DebouncerClient:
             if action == "return":
                 bounced_wfid = result["bounced_workflow_id"]
                 assert bounced_wfid is not None
-                return WorkflowHandleClientPolling[R](bounced_wfid, self.client._sys_db)
+                return bounced_wfid
             if action == "raise":
                 assert result["holder_workflow_id"] is not None
                 raise DBOSQueueDeduplicatedError(
@@ -571,14 +621,14 @@ class DebouncerClient:
                     "deduplication_id": deduplication_id,
                     "delay_seconds": delay_sec,
                     "application_name": target_app,
+                    "workflow_id": workflow_id,
                 },
             )
             try:
                 # The debounce fields are not part of the public EnqueueOptions API, so pass them through the internal debounced-enqueue path.
-                workflow_id = self.client._enqueue_debounced(
-                    options, deadline_ms, *args, **kwargs
+                return self.client._enqueue_debounced(
+                    parent, options, deadline_ms, *args, **kwargs
                 )
-                return WorkflowHandleClientPolling[R](workflow_id, self.client._sys_db)
             except DBOSQueueDeduplicatedError:
                 # A concurrent debounce grabbed the key between bounce and enqueue; loop to bounce that workflow instead.
                 continue
@@ -586,9 +636,9 @@ class DebouncerClient:
     async def debounce_async(
         self, debounce_key: str, debounce_period_sec: float, *args: Any, **kwargs: Any
     ) -> "WorkflowHandleAsync[R]":
-        handle: "WorkflowHandle[R]" = await asyncio.to_thread(
-            self.debounce, debounce_key, debounce_period_sec, *args, **kwargs
+        # Reserved here, not in the thread, so concurrent calls take their steps in call order.
+        ctx = _client_step_context(None)
+        workflow_id = await asyncio.to_thread(
+            self._debounce_step, ctx, debounce_key, debounce_period_sec, args, kwargs
         )
-        return WorkflowHandleClientAsyncPolling[R](
-            handle.workflow_id, self.client._sys_db
-        )
+        return WorkflowHandleClientAsyncPolling[R](workflow_id, self.client._sys_db)

@@ -114,6 +114,7 @@ T = TypeVar("T")
 
 F = TypeVar("F", bound=Callable[..., Any])
 
+_DEBOUNCE_STEP = "DBOSClient.debounce"
 _ENQUEUE_STEP = "DBOSClient.enqueue"
 _READ_STREAM_STEP = "DBOSClient.readStream"
 
@@ -143,6 +144,14 @@ def _client_child_workflow_id(ctx: DBOSContext, child_key: Optional[str]) -> str
     base = child_workflow_id(ctx.workflow_id, ctx.function_id, ctx.shard_key, child_key)
     app_name = _get_dbos_instance()._sys_db.app_name
     return f"{app_name}:{base}" if app_name else base
+
+
+def _client_step_creator_xid(ctx: DBOSContext) -> str:
+    # Named after the parent's step, so the step recognizes its own row when it runs again.
+    from dbos._dbos import _get_dbos_instance
+
+    app_name = _get_dbos_instance()._sys_db.app_name
+    return f"{app_name or ''}:{ctx.shard_key or ''}:{ctx.workflow_id}:{ctx.function_id}"
 
 
 def _run_client_step(
@@ -647,11 +656,7 @@ class DBOSClient:
         # Generated once, so a retried insert recognizes a row it already committed.
         creator_xid = generate_uuid()
         if parent is not None:
-            from dbos._dbos import _get_dbos_instance
-
-            # Named after the parent's step, so the step recognizes its own row when it runs again.
-            app_name = _get_dbos_instance()._sys_db.app_name
-            creator_xid = f"{app_name or ''}:{parent.shard_key or ''}:{parent.workflow_id}:{parent.function_id}"
+            creator_xid = _client_step_creator_xid(parent)
         if self._conductor is not None:
             return self._conductor.enqueue(
                 options,
@@ -678,13 +683,28 @@ class DBOSClient:
     ) -> str:
         """Enqueue a workflow. From a workflow body, the enqueue is a step of the calling
         workflow that records the enqueued workflow as its child."""
+        return self._run_child_step(
+            parent,
+            _ENQUEUE_STEP,
+            options.get("shard_key"),
+            lambda: self._enqueue_from(parent, options, args, kwargs),
+        )
+
+    def _run_child_step(
+        self,
+        parent: Optional[DBOSContext],
+        step_name: str,
+        child_shard_key: Optional[str],
+        fn: Callable[[], str],
+    ) -> str:
+        """Run fn, which returns a workflow ID, as a step of parent that records that workflow as its child."""
         if parent is None:
-            return self._enqueue_from(None, options, args, kwargs)
+            return fn()
         from dbos._dbos import _get_dbos_instance
 
         sys_db = _get_dbos_instance()._sys_db
         recorded = sys_db.check_operation_execution(
-            parent.workflow_id, parent.function_id, _ENQUEUE_STEP
+            parent.workflow_id, parent.function_id, step_name
         )
         if recorded is not None:
             sys_db._raise_recorded_error(recorded)
@@ -692,24 +712,24 @@ class DBOSClient:
             return recorded["child_workflow_id"]
         started_at_epoch_ms = int(time.time() * 1000)
         try:
-            # Enqueue on the remote
-            workflow_id = self._enqueue_from(parent, options, args, kwargs)
+            # Runs on the remote
+            workflow_id = fn()
         except Exception as e:
             sys_db._record_operation_error(
                 parent.workflow_id,
                 parent.function_id,
-                _ENQUEUE_STEP,
+                step_name,
                 started_at_epoch_ms,
                 e,
             )
             raise
         # Record child workflow ID in the "local" (parent DBOS context)
-        with bind_shard_keys({workflow_id: options.get("shard_key")}):
+        with bind_shard_keys({workflow_id: child_shard_key}):
             sys_db.record_operation_result(
                 {
                     "workflow_uuid": parent.workflow_id,
                     "function_id": parent.function_id,
-                    "function_name": _ENQUEUE_STEP,
+                    "function_name": step_name,
                     "started_at_epoch_ms": started_at_epoch_ms,
                     "output": None,
                     "error": None,
@@ -744,6 +764,7 @@ class DBOSClient:
 
     def _enqueue_debounced(
         self,
+        parent: Optional[DBOSContext],
         options: EnqueueOptions,
         debounce_deadline_epoch_ms: Optional[int],
         *args: Any,
@@ -757,10 +778,14 @@ class DBOSClient:
         workflow_id, status = self._build_enqueue_status(options, *args, **kwargs)
         status["debounce_deadline_epoch_ms"] = debounce_deadline_epoch_ms
         status["is_debounced"] = True
-        self._sys_db.init_workflow(
-            status,
-            creator_xid=None,
-        )
+        if parent is None:
+            self._sys_db.init_workflow(status, creator_xid=None)
+            return workflow_id
+        status["parent_workflow_id"] = parent.workflow_id
+        with bind_shard_keys({parent.workflow_id: parent.shard_key}):
+            self._sys_db.init_workflow(
+                status, creator_xid=_client_step_creator_xid(parent)
+            )
         return workflow_id
 
     def enqueue(
