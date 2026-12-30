@@ -1,7 +1,12 @@
+import asyncio
+import inspect
+import uuid
+from typing import List, Optional
+
 import pytest
 
 # Public API
-from dbos import DBOS, DBOSContextSetAuth
+from dbos import DBOS, DBOSContextSetAuth, SetWorkflowID
 from dbos._error import DBOSNotAuthorizedError
 from dbos._sys_db import WorkflowStatusString
 from tests.conftest import retry_until_success, set_workflow_status
@@ -205,3 +210,102 @@ async def test_roles_denied_async(dbos: DBOS) -> None:
     status = await DBOS.get_workflow_status_async(handle.workflow_id)
     assert status is not None
     assert status.status == WorkflowStatusString.ERROR.value
+
+
+@pytest.mark.asyncio
+async def test_required_roles_async_functions_and_decorator_orders(dbos: DBOS) -> None:
+    @DBOS.workflow()
+    @DBOS.required_roles(["admin"])
+    async def wf_inner_roles(value: str) -> str:
+        await asyncio.sleep(0)
+        assert DBOS.assumed_role == "admin"
+        return value
+
+    @DBOS.required_roles(["admin"])
+    @DBOS.workflow()
+    async def wf_outer_roles(value: str) -> str:
+        await asyncio.sleep(0)
+        assert DBOS.assumed_role == "admin"
+        return value
+
+    @DBOS.step()
+    @DBOS.required_roles(["editor"])
+    async def step_inner_roles() -> Optional[str]:
+        await asyncio.sleep(0)
+        return DBOS.assumed_role
+
+    @DBOS.required_roles(["viewer"])
+    @DBOS.step()
+    async def step_outer_roles() -> Optional[str]:
+        await asyncio.sleep(0)
+        return DBOS.assumed_role
+
+    @DBOS.required_roles(["helper"])
+    async def async_helper() -> Optional[str]:
+        await asyncio.sleep(0)
+        return DBOS.assumed_role
+
+    assert inspect.iscoroutinefunction(wf_inner_roles)
+    assert inspect.iscoroutinefunction(wf_outer_roles)
+    assert inspect.iscoroutinefunction(step_inner_roles)
+    assert inspect.iscoroutinefunction(step_outer_roles)
+    assert inspect.iscoroutinefunction(async_helper)
+
+    with pytest.raises(DBOSNotAuthorizedError):
+        await async_helper()
+
+    with DBOSContextSetAuth("alice", ["admin", "editor", "viewer", "helper"]):
+        assert await async_helper() == "helper"
+        assert DBOS.assumed_role is None
+
+        wfid_inner = str(uuid.uuid4())
+        with SetWorkflowID(wfid_inner):
+            assert await wf_inner_roles("inner") == "inner"
+        status_inner = await DBOS.get_workflow_status_async(wfid_inner)
+        assert status_inner is not None and status_inner.assumed_role == "admin"
+
+        wfid_outer = str(uuid.uuid4())
+        with SetWorkflowID(wfid_outer):
+            assert await wf_outer_roles("outer") == "outer"
+        status_outer = await DBOS.get_workflow_status_async(wfid_outer)
+        assert status_outer is not None and status_outer.assumed_role == "admin"
+
+        h1 = await DBOS.start_workflow_async(wf_inner_roles, "h1")
+        assert await h1.get_result() == "h1"
+
+        h2 = await DBOS.start_workflow_async(wf_outer_roles, "h2")
+        assert await h2.get_result() == "h2"
+
+        @DBOS.workflow()
+        async def step_caller() -> List[Optional[str]]:
+            return [await step_inner_roles(), await step_outer_roles()]
+
+        assert await step_caller() == ["editor", "viewer"]
+
+
+@pytest.mark.asyncio
+async def test_required_roles_async_concurrent_isolation(dbos: DBOS) -> None:
+    @DBOS.required_roles(["admin"])
+    async def run_as_admin() -> List[Optional[str]]:
+        before = DBOS.assumed_role
+        await asyncio.sleep(0.03)
+        after = DBOS.assumed_role
+        return [before, after]
+
+    @DBOS.required_roles(["guest"])
+    async def run_as_guest() -> List[Optional[str]]:
+        before = DBOS.assumed_role
+        await asyncio.sleep(0.01)
+        after = DBOS.assumed_role
+        return [before, after]
+
+    @DBOS.workflow()
+    async def parent() -> List[List[Optional[str]]]:
+        # guest finishes before admin (out-of-order exit relative to entry)
+        res_admin, res_guest = await asyncio.gather(run_as_admin(), run_as_guest())
+        return [res_admin, res_guest, [DBOS.assumed_role]]
+
+    with DBOSContextSetAuth("alice", ["admin", "guest"]):
+        out = await (await DBOS.start_workflow_async(parent)).get_result()
+
+    assert out == [["admin", "admin"], ["guest", "guest"], [None]]

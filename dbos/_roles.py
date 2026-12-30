@@ -1,3 +1,4 @@
+import inspect
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Type, TypeVar, cast
 
@@ -19,6 +20,12 @@ F = TypeVar("F", bound=Callable[..., Any])
 T = TypeVar("T")
 
 
+def _func_display_name(func: Callable[..., Any]) -> str:
+    if hasattr(func, "dbos_function_name"):
+        return get_dbos_func_name(func)
+    return str(getattr(func, "__qualname__", getattr(func, "__name__", repr(func))))
+
+
 def check_required_roles(
     func: Callable[..., Any], fi: Optional[DBOSFuncInfo]
 ) -> Optional[str]:
@@ -38,7 +45,7 @@ def check_required_roles(
     roles = get_authentication(ctx).roles if ctx is not None else None
     if roles is None:
         raise DBOSNotAuthorizedError(
-            f"Function {get_dbos_func_name(func)} requires a role, but was called in a context without authentication information"
+            f"Function {_func_display_name(func)} requires a role, but was called in a context without authentication information"
         )
 
     for r in required_roles:
@@ -46,7 +53,7 @@ def check_required_roles(
             return r
 
     raise DBOSNotAuthorizedError(
-        f"Function {get_dbos_func_name(func)} has required roles, but user is not authenticated for any of them"
+        f"Function {_func_display_name(func)} has required roles, but user is not authenticated for any of them"
     )
 
 
@@ -54,6 +61,16 @@ def required_roles(roles: List[str]) -> Callable[[F], F]:
     def set_roles(func: F) -> F:
         fi = get_or_create_func_info(func)
         fi.required_roles = roles
+
+        if inspect.iscoroutinefunction(func):
+
+            @wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                rr: Optional[str] = check_required_roles(func, fi)
+                with DBOSAssumeRole(rr):
+                    return await func(*args, **kwargs)
+
+            return cast(F, async_wrapper)
 
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
