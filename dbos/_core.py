@@ -59,6 +59,7 @@ from ._context import (
     child_workflow_id,
     current_owner_xid,
     extract_trace_context,
+    get_authentication,
     get_local_dbos_context,
     get_workflow_start_options,
     otel_carrier_from_attributes,
@@ -670,7 +671,7 @@ def _assemble_workflow_status(
         "authenticated_roles": (
             json.dumps(ctx.authenticated_roles) if ctx.authenticated_roles else None
         ),
-        "assumed_role": ctx.assumed_role,
+        "assumed_role": get_authentication(ctx).assumed_role,
         "queue_name": queue,
         "created_at": None,
         "updated_at": None,

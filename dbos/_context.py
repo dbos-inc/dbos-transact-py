@@ -406,7 +406,9 @@ class DBOSContext:
             if self.authenticated_roles is not None
             else ""
         )
-        attributes["authenticatedUserAssumedRole"] = self.assumed_role
+        attributes["authenticatedUserAssumedRole"] = get_authentication(
+            self
+        ).assumed_role
         span = dbos_tracer.start_span(
             attributes,
             parent=None,  # It'll use the current active span as the parent
@@ -524,6 +526,11 @@ _auth_scope_var: ContextVar[Optional[_AuthScope]] = ContextVar(
     "dbos_auth_scope", default=None
 )
 
+# Innermost DBOSAssumeRole block's assumed role, task-local; None means ctx.assumed_role applies.
+_assumed_role_var: ContextVar[Optional[str]] = ContextVar(
+    "dbos_assumed_role", default=None
+)
+
 
 def get_authentication(ctx: Optional[DBOSContext] = None) -> Authentication:
     """The identity code running under ctx (by default, the current context) acts as."""
@@ -532,11 +539,15 @@ def get_authentication(ctx: Optional[DBOSContext] = None) -> Authentication:
         ctx = current
         if ctx is None:
             return _NO_AUTHENTICATION
+    task_assumed_role = _assumed_role_var.get() if ctx is current else None
+    assumed_role = (
+        task_assumed_role if task_assumed_role is not None else ctx.assumed_role
+    )
     scope = _auth_scope_var.get() if ctx is current else None
     if scope is not None:
-        return Authentication(scope.user, scope.roles, ctx.assumed_role)
+        return Authentication(scope.user, scope.roles, assumed_role)
     return Authentication(
-        ctx.authenticated_user, ctx.authenticated_roles, ctx.assumed_role
+        ctx.authenticated_user, ctx.authenticated_roles, assumed_role
     )
 
 
@@ -1001,6 +1012,8 @@ class EnterDBOSWorkflow(AbstractContextManager[DBOSContext, Literal[False]]):
         self.saved_start_options: WorkflowStartOptions = _NO_START_OPTIONS
         self.auth_token: Optional[Token[Optional[_AuthScope]]] = None
         self.saved_auth: Optional[_AuthScope] = None
+        self.assumed_role_token: Optional[Token[Optional[str]]] = None
+        self.saved_assumed_role: Optional[str] = None
 
     def __enter__(self) -> DBOSContext:
         self.prev_ctx = get_local_dbos_context()
@@ -1012,6 +1025,8 @@ class EnterDBOSWorkflow(AbstractContextManager[DBOSContext, Literal[False]]):
         # The body starts in its own context's identity scope.
         self.saved_auth = _auth_scope_var.get()
         self.auth_token = _auth_scope_var.set(None)
+        self.saved_assumed_role = _assumed_role_var.get()
+        self.assumed_role_token = _assumed_role_var.set(None)
         # Create a basic context if none exists
         if self.use_ctx is None:
             self.use_ctx = DBOSContext()
@@ -1043,6 +1058,9 @@ class EnterDBOSWorkflow(AbstractContextManager[DBOSContext, Literal[False]]):
             self.saved_start_options,
         )
         _reset_context_var(_auth_scope_var, self.auth_token, self.saved_auth)
+        _reset_context_var(
+            _assumed_role_var, self.assumed_role_token, self.saved_assumed_role
+        )
         if self.shard_key_tokens is not None:
             restore_shard_key_state(self.shard_key_tokens)
         return False  # Did not handle
@@ -1059,6 +1077,8 @@ class EnterDBOSStepCtx:
         self.use_ctx = ctx
         self.auth_token: Optional[Token[Optional[_AuthScope]]] = None
         self.saved_auth: Optional[_AuthScope] = None
+        self.assumed_role_token: Optional[Token[Optional[str]]] = None
+        self.saved_assumed_role: Optional[str] = None
         self.start_options_token: Optional[Token[WorkflowStartOptions]] = None
         self.saved_start_options: WorkflowStartOptions = _NO_START_OPTIONS
 
@@ -1070,6 +1090,8 @@ class EnterDBOSStepCtx:
         # The step starts in its own context's identity scope.
         self.saved_auth = _auth_scope_var.get()
         self.auth_token = _auth_scope_var.set(None)
+        self.saved_assumed_role = _assumed_role_var.get()
+        self.assumed_role_token = _assumed_role_var.set(None)
         # The workflow's Set* options apply to the workflows it starts, not to its steps.
         self.saved_start_options = _workflow_start_options_var.get()
         self.start_options_token = _workflow_start_options_var.set(_NO_START_OPTIONS)
@@ -1089,6 +1111,9 @@ class EnterDBOSStepCtx:
         ctx.end_step(exc_value, traced=self.traced)
         _set_local_dbos_context(self.prev_ctx)
         _reset_context_var(_auth_scope_var, self.auth_token, self.saved_auth)
+        _reset_context_var(
+            _assumed_role_var, self.assumed_role_token, self.saved_assumed_role
+        )
         _reset_context_var(
             _workflow_start_options_var,
             self.start_options_token,
@@ -1154,19 +1179,19 @@ class DBOSContextSetAuth(DBOSContextEnsure):
 
 
 class DBOSAssumeRole:
-    """Internal: assume a role on the current context. Only applied around a whole workflow
-    body or a synchronous child/step context creation, so the role is execution identity.
-    """
+    """Internal: assume a role on the current task's execution context."""
 
     def __init__(self, assume_role: Optional[str]) -> None:
-        self.prior_role: Optional[str] = None
         self.assume_role = assume_role
+        self.token: Optional[Token[Optional[str]]] = None
+        self.saved_role: Optional[str] = None
 
     def __enter__(self) -> DBOSAssumeRole:
-        ctx = assert_current_dbos_context()
-        self.prior_role = ctx.assumed_role
+        _reject_reuse(self, self.token is not None)
+        assert_current_dbos_context()
         if self.assume_role is not None:
-            ctx.assumed_role = self.assume_role
+            self.saved_role = _assumed_role_var.get()
+            self.token = _assumed_role_var.set(self.assume_role)
         return self
 
     def __exit__(
@@ -1175,10 +1200,9 @@ class DBOSAssumeRole:
         exc_value: Optional[BaseException],
         traceback: Optional[TracebackType],
     ) -> Literal[False]:
-        ctx = assert_current_dbos_context()
-        if self.assume_role is not None:
-            assert ctx.assumed_role == self.assume_role
-        ctx.assumed_role = self.prior_role
+        token, self.token = self.token, None
+        if token is not None:
+            _reset_context_var(_assumed_role_var, token, self.saved_role)
         return False  # Did not handle
 
 
