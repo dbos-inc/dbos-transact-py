@@ -172,6 +172,7 @@ def _get_type_hints_safe(func: Callable[..., Any]) -> Dict[str, Any]:
     try:
         import typing
 
-        return typing.get_type_hints(func)
+        # Pydantic uses Annotated metadata for constraints such as PositiveInt.
+        return typing.get_type_hints(func, include_extras=True)
     except Exception:
         return getattr(func, "__annotations__", {})

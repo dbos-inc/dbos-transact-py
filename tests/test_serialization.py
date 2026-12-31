@@ -4,7 +4,7 @@ import time
 import uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, cast
+from typing import Annotated, Any, Dict, List, Optional, cast
 
 import pytest
 import sqlalchemy as sa
@@ -1176,6 +1176,31 @@ def test_portable_union_with_str_is_not_coerced(dbos: DBOS) -> None:
     DBOS.register_queue("portable_union_str")
     handle = DBOS.enqueue_workflow("portable_union_str", maybe_date, "2026-01-20")
     assert handle.get_result() == "2026-01-20"
+
+
+def test_pydantic_validation_keeps_annotated_constraints(dbos: DBOS) -> None:
+    from pydantic import Field, PositiveInt
+
+    calls: list[tuple[int, float]] = []
+
+    @DBOS.workflow(validate_args=pydantic_args_validator)
+    def search(
+        limit: PositiveInt, *, threshold: Annotated[float, Field(ge=0, le=1)]
+    ) -> int:
+        calls.append((limit, threshold))
+        return limit
+
+    DBOS.register_queue("testq_annotated")
+    invalid = DBOS.enqueue_workflow("testq_annotated", search, -2, threshold=1.5)
+    with pytest.raises(ValueError, match="Argument 'limit'") as exc:
+        invalid.get_result()
+    assert "Argument 'threshold'" in str(exc.value)
+    assert invalid.get_status().status == WorkflowStatusString.ERROR.value
+    assert calls == []
+
+    valid = DBOS.enqueue_workflow("testq_annotated", search, 2, threshold=1.0)
+    assert valid.get_result() == 2
+    assert calls == [(2, 1.0)]
 
 
 def test_pydantic_validation_variadic_params(dbos: DBOS) -> None:
