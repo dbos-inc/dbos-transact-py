@@ -264,6 +264,51 @@ async def test_list_workflow_steps_async(dbos: DBOS) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("polling", [False, True])
+async def test_handle_status_checkpoint_order(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch, polling: bool
+) -> None:
+    @DBOS.workflow()
+    async def target() -> None:
+        pass
+
+    handles = [await DBOS.start_workflow_async(target) for _ in range(2)]
+    for handle in handles:
+        await handle.get_result()
+    ids = [h.workflow_id for h in handles]
+    if polling:
+        handles = [await DBOS.retrieve_workflow_async(wfid) for wfid in ids]
+
+    # Let the second lookup reach the database before the first one.
+    parent_id = str(uuid.uuid4())
+    to_thread = asyncio.to_thread
+    second_done = asyncio.Event()
+    first_started = asyncio.Event()
+
+    @DBOS.workflow()
+    async def parent() -> List[str]:
+        async def delay_first(*args: Any, **kwargs: Any) -> Any:
+            if asyncio.current_task() is first:
+                first_started.set()
+                await asyncio.wait_for(second_done.wait(), timeout=5)
+            return await to_thread(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "to_thread", delay_first)
+            first = asyncio.create_task(handles[0].get_status())
+            await asyncio.wait_for(first_started.wait(), timeout=5)
+            second = await handles[1].get_status()
+            second_done.set()
+            return [(await first).workflow_id, second.workflow_id]
+
+    with SetWorkflowID(parent_id):
+        assert await parent() == ids
+    steps = await DBOS.list_workflow_steps_async(parent_id)
+    assert [s["function_name"] for s in steps] == ["DBOS.getStatus"] * 2
+    assert [s["output"].workflow_id for s in steps if s["output"] is not None] == ids
+
+
+@pytest.mark.asyncio
 async def test_bulk_async_workflow_management(dbos: DBOS) -> None:
     """Test that all bulk async workflow management methods work and are checkpointed."""
 

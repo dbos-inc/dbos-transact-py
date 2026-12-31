@@ -399,12 +399,8 @@ class WorkflowHandleAsyncTask(Generic[R]):
         return r
 
     async def get_status(self) -> WorkflowStatus:
-        stat = await asyncio.to_thread(
-            functools.partial(
-                self.dbos.get_workflow_status,
-                self.workflow_id,
-                shard_key=self.shard_key,
-            )
+        stat = await self.dbos.get_workflow_status_async(
+            self.workflow_id, shard_key=self.shard_key
         )
         if stat is None:
             raise DBOSNonExistentWorkflowError("target", self.workflow_id)
@@ -470,12 +466,8 @@ class WorkflowHandleAsyncPolling(Generic[R]):
         return r
 
     async def get_status(self) -> WorkflowStatus:
-        stat = await asyncio.to_thread(
-            functools.partial(
-                self.dbos.get_workflow_status,
-                self.workflow_id,
-                shard_key=self.shard_key,
-            )
+        stat = await self.dbos.get_workflow_status_async(
+            self.workflow_id, shard_key=self.shard_key
         )
         if stat is None:
             raise DBOSNonExistentWorkflowError("target", self.workflow_id)
