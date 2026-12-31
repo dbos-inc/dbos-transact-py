@@ -545,6 +545,8 @@ _dbos_streams_channel = "dbos_streams_channel"
 
 # Marks that a reader found nothing written at its offset. Not None, which is itself a valid stream value.
 _no_stream_value = object()
+# A wake without an available message. None is a valid payload.
+_no_message = object()
 _serialized_stream_closed_sentinel = DBOSPortableJSON.serialize(
     _dbos_stream_closed_sentinel
 )
@@ -4932,6 +4934,8 @@ class SystemDatabase(ABC):
         function_id: int,
         topic: Optional[str],
         start_time: int,
+        *,
+        wait_if_empty: bool = False,
     ) -> Any:
         """Consume phase of recv. Transactionally consumes the oldest unconsumed
         message and records the operation result."""
@@ -4995,6 +4999,12 @@ class SystemDatabase(ABC):
             if len(rows) > 0:
                 message = deserialize_value(rows[0][0], rows[0][1], self.serializer)
                 serialization = rows[0][1]
+            elif wait_if_empty:
+                # Another receiver may have claimed the message that woke us.
+                owner_xid = current_owner_xid(workflow_uuid)
+                if owner_xid is not None:
+                    self._check_owner_txn(c, workflow_uuid, owner_xid)
+                return _no_message
 
             sermsg, serialization = serialize_value_as(
                 message, serialization, self.serializer
@@ -5073,6 +5083,33 @@ class SystemDatabase(ABC):
         """Background loop flushing coalesced NOTIFY payloads across all channels; no-op except on push-notification backends (Postgres + L/N)."""
         pass
 
+    def _recv_after_wait(
+        self,
+        workflow_uuid: str,
+        function_id: int,
+        topic: Optional[str],
+        start_time: int,
+        event: LoopAwareEvent,
+        deadline: float,
+    ) -> Any:
+        timed_out = time.time() >= deadline
+        if timed_out or event.is_set():
+            # Clear before consuming so a new notification during the transaction survives.
+            event.clear()
+            message = self.recv_consume(
+                workflow_uuid,
+                function_id,
+                topic,
+                start_time,
+                wait_if_empty=not timed_out,
+            )
+            if message is not _no_message:
+                return message
+        # A single wake can also cover several queued messages.
+        if not event.is_set() and time.time() < deadline:
+            self.recv_check(workflow_uuid, topic, event)
+        return _no_message
+
     def recv(
         self,
         workflow_uuid: str,
@@ -5089,14 +5126,15 @@ class SystemDatabase(ABC):
         _, event, actual_timeout, payload, start_time = setup
         try:
             deadline = time.time() + actual_timeout
-            while not event.is_set():
+            while True:
                 remaining = deadline - time.time()
-                if remaining <= 0:
-                    break
-                event.wait(timeout=min(remaining, self._event_recheck_interval()))
-                if not event.is_set():
-                    self.recv_check(workflow_uuid, topic, event)
-            return self.recv_consume(workflow_uuid, function_id, topic, start_time)
+                if remaining > 0 and not event.is_set():
+                    event.wait(timeout=min(remaining, self._event_recheck_interval()))
+                message = self._recv_after_wait(
+                    workflow_uuid, function_id, topic, start_time, event, deadline
+                )
+                if message is not _no_message:
+                    return message
         finally:
             self.notifications_map.pop(payload, event)
 
@@ -5171,24 +5209,23 @@ class SystemDatabase(ABC):
         _, event, actual_timeout, payload, start_time = setup
         try:
             deadline = time.time() + actual_timeout
-            while not event.is_set():
+            while True:
                 remaining = deadline - time.time()
-                if remaining <= 0:
-                    break
-                await event.wait_async(
-                    timeout=min(remaining, self._event_recheck_interval())
-                )
-                if not event.is_set() and time.time() < deadline:
-                    await asyncio.to_thread(
-                        self.recv_check, workflow_uuid, topic, event
+                if remaining > 0 and not event.is_set():
+                    await event.wait_async(
+                        timeout=min(remaining, self._event_recheck_interval())
                     )
-            return await asyncio.to_thread(
-                self.recv_consume,
-                workflow_uuid,
-                function_id,
-                topic,
-                start_time,
-            )
+                message = await asyncio.to_thread(
+                    self._recv_after_wait,
+                    workflow_uuid,
+                    function_id,
+                    topic,
+                    start_time,
+                    event,
+                    deadline,
+                )
+                if message is not _no_message:
+                    return message
         finally:
             self.notifications_map.pop(payload, event)
 
