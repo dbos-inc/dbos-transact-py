@@ -36,7 +36,12 @@ from dbos._error import (
 )
 from dbos._event_loop import BackgroundEventLoop
 from dbos._schemas.system_database import SystemSchema
-from tests.conftest import retry_until_success, writing_as_owner
+from dbos._sys_db import KeySignal
+from tests.conftest import (
+    retry_until_success,
+    retry_until_success_async,
+    writing_as_owner,
+)
 
 
 @pytest.mark.asyncio
@@ -280,6 +285,54 @@ async def test_send_recv_async(dbos: DBOS) -> None:
     with pytest.raises(Exception) as exc_info:
         await dbos.recv_async("test1")
     assert "recv() must be called from within a workflow" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_recv_async_same_topic(
+    dbos: DBOS, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @DBOS.workflow()
+    async def receive() -> List[Any]:
+        return list(
+            await asyncio.gather(
+                DBOS.recv_async("reply", timeout_seconds=10),
+                DBOS.recv_async("reply", timeout_seconds=10),
+            )
+        )
+
+    sys_db = dbos._sys_db
+    consume = sys_db.recv_consume
+    attempts = itertools.count()
+    both_attempted = threading.Event()
+
+    def track_consume(*args: Any, **kwargs: Any) -> Any:
+        result = consume(*args, **kwargs)
+        if next(attempts) == 1:
+            both_attempted.set()
+        return result
+
+    monkeypatch.setattr(sys_db, "recv_consume", track_consume)
+    handle = await DBOS.start_workflow_async(receive)
+    payload, _ = sys_db._waiter(handle.workflow_id, "reply")
+
+    def both_waiting() -> KeySignal:
+        signal = sys_db.notifications_map.get(payload)
+        assert signal is not None and signal.waiter_count() == 2
+        return signal
+
+    signal = await retry_until_success_async(
+        both_waiting, interval=0.01, max_attempts=500
+    )
+    await DBOS.send_async(handle.workflow_id, "first", topic="reply")
+    # Deliver the wake to both even if an initial poll already found the message.
+    signal.set()
+    assert await asyncio.to_thread(both_attempted.wait, 5)
+    await DBOS.send_async(handle.workflow_id, "second", topic="reply")
+    signal.set()
+    received = await handle.get_result()
+    assert set(received) == {"first", "second"}
+    forked = await DBOS.fork_workflow_async(handle.workflow_id, 100)
+    assert await forked.get_result() == received
 
 
 @pytest.mark.asyncio
