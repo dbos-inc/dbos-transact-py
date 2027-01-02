@@ -909,6 +909,42 @@ def test_limiter(dbos: DBOS, client: DBOSClient) -> None:
     assert queue_entries_are_cleaned_up(dbos)
 
 
+@pytest.mark.parametrize("ending", ["cancel", "timeout", "dead-letter"])
+def test_limiter_counts_stopped_workflows(dbos: DBOS, ending: str) -> None:
+    """A started workflow spends its rate limit slot for the whole period, even if it
+    is then cancelled, times out or is dead-lettered."""
+
+    @DBOS.workflow()
+    def noop(value: str) -> None:
+        pass
+
+    queue_name = f"unpolled-limiter-{uuid.uuid4().hex[:8]}"
+    queue = unpolled_queue(queue_name, limiter={"limit": 1, "period": 60})
+
+    def claim() -> List[str]:
+        return dbos._sys_db.start_queued_workflows(
+            queue, GlobalParams.executor_id, GlobalParams.app_version, None
+        )[0]
+
+    with SetWorkflowTimeout(0.001 if ending == "timeout" else None):
+        first = _enqueue_row(noop, queue_name, partition=None, priority=1)
+    _enqueue_row(noop, queue_name, partition=None, priority=2)
+    assert claim() == [first]
+
+    expected = WorkflowStatusString.CANCELLED.value
+    if ending == "cancel":
+        DBOS.cancel_workflow(first)
+    elif ending == "timeout":
+        time.sleep(0.01)
+        dbos._sys_db.cancel_timed_out_workflows(10)
+    else:
+        dbos._sys_db.dead_letter_workflows([first], min_recovery_attempts=0)
+        expected = WorkflowStatusString.MAX_RECOVERY_ATTEMPTS_EXCEEDED.value
+    assert DBOS.retrieve_workflow(first).get_status().status == expected
+
+    assert claim() == []
+
+
 def test_limiter_dequeue_blocks_on_peer_claim(
     dbos: DBOS, skip_with_sqlite: None
 ) -> None:
