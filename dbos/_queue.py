@@ -1,4 +1,5 @@
 import asyncio
+import math
 import random
 import sys
 import threading
@@ -48,7 +49,7 @@ class QueueRateLimit(TypedDict):
     Limit the maximum number of workflows from this queue that can be started in a given period.
 
     If the limit is 5 and the period is 10, no more than 5 functions can be
-    started per 10 seconds.
+    started per 10 seconds. The period must be finite and positive.
     """
 
     limit: int
@@ -107,6 +108,16 @@ class Queue:
         self._polling_interval_sec = polling_interval_sec
 
     @staticmethod
+    def _validate_limiter(limiter: Optional[QueueRateLimit], name: str) -> None:
+        if limiter is None:
+            return
+        period = limiter.get("period")
+        if limiter.get("limit") is None or period is None:
+            raise ValueError(f"{name} must specify both 'limit' and 'period'")
+        if not math.isfinite(period) or period <= 0:
+            raise ValueError(f"{name} period must be finite and positive")
+
+    @staticmethod
     def _validate_queue(
         *,
         name: str,
@@ -136,11 +147,7 @@ class Queue:
             and partition_worker_concurrency < 1
         ):
             raise ValueError("partition_worker_concurrency must be at least 1")
-        if partition_limiter is not None and (
-            partition_limiter.get("limit") is None
-            or partition_limiter.get("period") is None
-        ):
-            raise ValueError("partition_limiter must specify both 'limit' and 'period'")
+        Queue._validate_limiter(partition_limiter, "partition_limiter")
         if (
             partition_worker_concurrency is not None
             and partition_concurrency is not None
@@ -186,10 +193,7 @@ class Queue:
             )
         if polling_interval_sec <= 0.0:
             raise ValueError("polling_interval_sec must be positive")
-        if limiter is not None and (
-            limiter.get("limit") is None or limiter.get("period") is None
-        ):
-            raise ValueError("limiter must specify both 'limit' and 'period'")
+        Queue._validate_limiter(limiter, "limiter")
 
     def _has_partition_limits(self, **overrides: Any) -> bool:
         """True when any per-partition limit is set, with these fields taking these values."""
@@ -503,10 +507,7 @@ class Queue:
 
     def set_partition_limiter(self, value: Optional[QueueRateLimit]) -> None:
         self._require_database_backed()
-        if value is not None and (
-            value.get("limit") is None or value.get("period") is None
-        ):
-            raise ValueError("partition_limiter must specify both 'limit' and 'period'")
+        self._validate_limiter(value, "partition_limiter")
         check_async("Queue.set_partition_limiter", warn=True)
         # Refresh so the derived column below sees the latest partition limits.
         self._refresh_fields(self._read_from_db())
@@ -584,10 +585,7 @@ class Queue:
 
     def set_limiter(self, value: Optional[QueueRateLimit]) -> None:
         self._require_database_backed()
-        if value is not None and (
-            value.get("limit") is None or value.get("period") is None
-        ):
-            raise ValueError("limiter must specify both 'limit' and 'period'")
+        self._validate_limiter(value, "limiter")
         check_async("Queue.set_limiter", warn=True)
         self._write_to_db(
             {
