@@ -49,6 +49,7 @@ from dbos._error import (
 )
 from dbos._queue import (
     _INTERNAL_QUEUE_CONSTRUCTION,
+    QueueRateLimit,
     queue_worker_thread,
 )
 from dbos._schemas.system_database import SystemSchema
@@ -398,6 +399,48 @@ def test_partition_limit_validation(
     with the one replacing it, are rejected before the queue exists."""
     with pytest.raises(ValueError, match=message):
         DBOS.register_queue(f"invalid_{uuid.uuid4()}", **kwargs)
+
+
+@pytest.mark.parametrize("field", ["limiter", "partition_limiter"])
+@pytest.mark.parametrize(
+    "period", [0.0, -1.0, float("nan"), float("inf"), -float("inf")]
+)
+def test_queue_limiter_rejects_invalid_period(
+    dbos: DBOS, client: DBOSClient, field: str, period: float
+) -> None:
+    invalid: QueueRateLimit = {"limit": 1, "period": period}
+    kwargs: dict[str, Any] = {field: invalid}
+    for registry in (DBOS, client):
+        name = f"invalid_rate_{uuid.uuid4()}"
+        with pytest.raises(
+            ValueError, match=f"{field} period must be finite and positive"
+        ):
+            registry.register_queue(name, **kwargs)
+        assert registry.retrieve_queue(name) is None
+
+
+@pytest.mark.parametrize("field", ["limiter", "partition_limiter"])
+def test_queue_limiter_rejects_invalid_updates(
+    dbos: DBOS, client: DBOSClient, field: str
+) -> None:
+    valid: QueueRateLimit = {"limit": 1, "period": 2.0}
+    kwargs: dict[str, Any] = {field: valid}
+    for registry in (DBOS, client):
+        name = f"rate_{uuid.uuid4()}"
+        queue = registry.register_queue(name, **kwargs)
+        setter = (
+            queue.set_limiter if field == "limiter" else queue.set_partition_limiter
+        )
+        for period in (0.0, -1.0, float("nan"), float("inf"), -float("inf")):
+            with pytest.raises(
+                ValueError, match=f"{field} period must be finite and positive"
+            ):
+                setter({"limit": 1, "period": period})
+            fresh = registry.retrieve_queue(name)
+            assert fresh is not None
+            assert getattr(fresh, field) == valid
+        setter(None)
+        assert getattr(queue, field) is None
 
 
 def test_client_queue_crud(dbos: DBOS, client: DBOSClient) -> None:
